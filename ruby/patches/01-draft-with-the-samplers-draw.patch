@@ -1,0 +1,130 @@
+diff --git a/src/text/text.cpp b/src/text/text.cpp
+index a1b7306..ddfcdb3 100644
+--- a/src/text/text.cpp
++++ b/src/text/text.cpp
+@@ -364,6 +364,33 @@ static uint64_t mix64(uint64_t x) {   // splitmix64's finaliser
+     return x ^ (x >> 31);
+ }
+ 
++double Sampler::ctr_u(int64_t pos, int att) const {
++    uint64_t x = mix64(seed_ ^ mix64(0x9E3779B97F4A7C15ull * (uint64_t) (pos + 1)));
++    x = mix64(x + 0xD1B54A32D192ED03ull * (uint64_t) att);
++    return (double) (x >> 11) * 0x1.0p-53;
++}
++
++int32_t Sampler::draft_topk(const int32_t * ids, const float * vals, int k, int ahead, float & margin) {
++    auto * c = (llama_token_data *) cand_.data();
++    for (int i = 0; i < k; ++i) c[i] = {ids[i], vals[i], 0.f};
++    llama_token_data_array a{c, (size_t) k, -1, true};
++    llama_sampler_apply(chain_, &a);   // top-k, top-p, min-p, temperature: none of them keeps state
++    double tot = 0, cum = 0;
++    for (size_t i = 0; i < a.size; ++i) tot += std::exp((double) a.data[i].logit - (double) a.data[0].logit);
++    const double u = ctr_u(pos_ + ahead, 0);
++    auto lo = [](double p) { p = std::min(1 - 1e-9, std::max(1e-9, p)); return std::log(p / (1 - p)); };
++    for (size_t i = 0; i < a.size; ++i) {
++        const double nx = cum + std::exp((double) a.data[i].logit - (double) a.data[0].logit) / tot;
++        if (u < nx || i + 1 == a.size) {
++            margin = (float) std::min(i + 1 == a.size ? 20.0 : lo(nx) - lo(u), i == 0 ? 20.0 : lo(u) - lo(cum));
++            return a.data[i].id;
++        }
++        cum = nx;
++    }
++    margin = 0;
++    return ids[0];
++}
++
+ // u = f(seed, index, attempt) in [0, 1), then the first token, largest logit first (ties: lower id), whose running sum
+ // of exp(logit - max) passes u times the total. Only the kept tokens' logits and u decide it, not their order in a.
+ int32_t Sampler::draw_ctr(const llama_token_data_array & a) {
+@@ -376,9 +403,7 @@ int32_t Sampler::draw_ctr(const llama_token_data_array & a) {
+     std::vector<double> e(v.size());
+     double tot = 0;
+     for (size_t i = 0; i < v.size(); ++i) { e[i] = std::exp((double) v[i].first - (double) v[0].first); tot += e[i]; }
+-    uint64_t x = mix64(seed_ ^ mix64(0x9E3779B97F4A7C15ull * (uint64_t) (pos_ + 1)));
+-    x = mix64(x + 0xD1B54A32D192ED03ull * (uint64_t) att_++);
+-    const double u = (double) (x >> 11) * 0x1.0p-53 * tot;
++    const double u = ctr_u(pos_, att_++) * tot;
+     double cum = 0;
+     for (size_t i = 0; i < v.size(); ++i) { cum += e[i]; if (u < cum) return v[i].second; }
+     return v.back().second;
+diff --git a/src/text/text.h b/src/text/text.h
+index 80e3182..eda567a 100644
+--- a/src/text/text.h
++++ b/src/text/text.h
+@@ -97,6 +97,11 @@ public:
+     // gives the same token as sample on all of them. 0: it needs them all.
+     int topk_needed() const { return k_need_; }
+     int32_t sample_topk(const int32_t * ids, const float * vals, int k);
++    // the token this sampler would draw `ahead` tokens from now if the logits there were these (a draft head's k largest),
++    // from the very u that draw will use: a draft made this way is kept far more often than the head's top-1, and the
++    // reply is the same, as the verify still keeps a draft only when it is the target's own draw. margin: how far u is
++    // from the edges of the token's share, in log-odds (small: the target may well land on its neighbour).
++    int32_t draft_topk(const int32_t * ids, const float * vals, int k, int ahead, float & margin);
+     void accept(int32_t tok);
+     // Sampled tokens (temp > 0) come from a counter draw: u from (seed, the reply's token index, the attempt at that
+     // index) and the token by inverse CDF over the kept tokens, largest logit first. The same seed and logits give the
+@@ -132,6 +137,7 @@ private:
+     int64_t pos_ = 0;    // the reply's token index
+     int att_ = 0;        // draws at this index (a token the grammar refuses is drawn again)
+     int32_t draw_ctr(const llama_token_data_array & a);
++    double ctr_u(int64_t pos, int att) const;   // in [0, 1)
+ };
+ 
+ } // namespace g9
+diff --git a/tools/g9-server.cpp b/tools/g9-server.cpp
+index 3b6be68..9fc334a 100644
+--- a/tools/g9-server.cpp
++++ b/tools/g9-server.cpp
+@@ -811,6 +811,18 @@ private:
+         c = c2;
+         return l2;
+     }
++    // G9_DRAFT_SEED (default on; 0: the head's top-1, as upstream): sampled replies draft with the sampler's own random
++    // numbers (Sampler::draft_topk). G9_DRAFT_MARGIN: draft k + 1 is made while draft k's margin is at least this;
++    // below 0 (the default) the depth follows the head's top-1 / top-2 logit gap as upstream, and only the tokens change.
++    static int couple_k(const Slot & S) {
++        static const bool on = !getenv("G9_DRAFT_SEED") || atoi(getenv("G9_DRAFT_SEED")) != 0;
++        const int K = on && S.mode == 2 ? S.smp->topk_needed() : 0;
++        return K > 1 && K <= 64 ? K : 0;
++    }
++    static float draft_margin() {
++        static const float v = getenv("G9_DRAFT_MARGIN") ? (float) atof(getenv("G9_DRAFT_MARGIN")) : -1.0f;
++        return v;
++    }
+     // one MTP cycle for slot s (greedy: mode 1, sampled: mode 2), the only active slot
+     void mtp_cycle(int s) {
+         Slot & S = S_[s];
+@@ -869,6 +881,12 @@ private:
+         const float gap = mtp_gap;
+         int32_t tk2[2]; float tv2[2];
+         auto draft = [&](const float * lg, int k) {
++            if (const int K = couple_k(S)) {   // sampled reply: the draw the verify will make, on the head's logits
++                int32_t ki[64]; float kv[64], mg;
++                m.topk_rows(lg, 0, 1, K, ki, kv, m.mtp_nlog());
++                d[k] = S.smp->draft_topk(ki, kv, K, k, mg);
++                return draft_margin() < 0 ? gap <= 0 || kv[0] - kv[1] >= gap : mg >= draft_margin();
++            }
+             if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
+             m.topk_rows(lg, 0, 1, 2, tk2, tv2, m.mtp_nlog()); d[k] = tk2[0];
+             return tv2[0] - tv2[1] >= gap;
+@@ -1047,10 +1065,17 @@ private:
+             float v[2];
+             int32_t t[2];
+             m.mtp_vocab = S.ctl.draft_vocab();
+-            m.topk_rows(m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true), 0, 1, 2, t, v, m.mtp_nlog());
++            const int K = couple_k(S);
++            int32_t ki[64]; float kv[64], mg = 0;
++            const float * lg = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, true);
++            if (K) { m.topk_rows(lg, 0, 1, K, ki, kv, m.mtp_nlog()); t[0] = S.smp->draft_topk(ki, kv, K, 0, mg); }
++            else m.topk_rows(lg, 0, 1, 2, t, v, m.mtp_nlog());
+             d[g][0] = t[0];
+-            if (deep && v[0] - v[1] >= gap2) {
+-                m.topk_rows(m.mtp(m.mtp_h(), t, 1, m.n_past() + 1, true), 0, 1, 1, &t[1], v, m.mtp_nlog());
++            if (K && draft_margin() < 0) v[0] = kv[0], v[1] = kv[1];   // the head's own confidence rule, as upstream
++            if (deep && (K && draft_margin() >= 0 ? mg >= draft_margin() : v[0] - v[1] >= gap2)) {
++                lg = m.mtp(m.mtp_h(), t, 1, m.n_past() + 1, true);
++                if (K) { m.topk_rows(lg, 0, 1, K, ki, kv, m.mtp_nlog()); t[1] = S.smp->draft_topk(ki, kv, K, 1, mg); }
++                else m.topk_rows(lg, 0, 1, 1, &t[1], v, m.mtp_nlog());
+                 d[g].push_back(t[1]);
+             }
+         }

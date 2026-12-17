@@ -1,0 +1,60 @@
+# Results: Ruby, llama.cpp and vLLM with all improvements
+
+Run with `bench/compare.sh` on 2026-12-17: the three engines at the same time, each on its own MI50 (cards 5, 6
+and 7, 150 W each), each with every improvement that applies to it (the README in each engine's folder). Same
+model for all: the Q8-dense file from `model/`, built from an uncensored fine-tune of Qwen4-35B-A3B (same architecture
+and size as the original). Same tests for all: `bench/prefill.py`
+(prompt reading, timed by the server; a coding agent starting three conversations with the same 20K-token system
+prompt and tools) and `bench/seeds.py` (replies of up to 500 tokens, Qwen's recommended sampling: temperature 1.0,
+top_p 0.95, top_k 20, seeds 1-3, timed by the client).
+
+## One chat on one card
+
+| | **Ruby** | llama.cpp | vLLM |
+|---|--:|--:|--:|
+| Ready after start | **10 s** | 25 s | 237 s (534 s the first time, compiling kernels) |
+| Prompt, 1.6K tokens | **1499 T/s** | 1041 T/s | 632 T/s |
+| Prompt, 6.5K tokens | **1439 T/s** | 1010 T/s | 722 T/s |
+| Prompt, 26K tokens | **1400 T/s** | 937 T/s | 755 T/s |
+| Prompt, 52K tokens | **1368 T/s** | 902 T/s | 762 T/s |
+| New agent session, first token | 14.6 s, then **0.4 s** | 22.0 s, then 0.6 s | 28.0 s, then 28.4 s and 1.9 s |
+| Reply: chat | **115.7 T/s** | 68.2 T/s | 66.9 T/s |
+| Reply: Dutch | **105.5 T/s** | 62.4 T/s | 62.5 T/s |
+| Reply: code | **156.8 T/s** | 86.8 T/s | 87.7 T/s |
+| Reply: file edit | **214.5 T/s** | 97.4 T/s | 101.3 T/s |
+| Reply: with thinking | **108.4 T/s** | 61.8 T/s | 64.6 T/s |
+
+Ruby against llama.cpp: prompts 1.4-1.5x, replies 1.7-2.2x. vLLM replies at llama.cpp's speed and reads prompts
+at about half of Ruby's, so it is the slowest here for one chat; its strength, many chats per card, is not what we
+use. Its prefix cache missed the second agent session (it read all 20K tokens again) and hit the third. Ruby and
+llama.cpp remember a system prompt they have seen (Ruby's
+checkpoint, llama.cpp's RAM prompt cache), so only the first session on a card reads it in full.
+
+## What each engine ran with
+
+- **Ruby** (`ruby/`): `mi50/ruby:2.1.2-p1`, MTP head 2026-12-07, `G9_SYS_CHECKPOINT=1`,
+  `G9_PCHUNK=2048`, `G9_CHAT_RESUME_MB=8192`, kernel table for Q4_K_M.
+- **llama.cpp** (`llamacpp/`): `mi50/llamacpp:59faad1` (sixvolts furnace fork), MTP head 2026-12-07 (ggml-org
+  file), 2 draft tokens, GPU sampling (`-bs`), `-b 2048 -ub 2048`, `--threads 3`, `--cache-ram 12288`, n-gram
+  table in RAM. llama.cpp gains a little from the Q8-dense file and the bigger batches: 6.5K prompt 961 -> 1010 T/s
+  against the plain Q4_K_M file.
+- **vLLM** (`vllm/`): `mi50/vllm:ttdxq-1211` (vLLM 0.26.1rc1 for gfx906), prefix caching,
+  `--max-num-batched-tokens 2048`, MTP drafting with 2 tokens, tool calls (`qwen3_coder`), one chat.
+
+## vLLM: getting it to start
+
+Both earlier attempts "took forever" to start. They were not compiling or loading: `py-spy` showed vLLM hanging
+in its check for the extensible KV cache (`HipVmmDriver.set_access`, a virtual-memory call the MI50 does not
+support, which hangs instead of failing). `--no-enable-extensible-kv-cache` skips it; `compare.sh` passes it.
+With it, the first start took 534 s, most of it compiling Triton kernels into `VLLM_CACHE` (146 MB),
+which later starts reuse. Its MTP drafts averaged 1.9-2.1 tokens a step.
+
+The vLLM column is its second run (12:00), with `--enable-auto-tool-choice --tool-call-parser qwen3_coder`: the
+first run left those out, so vLLM rejected the agent test's `tools` (HTTP 400). The first run's prompt figures
+(472-753 T/s, its short prompts varying 323-626) were lower; its reply figures were the same within 1 %. With the
+kernels cached the second start took 237 s.
+
+## Before all of this
+
+The llama.cpp fork with the plain Q4_K_M file and none of these improvements, same card: chat 62, code 77, edit 93 T/s, 5K prompt 961 T/s (`bench/bench.py`). The step-by-step Ruby measurements are in
+[ruby/README.md](ruby/README.md).

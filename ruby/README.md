@@ -1,0 +1,103 @@
+# Ruby: the fastest of the three here
+
+[Ruby](https://github.com/G0ldd1/ruby-gfx906) (MIT), an inference engine written for gfx906, at a release (`REF` in
+`build.sh`, default v2.1.2), plus the patches in `patches/`. Ruby has its own GPU kernels for this card (decode matvecs, MoE experts,
+Gated DeltaNet, QSA attention), MTP drafting that checks drafts in fewer passes over the weights, and drafts copied
+from the chat for file edits. Its API is OpenAI-compatible and returns the same `timings` llama-server does, so
+tools written for llama-server work with it.
+
+## Our improvements
+
+| | Setting | Effect on one card |
+|---|---|---|
+| Qwen's MTP head of 2026-12-07 | `--mtp-file` with `mtp-Qwen4-35B-A3B-1207-Q8_0.gguf` | better drafts (the head file sets depth 4, gap 4) |
+| Kernel table | `G9_TUNE` in `Dockerfile` | Ruby's tuned choices for Q4_K_M (it picks them by file name) |
+| System-prompt checkpoint | `G9_SYS_CHECKPOINT=1` | new coding-agent session: first token 17 s -> 0.4 s |
+| Prompt chunk 2048 | `G9_PCHUNK=2048` | prompts +7 % |
+| Q8-dense model file | `../model/` | prompts +8 %, replies +15-28 % |
+| Conversations kept in RAM | `G9_CHAT_RESUME_MB=8192` (with `--ulimit memlock=-1`) | a chat that comes back to a card is not read again |
+| Drafting with the sampler's draw | `patches/01-...`, off (`G9_DRAFT_SEED=0`) | no net gain, see below |
+
+## Measured
+
+One MI50 at 150 W, a Q4_K_M GGUF of Qwen4-35B-A3B (an uncensored fine-tune, same architecture and size), sampling
+at temperature 1.0, top_p 0.95, top_k 20, one chat, 2026-12-16/17. `../bench/bench.py`, same card and session for every row:
+
+| tok/s | llama.cpp (gfx906 fork) | llama.cpp, new MTP head and `-bs` | **Ruby** |
+|---|--:|--:|--:|
+| chat | 62 | 68 | **93** (+50 %) |
+| code | 77 | 83 | **117** (+52 %) |
+| file edit | 93 | 99 | **169** (+82 %) |
+| prompt of 5K tokens | 961 | 952 | **1200** (+25 %) |
+
+Ruby with 8 chats on one card (`SLOTS=8`): 117 tok/s in total at 2, 156 at 4, 179 at 8. Slower per chat than
+a card each, so with eight cards we run one chat per card.
+
+`../bench/answers.py` passes on Ruby: maths, Dutch, effort off, a tool call and its result, a streamed tool call,
+an image, and a needle in a 59K-token prompt.
+
+## Prompt reading and the model file (2026-12-17)
+
+`../bench/prefill.py` on one card: fresh prompts of several lengths, and a coding agent starting three new conversations
+with the same 20K-token system prompt and tools. Each change on top of the row above it; base ran twice, 1-2 % apart.
+
+| | 1.6K | 6.5K | 26K | 52K tokens | new agent chat, first token |
+|---|--:|--:|--:|--:|--:|
+| Ruby 2.1.2 with the head and table above | 1278 | 1218 | 1192 | 1176 | 17.0 s |
+| + `G9_SYS_CHECKPOINT=1` | 1258 | 1218 | 1192 | 1176 | **0.4 s** (first one 17 s) |
+| + `G9_PCHUNK=2048` | 1352 | 1304 | 1283 | 1257 | 0.4 s |
+| + Q8-dense model file | **1464** | **1420** | **1390** | **1363** | 0.4 s |
+| (`G9_PCHUNK=4096` instead) | 1363 | 1307 | 1293 | 1278 | 0.4 s |
+
+**Q8-dense file** (`../model/hybrid.py`): our Q4_K_M file with its dense weights (attention, GDN out, shared expert;
+220 tensors) copied raw from the Q8_0 file of the same repo; the experts are byte-identical. Ruby's prefill GEMMs
+read Q8_0 directly and convert other types to int8 again for every chunk, and its decode matvecs are faster on
+Q8_0 too. +0.6 GB VRAM, more precise dense weights. Replies with `../bench/seeds.py`, same settings otherwise:
+
+| tok/s | chat | Dutch | code | edit | thinking |
+|---|--:|--:|--:|--:|--:|
+| Q4_K_M file | 100.8 | 88.9 | 131.4 | 167.4 | 94.5 |
+| **Q8-dense file** | **116.5** | **105.9** | **157.0** | **214.4** | **109.0** |
+
+`../bench/answers.py`: all pass on the Q8-dense file.
+
+## What we tried on top (bench/seeds.py, fixed seeds: identical text in every arm)
+
+| tok/s | chat | Dutch | code | edit | thinking |
+|---|--:|--:|--:|--:|--:|
+| Ruby 2.1.2 as released | 98.7 | 87.1 | 130.1 | 162.4 | 93.4 |
+| + kernel table for our file (`G9_TUNE`) | 101.0 | 88.8 | 131.5 | 162.2 | 94.5 |
+| + drafts from the sampler's draw, margin 1 | 90.3 | 79.5 | 124.2 | 171.5 | 85.7 |
+| + drafts from the sampler's draw, Ruby's depth | 98.1 | 87.7 | 128.6 | 164.2 | 92.6 |
+| `G9_MTP_GAP=2` / `6` | 98.9 / 100.2 | 84.2 / 90.2 | 130.8 / 128.4 | 169.3 / 169.3 | 91.7 / 94.3 |
+| `G9_PLE_PF=0` | 98.1 | 88.0 | 128.8 | 164.2 | 92.7 |
+
+Run-to-run noise is about 2-3 %, so only the drafting row with margin 1 is a real change, and it trades chat for
+edits. Ruby as released is already at its best for one chat on our card.
+
+- **Kernel table.** Ruby picks its tuned kernel choices by file name, and our file's name does not match
+  Unsloth's. The image points `G9_TUNE` at the table for the same quant. Within noise, kept because it is
+  what Ruby measured best.
+- **Drafting with the sampler's draw** (`patches/01-draft-with-the-samplers-draw.patch`). At temperature 1 the
+  reply is a random draw from the model's top tokens, and Ruby's MTP head drafts its top-1, so a draft only
+  survives when the draw lands on it. Ruby's draw is a counter draw (seed and position), so the draft can make
+  the very same draw on the head's distribution. Drafts are then kept more often (0.78 -> 0.93 a cycle on chat),
+  and the text stays byte-identical, as the verify is unchanged. But each cycle costs more (19 -> 23 ms: a top-20
+  on every draft, and the margin rule drafts deeper), which eats the gain, and with Ruby's own depth rule it is
+  even. Off in our setup (`G9_DRAFT_SEED=0`); `G9_DRAFT_MARGIN` sets the rule.
+
+## Use
+
+From the repository's top folder:
+
+```bash
+ruby/build.sh dev                                          # mi50/ruby:dev (first build ~12 minutes)
+bench/ab.sh "name|mi50/ruby:dev|-e G9_X=1" ...             # A/B on CARD (default 7)
+docker run -d --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined --ulimit memlock=-1 \
+  -e ROCR_VISIBLE_DEVICES=0 -v /srv/models/qwen4-35b-a3b:/models:ro -p 8080:8080 \
+  -e MODEL=Qwen4-35B-A3B-Q4_K_M-Q8dense.gguf -e CTX=131072 -e G9_SYS_CHECKPOINT=1 -e G9_PCHUNK=2048 \
+  -e G9_CHAT_RESUME_MB=8192 -e G9_DRAFT_SEED=0 -e ARGS="--mtp-file /models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf" \
+  mi50/ruby:2.1.2-p1                                       # serve one card
+```
+
+A new patch goes in `patches/` (a `git diff` against the Ruby release), built under a new tag.
