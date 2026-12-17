@@ -39,59 +39,83 @@ jobs:
 
   ruby:
     runs-on: ubuntu-latest
+    env:
+      ENGINE: ruby
+      IMG: ghcr.io/pescheckit/mi50-ruby
     timeout-minutes: 330
     steps:
       - uses: actions/checkout@v4
+      - &key
+        name: Already built from these sources?
+        id: key
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null
+          KEY=$( (grep "^${ENGINE^^}_" sources.env; git ls-files -z "$ENGINE" src.sh | sort -z | xargs -0 sha256sum) | sha256sum | cut -c1-12)
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+          if docker manifest inspect "$IMG:src-$KEY" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"; echo "$IMG:src-$KEY already published: nothing to build"
+          fi
       - &free
         name: Free disk space (the ROCm images are large)
+        if: steps.key.outputs.skip != 'true'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           docker system prune -af >/dev/null; df -h /
       - &login
         name: Log in to ghcr.io
-        if: env.PUSH == 'true'
+        if: env.PUSH == 'true' && steps.key.outputs.skip != 'true'
         run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-      - run: ./src.sh ruby
+      - if: steps.key.outputs.skip != 'true'
+        run: ./src.sh ruby
       - name: Build Ruby with our patches (Ruby's own Dockerfile, portable CPU code)
+        if: steps.key.outputs.skip != 'true'
         run: |
           . ./sources.env
           # the ROCm package server is often down and the base image has everything; keep the tune tables default
           sed -i '/^FROM mixa3607/a RUN grep -rl arkprojects /etc/apt/sources.list.d | xargs -r rm -f' ruby/src/Dockerfile
-          IMG=ghcr.io/pescheckit/mi50-ruby
           docker build --build-arg RUBY_PORTABLE=ON \
             --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
             --label org.opencontainers.image.revision=${{ github.sha }} \
-            -t $IMG:2.1.2-${GITHUB_SHA::7} -t $IMG:latest ruby/src
+            -t $IMG:src-${{ steps.key.outputs.key }} -t $IMG:2.1.2-${GITHUB_SHA::7} -t $IMG:latest ruby/src
           docker run --rm --entrypoint sh $IMG:latest -c 'ls -la /usr/local/bin/g9-server /usr/local/bin/g9-gen'
           if [ "$PUSH" = true ]; then docker push -a $IMG; fi
 
   llamacpp:
     runs-on: ubuntu-latest
+    env:
+      ENGINE: llamacpp
+      IMG: ghcr.io/pescheckit/mi50-llamacpp
     timeout-minutes: 330
     steps:
       - uses: actions/checkout@v4
+      - *key
       - *free
       - *login
       - name: Build llama.cpp (llamacpp/Dockerfile at the pinned commit)
+        if: steps.key.outputs.skip != 'true'
         run: |
           . ./sources.env
-          IMG=ghcr.io/pescheckit/mi50-llamacpp
           docker build --build-arg REPO=$LLAMACPP_REPO --build-arg REF=$LLAMACPP_REF \
             --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
             --label org.opencontainers.image.revision=${{ github.sha }} \
-            -t $IMG:${LLAMACPP_REF::7} -t $IMG:latest llamacpp
+            -t $IMG:src-${{ steps.key.outputs.key }} -t $IMG:${LLAMACPP_REF::7} -t $IMG:latest llamacpp
           docker run --rm --entrypoint sh $IMG:latest -c 'ls -la /src/build/bin/llama-server'
           if [ "$PUSH" = true ]; then docker push -a $IMG; fi
 
   vllm-image:
     runs-on: ubuntu-latest
+    env:
+      ENGINE: vllm
+      IMG: ghcr.io/pescheckit/mi50-vllm
     needs: vllm
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      - *key
       - *free
       - *login
       - name: Download ttdxq's wheels and build the vLLM image
+        if: steps.key.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -99,11 +123,10 @@ jobs:
           gh release download rocm10.2-beta1-wheel -R ttdxq/gfx906-vllm -D vllm/wheels -p '*.whl' -p '*.tar.gz'
           gh release download rocm10.2-12/11 -R ttdxq/gfx906-vllm -D vllm/wheels -p '*.whl' --clobber
           ls -la vllm/wheels
-          IMG=ghcr.io/pescheckit/mi50-vllm
           docker build \
             --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
             --label org.opencontainers.image.revision=${{ github.sha }} \
-            -t $IMG:ttdxq-1211 -t $IMG:latest vllm
+            -t $IMG:src-${{ steps.key.outputs.key }} -t $IMG:ttdxq-1211 -t $IMG:latest vllm
           rm -rf vllm/wheels
           docker run --rm --entrypoint python $IMG:latest -c 'import importlib.metadata as m; print("vllm", m.version("vllm"))'
           if [ "$PUSH" = true ]; then docker push -a $IMG; fi
