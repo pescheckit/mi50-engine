@@ -1,0 +1,76 @@
+# Checks that every engine still builds from its pinned upstream source (sources.env) plus our patches.
+# Compiles for gfx906 without a GPU.
+name: build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 1"   # weekly: notice when an upstream commit or wheel disappears
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: for f in *.sh */*.sh; do bash -n "$f" && echo "ok $f"; done
+      - run: python3 -m py_compile bench/*.py model/*.py
+
+  vllm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./src.sh vllm
+      - name: The prebuilt wheels the image installs are still published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for tag in rocm10.2-beta1-wheel rocm10.2-12/11; do
+            gh release view "$tag" -R ttdxq/gfx906-vllm --json assets -q '.assets[] | "\(.name) \(.size / 1e6 | floor) MB"' | tee /dev/stderr | grep -q .
+          done
+
+  ruby:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    container: mixa3607/rocm-gfx906:7.14-complete@sha256:2dfc7673bc16a68ad1b3b72d4e9ec9304f335f8a41c037143e58f1541538b3ae
+    steps:
+      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build git ca-certificates
+      - uses: actions/checkout@v4
+      - run: ./src.sh ruby
+      - name: Build g9-server, g9-gen, g9-info for gfx906
+        working-directory: ruby/src
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+            -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm -DRUBY_PORTABLE=ON \
+            -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx906 -DGPU_TARGETS=gfx906
+          ninja -C build g9-server g9-gen g9-info
+          ls -la build/bin/g9-server build/bin/g9-gen build/bin/g9-info
+
+  llamacpp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    container: ubuntu:26.04
+    steps:
+      - run: |
+          for i in 1 2 3 4 5; do apt-get update -qq -o APT::Update::Error-Mode=any && break; sleep 60; done
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            rocm rocm-device-libs-21 cmake git build-essential ca-certificates
+      - uses: actions/checkout@v4
+      - run: ./src.sh llamacpp
+      - name: Build llama-server and llama-bench for gfx906 (the flags of llamacpp/Dockerfile)
+        working-directory: llamacpp/src
+        run: |
+          LLVM=/usr/lib/llvm-21
+          CC=$LLVM/bin/clang CXX=$LLVM/bin/clang++ cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx906 \
+            -DGGML_HIP_GRAPHS=ON -DGGML_CUDA_NO_PEER_COPY=ON \
+            -DCMAKE_HIP_COMPILER=$LLVM/bin/clang++ \
+            -DCMAKE_HIP_FLAGS="--rocm-path=/usr --rocm-device-lib-path=$(ls -d $LLVM/lib/clang/*/amdgcn/bitcode | head -1)" \
+            -DCMAKE_HIP_COMPILER_ROCM_LIB=/usr/lib/x86_64-linux-gnu \
+            -DCMAKE_HIP_LIBRARY_ARCHITECTURE=x86_64-linux-gnu \
+            -DCMAKE_PREFIX_PATH=/usr/lib/x86_64-linux-gnu/cmake \
+            -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
+          cmake --build build -j"$(nproc)" --target llama-server llama-bench
+          ls -la build/bin/llama-server
