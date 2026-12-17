@@ -1,5 +1,5 @@
 # Checks that every engine still builds from its pinned upstream source (sources.env) plus our patches.
-# Compiles for gfx906 without a GPU.
+# Compiles for gfx906 without a GPU, and on main publishes the images to ghcr.io/pescheckit/mi50-{ruby,llamacpp,vllm}.
 name: build
 on:
   push:
@@ -8,6 +8,13 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "0 4 * * 1"   # weekly: notice when an upstream commit or wheel disappears
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  PUSH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
 
 jobs:
   lint:
@@ -32,45 +39,71 @@ jobs:
 
   ruby:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
-    container: mixa3607/rocm-gfx906:7.14-complete@sha256:2dfc7673bc16a68ad1b3b72d4e9ec9304f335f8a41c037143e58f1541538b3ae
+    timeout-minutes: 330
     steps:
-      - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build git ca-certificates
       - uses: actions/checkout@v4
-      - run: ./src.sh ruby
-      - name: Build g9-server, g9-gen, g9-info for gfx906
-        working-directory: ruby/src
+      - &free
+        name: Free disk space (the ROCm images are large)
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
-            -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm -DRUBY_PORTABLE=ON \
-            -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx906 -DGPU_TARGETS=gfx906
-          ninja -C build g9-server g9-gen g9-info
-          ls -la build/bin/g9-server build/bin/g9-gen build/bin/g9-info
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          docker system prune -af >/dev/null; df -h /
+      - &login
+        name: Log in to ghcr.io
+        if: env.PUSH == 'true'
+        run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - run: ./src.sh ruby
+      - name: Build Ruby with our patches (Ruby's own Dockerfile, portable CPU code)
+        run: |
+          . ./sources.env
+          # the ROCm package server is often down and the base image has everything; keep the tune tables default
+          sed -i '/^FROM mixa3607/a RUN grep -rl arkprojects /etc/apt/sources.list.d | xargs -r rm -f' ruby/src/Dockerfile
+          IMG=ghcr.io/pescheckit/mi50-ruby
+          docker build --build-arg RUBY_PORTABLE=ON \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            --label org.opencontainers.image.revision=${{ github.sha }} \
+            -t $IMG:2.1.2-${GITHUB_SHA::7} -t $IMG:latest ruby/src
+          docker run --rm --entrypoint sh $IMG:latest -c 'ls -la /usr/local/bin/g9-server /usr/local/bin/g9-gen'
+          if [ "$PUSH" = true ]; then docker push -a $IMG; fi
 
   llamacpp:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
-    container: ubuntu:26.04
+    timeout-minutes: 330
     steps:
-      - run: |
-          for i in 1 2 3 4 5; do apt-get update -qq -o APT::Update::Error-Mode=any && break; sleep 60; done
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            rocm rocm-device-libs-21 cmake git build-essential ca-certificates
       - uses: actions/checkout@v4
-      - run: ./src.sh llamacpp
-      - name: Build llama-server and llama-bench for gfx906 (the flags of llamacpp/Dockerfile)
-        working-directory: llamacpp/src
+      - *free
+      - *login
+      - name: Build llama.cpp (llamacpp/Dockerfile at the pinned commit)
         run: |
-          LLVM=/usr/lib/llvm-21
-          CC=$LLVM/bin/clang CXX=$LLVM/bin/clang++ cmake -S . -B build \
-            -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx906 \
-            -DGGML_HIP_GRAPHS=ON -DGGML_CUDA_NO_PEER_COPY=ON \
-            -DCMAKE_HIP_COMPILER=$LLVM/bin/clang++ \
-            -DCMAKE_HIP_FLAGS="--rocm-path=/usr --rocm-device-lib-path=$(ls -d $LLVM/lib/clang/*/amdgcn/bitcode | head -1)" \
-            -DCMAKE_HIP_COMPILER_ROCM_LIB=/usr/lib/x86_64-linux-gnu \
-            -DCMAKE_HIP_LIBRARY_ARCHITECTURE=x86_64-linux-gnu \
-            -DCMAKE_PREFIX_PATH=/usr/lib/x86_64-linux-gnu/cmake \
-            -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
-          cmake --build build -j"$(nproc)" --target llama-server llama-bench
-          ls -la build/bin/llama-server
+          . ./sources.env
+          IMG=ghcr.io/pescheckit/mi50-llamacpp
+          docker build --build-arg REPO=$LLAMACPP_REPO --build-arg REF=$LLAMACPP_REF \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            --label org.opencontainers.image.revision=${{ github.sha }} \
+            -t $IMG:${LLAMACPP_REF::7} -t $IMG:latest llamacpp
+          docker run --rm --entrypoint sh $IMG:latest -c 'ls -la /src/build/bin/llama-server'
+          if [ "$PUSH" = true ]; then docker push -a $IMG; fi
+
+  vllm-image:
+    runs-on: ubuntu-latest
+    needs: vllm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - *free
+      - *login
+      - name: Download ttdxq's wheels and build the vLLM image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p vllm/wheels
+          gh release download rocm10.2-beta1-wheel -R ttdxq/gfx906-vllm -D vllm/wheels -p '*.whl' -p '*.tar.gz'
+          gh release download rocm10.2-12/11 -R ttdxq/gfx906-vllm -D vllm/wheels -p '*.whl' --clobber
+          ls -la vllm/wheels
+          IMG=ghcr.io/pescheckit/mi50-vllm
+          docker build \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            --label org.opencontainers.image.revision=${{ github.sha }} \
+            -t $IMG:ttdxq-1211 -t $IMG:latest vllm
+          rm -rf vllm/wheels
+          docker run --rm --entrypoint python $IMG:latest -c 'import importlib.metadata as m; print("vllm", m.version("vllm"))'
+          if [ "$PUSH" = true ]; then docker push -a $IMG; fi

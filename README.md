@@ -34,6 +34,16 @@ Shared by every engine:
 - [sources.env](sources.env) and [src.sh](src.sh): each engine's upstream commit; `./src.sh ruby` clones it into
   `ruby/src` with our patches applied (also `llamacpp`, `vllm`, `all`).
 
+## Images
+
+CI builds every engine from the pinned sources on each push to main and publishes it:
+
+```bash
+docker pull ghcr.io/pescheckit/mi50-ruby:latest       # Ruby plus our patches (portable CPU code)
+docker pull ghcr.io/pescheckit/mi50-llamacpp:latest   # the gfx906 llama.cpp fork
+docker pull ghcr.io/pescheckit/mi50-vllm:latest       # vLLM from ttdxq's gfx906 wheels
+```
+
 ## Use
 
 On the GPU machine, with Docker and the cards' `/dev/kfd` and `/dev/dri`. Set the paths in `bench/config.sh`
