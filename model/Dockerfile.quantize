@@ -1,0 +1,11 @@
+# llama-quantize (CPU only) from the llama.cpp fork in ../sources.env, for udxl.sh.
+FROM ubuntu:26.04
+RUN for i in 1 2 3; do apt-get update && break; sleep 30; done \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake git build-essential ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+ARG REPO=https://github.com/sixvolts/llamacpp-gfx906-furnace
+ARG REF=6546e4ab6cf7008c043344dcbae5a47a4f4be74e
+RUN git init -q /src && cd /src && git fetch -q --depth 1 $REPO $REF && git checkout -q FETCH_HEAD \
+    && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF \
+    && cmake --build build -j"$(nproc)" --target llama-quantize
+ENTRYPOINT ["/src/build/bin/llama-quantize"]

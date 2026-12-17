@@ -30,6 +30,21 @@ use. Its prefix cache missed the second agent session (it read all 20K tokens ag
 llama.cpp remember a system prompt they have seen (Ruby's
 checkpoint, llama.cpp's RAM prompt cache), so only the first session on a card reads it in full.
 
+## Later the same day: Ruby with the UD-Q4_K_XL file
+
+The table above used the Q8-dense file in all three engines. Ruby then moved to Unsloth's UD-Q4_K_XL mix of the same
+model (`model/udxl.sh`) with `G9_TUNE=/usr/local/tune/Qwen4-35B-A3B-UD-Q4_K_XL.tune`, measured on one card with
+`seeds.py` and `prefill.py` (two rotated rounds, identical):
+
+| | Q8-dense | **UD-Q4_K_XL** | |
+|---|--:|--:|--:|
+| Prompt, 1.6K / 6.5K / 26K tokens | 1483 / 1423 / 1392 | **1623 / 1548 / 1478** | +6-9 % |
+| Reply: chat / Dutch | 116.5 / 106.0 | **163.9 / 150.9** | +41-42 % |
+| Reply: code / edit / thinking | 157.0 / 214.5 / 109.0 | **213.2 / 281.7 / 149.3** | +31-37 % |
+
+Not better here: `G9_LOOKUP_RUN=0` (same speed), `G9_EDIT_CHECKPOINT=1` (about 2 % slower replies). llama.cpp and
+vLLM were not run again with this file.
+
 ## What each engine ran with
 
 - **Ruby** (`ruby/`): `mi50/ruby:2.1.2-p1`, MTP head 2026-12-07, `G9_SYS_CHECKPOINT=1`,

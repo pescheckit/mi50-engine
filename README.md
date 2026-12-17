@@ -15,7 +15,11 @@ the improvements that apply to it and its own measurements.
 
 Shared by every engine:
 
-- [model/](model/): `hybrid.py` builds the **Q8-dense** file: the MoE experts of a Q4_K_M GGUF byte for byte, with
+- [model/](model/): `udxl.sh` builds the **UD-Q4_K_XL** file we serve: Unsloth's UD-Q4_K_XL tensor recipe (read
+  from the headers of `unsloth/Qwen4-35B-A3B-GGUF`) applied to the Q8_0 GGUF of any Qwen4-35B-A3B fine-tune, with
+  Unsloth's importance matrix. With Ruby and its `Qwen4-35B-A3B-UD-Q4_K_XL.tune`: replies +31-41 % and prompts
+  +6-9 % over the Q8-dense file.
+  `hybrid.py` builds the earlier **Q8-dense** file: the MoE experts of a Q4_K_M GGUF byte for byte, with
   the dense weights (attention, GDN out, shared expert) copied raw from the Q8_0 GGUF of the same model. With Ruby:
   prompts +8 %, replies +15-28 %, 0.6 GB more VRAM.
 - [bench/](bench/): benchmarks over the OpenAI API, for any engine:
@@ -27,12 +31,16 @@ Shared by every engine:
   - `ab.sh`: A/B of Ruby settings or images on one card;
   - `compare.sh`: the three engines at once, one card each.
 
+- [sources.env](sources.env) and [src.sh](src.sh): each engine's upstream commit; `./src.sh ruby` clones it into
+  `ruby/src` with our patches applied (also `llamacpp`, `vllm`, `all`).
+
 ## Use
 
 On the GPU machine, with Docker and the cards' `/dev/kfd` and `/dev/dri`. Set the paths in `bench/config.sh`
 (model folder, model file, results folder), then:
 
 ```bash
+model/udxl.sh /models Qwen4-35B-A3B-Q8_0.gguf imatrix_unsloth.gguf Qwen4-35B-A3B-UD-Q4_K_XL.gguf   # ~6 min, CPU
 python3 model/hybrid.py Qwen4-35B-A3B-Q4_K_M.gguf Qwen4-35B-A3B-Q8_0.gguf Qwen4-35B-A3B-Q4_K_M-Q8dense.gguf
 ruby/build.sh 2.1.2-p1                                    # mi50/ruby:2.1.2-p1 (first build ~12 minutes)
 bench/ab.sh "base|mi50/ruby:2.1.2-p1|" "chunk|mi50/ruby:2.1.2-p1|-e G9_PCHUNK=2048"   # A/B on CARD (default 7)

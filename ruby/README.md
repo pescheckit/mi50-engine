@@ -14,7 +14,8 @@ tools written for llama-server work with it.
 | Kernel table | `G9_TUNE` in `Dockerfile` | Ruby's tuned choices for Q4_K_M (it picks them by file name) |
 | System-prompt checkpoint | `G9_SYS_CHECKPOINT=1` | new coding-agent session: first token 17 s -> 0.4 s |
 | Prompt chunk 2048 | `G9_PCHUNK=2048` | prompts +7 % |
-| Q8-dense model file | `../model/` | prompts +8 %, replies +15-28 % |
+| Q8-dense model file (replaced) | `../model/hybrid.py` | prompts +8 %, replies +15-28 % |
+| **UD-Q4_K_XL model file** | `../model/udxl.sh` + `G9_TUNE` | on top of Q8-dense: prompts +6-9 %, replies +31-41 % |
 | Conversations kept in RAM | `G9_CHAT_RESUME_MB=8192` (with `--ulimit memlock=-1`) | a chat that comes back to a card is not read again |
 | Drafting with the sampler's draw | `patches/01-...`, off (`G9_DRAFT_SEED=0`) | no net gain, see below |
 
@@ -60,6 +61,19 @@ Q8_0 too. +0.6 GB VRAM, more precise dense weights. Replies with `../bench/seeds
 | **Q8-dense file** | **116.5** | **105.9** | **157.0** | **214.4** | **109.0** |
 
 `../bench/answers.py`: all pass on the Q8-dense file.
+
+**UD-Q4_K_XL file** (`../model/udxl.sh`, served since 2026-12-17): Unsloth's UD-Q4_K_XL recipe, read from the tensor
+types in their GGUF headers (gate/up experts Q4_K in layers 0-23 and Q5_K above, down experts Q5_K/Q6_K, dense
+weights Q8_0, embeddings IQ4_NL), applied to the uncensored Q8_0 file with Unsloth's importance matrix, plus Ruby's
+`Qwen4-35B-A3B-UD-Q4_K_XL.tune`. 35.6 GB. Same seeds, two rotated rounds each, identical results in both:
+
+| tok/s | chat | Dutch | code | edit | thinking | prompt 1.6K | 6.5K | 26K |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| Q8-dense file | 116.5 | 106.0 | 157.0 | 214.5 | 109.0 | 1483 | 1423 | 1392 |
+| **UD-Q4_K_XL file** | **163.9** | **150.9** | **213.2** | **281.7** | **149.3** | **1623** | **1548** | **1478** |
+
+Tried in the same session, not deployed: `G9_LOOKUP_RUN=0` (Ruby issue #24: same speed here), `G9_EDIT_CHECKPOINT=1`
+(about 2 % slower replies).
 
 ## What we tried on top (bench/seeds.py, fixed seeds: identical text in every arm)
 
