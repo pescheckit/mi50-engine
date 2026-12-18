@@ -2,7 +2,7 @@
 # Builds $IMAGE (default mi50/ruby:<tag>): Ruby at REF plus patches/. Usage: ruby/build.sh [tag]
 set -euo pipefail
 cd "$(dirname "$0")"
-TAG=${1:-dev} REF=${REF:-v2.1.2} IMAGE=${IMAGE:-${IMAGE_PREFIX:-mi50}/ruby}
+TAG=${1:-dev} REF=${REF:-v2.1.3} IMAGE=${IMAGE:-${IMAGE_PREFIX:-mi50}/ruby}
 BASE=${IMAGE}-base:${REF#v}
 if docker image inspect $IMAGE:$TAG >/dev/null 2>&1 && [ "$TAG" != dev ]; then echo "$IMAGE:$TAG already there"; exit 0; fi
 if ! docker image inspect $BASE >/dev/null 2>&1; then

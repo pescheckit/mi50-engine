@@ -1,6 +1,6 @@
 #!/bin/bash
 # Ruby, llama.cpp and vLLM side by side, each on its own card with all of its improvements (the README in each
-# engine's folder), measured with the same prefill.py and seeds.py. bench/compare.sh [engines]
+# engine's folder), measured with the same prefill.py, seeds.py and code.py (programming tasks). bench/compare.sh [engines]
 # (default "ruby llamacpp vllm", on RUBY_CARD 5, LLAMACPP_CARD 6, VLLM_CARD 7). Each card is given back as soon as
 # its engine is done. Results: $RESULTS/cmp-<engine>.txt, server logs $RESULTS/cmp-<engine>.log
 B=$(cd "$(dirname "$0")" && pwd); . "$B/config.sh"; . "$B/card.sh"
@@ -17,11 +17,12 @@ run() {  # engine card port start-timeout-s docker-args...
     sleep 5; done
   { echo "=== $e on card $n, ready after $(( $(date +%s) - s ))s"
     python3 "$B/prefill.py" --url http://127.0.0.1:$p/v1
-    python3 "$B/seeds.py" --url http://127.0.0.1:$p/v1; } > "$out" 2>&1
+    python3 "$B/seeds.py" --url http://127.0.0.1:$p/v1
+    echo "--- programming (code.py)"; python3 "$B/code.py" --url http://127.0.0.1:$p/v1; } > "$out" 2>&1
   docker logs $c > "$RESULTS/cmp-$e.log" 2>&1
 }
-ruby() { run ruby ${RUBY_CARD:-5} 8085 600 -e MODEL="$MODEL" -e CTX="$CTX" -e G9_CHAT_RESUME_MB=8192 -e G9_DRAFT_SEED=0 \
-  -e G9_SYS_CHECKPOINT=1 -e G9_PCHUNK=2048 -e ARGS="--mtp-file /mtp/$RUBY_MTP" $IMAGE_PREFIX/ruby:${RUBY_TAG:-2.1.2-p1}; }
+ruby() { run ruby ${RUBY_CARD:-5} 8085 600 -e MODEL="$MODEL" -e CTX="$CTX" -e G9_CHAT_RESUME_MB=8192 -e G9_MTP_JOINT=0 \
+  -e G9_SYS_CHECKPOINT=1 -e G9_PCHUNK=2048 -e ARGS="--mtp-file /mtp/$RUBY_MTP" $IMAGE_PREFIX/ruby:${RUBY_TAG:-2.1.3-p3}; }
 llamacpp() { run llamacpp ${LLAMACPP_CARD:-6} 8086 900 $IMAGE_PREFIX/llamacpp:${LLAMACPP_TAG:-59faad1} --model /models/$MODEL \
   --model-draft /mtp/$GGML_MTP --spec-type draft-mtp --spec-draft-n-max 2 -bs \
   --n-gpu-layers 99 --flash-attn on --ctx-size $CTX --parallel 1 --jinja --override-tensor per_layer_token_embd=CPU \

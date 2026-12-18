@@ -76,7 +76,7 @@ jobs:
           docker build --build-arg RUBY_PORTABLE=ON \
             --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
             --label org.opencontainers.image.revision=${{ github.sha }} \
-            -t $IMG:src-${{ steps.key.outputs.key }} -t $IMG:2.1.2-${GITHUB_SHA::7} -t $IMG:latest ruby/src
+            -t $IMG:src-${{ steps.key.outputs.key }} -t $IMG:2.1.3-${GITHUB_SHA::7} -t $IMG:latest ruby/src
           docker run --rm --entrypoint sh $IMG:latest -c 'ls -la /usr/local/bin/g9-server /usr/local/bin/g9-gen'
           if [ "$PUSH" = true ]; then for i in 1 2 3; do docker push -a $IMG && break; [ $i = 3 ] && exit 1; sleep 30; done; fi
 

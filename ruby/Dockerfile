@@ -1,7 +1,7 @@
 # Ruby (github.com/G0ldd1/ruby-gfx906, MIT) plus the patches in patches/. Build with build.sh: the base is
 # built once from the unpatched release (~12 minutes, nearly all of it GPU kernels); a patch that leaves the
 # kernels alone then rebuilds in about a minute.
-ARG BASE=mi50/ruby-base:2.1.2
+ARG BASE=mi50/ruby-base:2.1.3
 FROM ${BASE}
 COPY patches /patches
 RUN cd /opt/ruby && for p in /patches/*.patch; do echo "== $p" && git apply --whitespace=nowarn "$p"; done \

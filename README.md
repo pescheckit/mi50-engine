@@ -52,8 +52,8 @@ On the GPU machine, with Docker and the cards' `/dev/kfd` and `/dev/dri`. Set th
 ```bash
 model/udxl.sh /models Qwen4-35B-A3B-Q8_0.gguf imatrix_unsloth.gguf Qwen4-35B-A3B-UD-Q4_K_XL.gguf   # ~6 min, CPU
 python3 model/hybrid.py Qwen4-35B-A3B-Q4_K_M.gguf Qwen4-35B-A3B-Q8_0.gguf Qwen4-35B-A3B-Q4_K_M-Q8dense.gguf
-ruby/build.sh 2.1.2-p1                                    # mi50/ruby:2.1.2-p1 (first build ~12 minutes)
-bench/ab.sh "base|mi50/ruby:2.1.2-p1|" "chunk|mi50/ruby:2.1.2-p1|-e G9_PCHUNK=2048"   # A/B on CARD (default 7)
+ruby/build.sh 2.1.3-p3                                    # mi50/ruby:2.1.3-p3 (first build ~12 minutes)
+bench/ab.sh "base|mi50/ruby:2.1.3-p3|" "chunk|mi50/ruby:2.1.3-p3|-e G9_PCHUNK=2048"   # A/B on CARD (default 7)
 BENCH=prefill.py bench/ab.sh ...                          # prompt reading instead of seeds.py
 bench/compare.sh                                          # Ruby, llama.cpp, vLLM on cards 5, 6, 7
 ```

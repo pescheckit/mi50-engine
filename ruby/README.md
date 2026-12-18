@@ -1,7 +1,7 @@
 # Ruby: the fastest of the three here
 
 [Ruby](https://github.com/G0ldd1/ruby-gfx906) (MIT), an inference engine written for gfx906, at a release (`REF` in
-`build.sh`, default v2.1.2), plus the patches in `patches/`. Ruby has its own GPU kernels for this card (decode matvecs, MoE experts,
+`build.sh`, default v2.1.3), plus the patches in `patches/`. Ruby has its own GPU kernels for this card (decode matvecs, MoE experts,
 Gated DeltaNet, QSA attention), MTP drafting that checks drafts in fewer passes over the weights, and drafts copied
 from the chat for file edits. Its API is OpenAI-compatible and returns the same `timings` llama-server does, so
 tools written for llama-server work with it.
@@ -17,7 +17,26 @@ tools written for llama-server work with it.
 | Q8-dense model file (replaced) | `../model/hybrid.py` | prompts +8 %, replies +15-28 % |
 | **UD-Q4_K_XL model file** | `../model/udxl.sh` + `G9_TUNE` | on top of Q8-dense: prompts +6-9 %, replies +31-41 % |
 | Conversations kept in RAM | `G9_CHAT_RESUME_MB=8192` (with `--ulimit memlock=-1`) | a chat that comes back to a card is not read again |
-| Drafting with the sampler's draw | `patches/01-...`, off (`G9_DRAFT_SEED=0`) | no net gain, see below |
+| **Ruby 2.1.3** | `REF` in `build.sh` | prompts +6-8 % (6.5K-52K tokens), new agent session 13.8 -> 12.8 s |
+| **Edit lookups** from the gfx900 fork (its 5208b68) | `patches/03-...`, on | edits +1-2 %; follows a copy past its breaks and reads `grep -n` and diff output |
+| Draft depth by chain probability, gfx900 fork (its 1f45ea1) | `patches/02-...`, off (`G9_MTP_JOINT=0`) | 3-6 % slower on the MI50 |
+| Drafting with the sampler's draw (until 2.1.2-p1) | dropped | no net gain, see below |
+
+### Ruby 2.1.3 with patches 02 and 03 (2026-12-18)
+
+One MI50 at 150 W, UD-Q4_K_XL file, `bench/suite.py` (`prefill.py`, `seeds.py` and `code.py`, six programming tasks as a
+coding agent sends them). Every arm wrote the same text (same hashes), so only speed differs. Two rounds:
+
+| tok/s | 2.1.2-p1 | 2.1.3 | 2.1.3 + 02 | **2.1.3 + 03, 02 off** |
+|---|--:|--:|--:|--:|
+| prompt 6.5K / 26K / 52K | 1549 / 1481 / 1446 | | | **1648 / 1598 / 1565** |
+| new agent session, 20K tokens | 13.8 s | | | **12.8 s** |
+| chat / code / edit | 163.5 / 212.7 / 281.7 | 163.9 / 213.1 / 281.7 | 154.6 / 205.7 / 268.3 | **164.0 / 213.5 / 285.5** |
+| programming, all six / tool-call edit | 230.0 / 305.6 | 230.7 / 305.5 | 225.8 / 308.1 | 229.1 / **312.1** |
+
+The 2.1.3 column is patch 03 with its switches off (`G9_LOOKUP_ANCHOR=0 G9_LOOKUP_SUBST=0 G9_LOOKUP_TIE=0
+G9_LOOKUP_STRIP=1`), which drafts as 2.1.3 does. The MTP head's own settings stay best: a draft vocabulary of 32K or 98K
+and patch 02's thresholds (`G9_MTP_PMIN` 0.4 / 0.6) gave 220-230 against 229-231 for programming.
 
 ## Measured
 
@@ -98,7 +117,7 @@ edits. Ruby as released is already at its best for one chat on our card.
   the very same draw on the head's distribution. Drafts are then kept more often (0.78 -> 0.93 a cycle on chat),
   and the text stays byte-identical, as the verify is unchanged. But each cycle costs more (19 -> 23 ms: a top-20
   on every draft, and the margin rule drafts deeper), which eats the gain, and with Ruby's own depth rule it is
-  even. Off in our setup (`G9_DRAFT_SEED=0`); `G9_DRAFT_MARGIN` sets the rule.
+  even. Dropped with 2.1.3 (it was off, `G9_DRAFT_SEED=0`); the patch is in this repo's history.
 
 ## Use
 
@@ -110,8 +129,8 @@ bench/ab.sh "name|mi50/ruby:dev|-e G9_X=1" ...             # A/B on CARD (defaul
 docker run -d --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined --ulimit memlock=-1 \
   -e ROCR_VISIBLE_DEVICES=0 -v /srv/models/qwen4-35b-a3b:/models:ro -p 8080:8080 \
   -e MODEL=Qwen4-35B-A3B-Q4_K_M-Q8dense.gguf -e CTX=131072 -e G9_SYS_CHECKPOINT=1 -e G9_PCHUNK=2048 \
-  -e G9_CHAT_RESUME_MB=8192 -e G9_DRAFT_SEED=0 -e ARGS="--mtp-file /models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf" \
-  mi50/ruby:2.1.2-p1                                       # serve one card
+  -e G9_CHAT_RESUME_MB=8192 -e G9_MTP_JOINT=0 -e ARGS="--mtp-file /models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf" \
+  mi50/ruby:2.1.3-p3                                       # serve one card
 ```
 
 A new patch goes in `patches/` (a `git diff` against the Ruby release), built under a new tag.

@@ -1,0 +1,192 @@
+diff --git a/src/core/mtp_head.cpp b/src/core/mtp_head.cpp
+index 8d1f002..22225d9 100644
+--- a/src/core/mtp_head.cpp
++++ b/src/core/mtp_head.cpp
+@@ -107,7 +107,11 @@ MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, con
+     if (c.qwen4) h.def_depth = 2;
+     // the 12-07 head's recorded depth 3 was picked when a 5-column pass cost a second launch over the dense matrices
+     // (mv.hip mv_wide); with one launch depth 4 is faster: a replayed agent session 187 -> 193 tok/s, 5 texts 192 -> 201
+-    if (c.qwen4 && h.depth == 3 && (!getenv("G9_MV_NC6") || atoi(getenv("G9_MV_NC6")) != 0)) { h.depth = 4; h.depth_up = true; }
++    // up to 6 where drafting stops by the chance that all of a cycle's drafts hold (spec_ctl.h DraftStop; G9_MTP_JOINT=0: 4)
++    if (c.qwen4 && h.depth == 3 && (!getenv("G9_MV_NC6") || atoi(getenv("G9_MV_NC6")) != 0)) {
++        h.depth = h.gap > 0 && (!getenv("G9_MTP_JOINT") || atoi(getenv("G9_MTP_JOINT")) != 0) ? 6 : 4;
++        h.depth_up = true;
++    }
+     return h;
+ }
+ 
+diff --git a/src/core/spec_ctl.h b/src/core/spec_ctl.h
+index c5549e0..5d00e0d 100644
+--- a/src/core/spec_ctl.h
++++ b/src/core/spec_ctl.h
+@@ -26,6 +26,7 @@
+ // chat 140.3 -> 140.8, chat with thinking 144.0 -> 143.5, code 165.2 -> 166.7, file edit 170.1 -> 203.4, tool calls
+ // 171.1 -> 183.6, proofreading 170.3 -> 216.4; every output byte-identical to plain decode.
+ #include <algorithm>
++#include <cmath>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <vector>
+@@ -109,6 +110,26 @@ struct SpecCtl {
+     }
+ };
+ 
++// Pescheck port of vega-bench/ruby-gfx900 1f45ea1 (G9_MTP_JOINT, default on): how far to draft with a Qwen4 head file that
++// records a gap (the 12-07 head), in place of that gap. A draft whose best logit leads the next by `lead` is right with
++// probability 1 / (1 + exp(a - b lead)) (their logistic fit over the head's chain, the lead capped), and it only counts when
++// the ones before it are right too. Below G9_MTP_PDROP it is left out; below G9_MTP_PMIN it is checked, but no draft after it.
++struct DraftStop {
++    bool on = false;
++    float a = 0.83f, b = 0.50f, cap = 10, pmin = 0.5f, pdrop = 0.3f, pj = 1;
++    void init(bool def) {
++        on = def && joint();
++        pmin = SpecCtl::envf("G9_MTP_PMIN", pmin); pdrop = SpecCtl::envf("G9_MTP_PDROP", pdrop);
++    }
++    static bool joint() { return SpecCtl::envi("G9_MTP_JOINT", 1) != 0; }
++    // the next draft of this cycle (k: 0 first): 0 leave it out and stop, 1 check it and stop, 2 go on
++    int see(int k, float lead) {
++        if (k == 0) pj = 1;
++        pj /= 1 + std::exp(a - b * std::min(lead, cap));
++        return pj < pdrop ? 0 : pj < pmin ? 1 : 2;
++    }
++};
++
+ // Long lookups by measured rate (Qwen4, one reply writing; G9_LOOKUP, default on): when the end of the context repeats an
+ // earlier stretch of MIN or more tokens, what followed there (up to 7 tokens) can be the drafts. Whether that beats the
+ // MTP head's own drafts depends on the text (a file edit: yes, tool calls: often not), so both are timed on just those
+diff --git a/tools/g9-gen.cpp b/tools/g9-gen.cpp
+index d75c49f..1561aa5 100644
+--- a/tools/g9-gen.cpp
++++ b/tools/g9-gen.cpp
+@@ -202,11 +202,13 @@ int main(int argc, char ** argv) {
+     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: unsupported architecture\n"); return 1; }
+     if (kv_host) setenv("G9_KV_HOST", "1", 1);   // fit_qwen and the constructor read it
+     MtpSettings ms{};
++    bool joint = false;   // the gap is a Qwen4 head file's
+     try {   // the MTP head (built-in, --mtp-file, or a matching mtp-*.gguf next to the model) and its draft settings
+         const MtpHead hd = resolve_mtp_head(argv[1], f, mc.qwen, mtp_file);
+         const bool batchy = check_n || batch || depth || pp || !image.empty();   // runs that take --mtp literally
+         fprintf(stderr, "g9-gen: %s\n", mtp_settings(hd, mc.qwen.has_mtp || !hd.path.empty(), batchy && mtp_d < 0 ? 0 : mtp_d,
+                                                       mtp_gap, draft_vocab, true, sp.temp <= 0, ms).c_str());
++        joint = mc.qwen.qwen4 && !hd.path.empty() && hd.gap > 0 && mtp_gap < 0 && !getenv("G9_MTP_GAP");
+         mtp_d = ms.depth; mtp_file = mtp_d > 0 ? hd.path : "";
+     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+     try {
+@@ -483,12 +485,16 @@ int main(int argc, char ** argv) {
+         const bool prof = getenv("G9_MTP_PROF") != nullptr;
+         m.mtp_vocab = ms.vocab;   // reduced draft vocab (first N ids); --draft-vocab, G9_MTP_VOCAB or the head file
+         // gap g (--mtp-gap, G9_MTP_GAP or the head file): adaptive depth - draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
++        // (a Qwen4 head file's gap: DraftStop in its place, as g9-server)
+         const float gap = ms.gap;
++        DraftStop stop;
++        stop.init(joint);
+         int32_t tk2[2]; float tv2[2]; long dsum = 0;
+-        auto draft = [&](const float * lg, int k) {   // top-1 into d[k]; true when deeper drafting is warranted
+-            if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
++        auto draft = [&](const float * lg, int k) {   // top-1 into d[k]. 0: leave it out, 1: it is the last, 2: go on
++            if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return 2; }
+             m.topk_rows(lg, 0, 1, 2, tk2, tv2, m.mtp_nlog()); d[k] = tk2[0];
+-            return tv2[0] - tv2[1] >= gap;
++            const float lead = tv2[0] - tv2[1];
++            return stop.on ? stop.see(k, lead) : lead >= gap ? 2 : 1;
+         };
+         hipEvent_t pe[4] = {}; double pms[7] = {}; bool p3 = false;
+         if (prof) { for (auto & e : pe) G9_CK(hipEventCreate(&e)); G9_CK(hipEventCreate(&m.prof_lm)); }
+@@ -511,17 +517,17 @@ int main(int argc, char ** argv) {
+             pbeg();
+             const float * lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, d0);
+             pmid();
+-            bool more = d0 ? draft(lgd, 0) : false;
++            int more = d0 ? draft(lgd, 0) : 0;
+             pend(0);
+             const int32_t md0 = d0 ? d[0] : -1;
+             ng = ctl.take(ng, nd.data(), md0);
+             if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
+-            int dd = ng > 0 ? ng : 1;   // drafts this cycle
+-            for (int k = 1; ng == 0 && k < ctl.mtp_depth() && more; ++k) {
++            int dd = ng > 0 ? ng : more > 0;   // drafts this cycle
++            for (int k = 1; ng == 0 && k < ctl.mtp_depth() && more == 2; ++k) {
+                 pbeg();
+                 lgd = m.mtp(m.mtp_h(), &d[k - 1], 1, m.n_past() + k, true);
+                 pmid();
+-                more = draft(lgd, k); ++dd;
++                more = draft(lgd, k); dd += more > 0;
+                 pend(0);
+             }
+             dsum += dd;
+diff --git a/tools/g9-server.cpp b/tools/g9-server.cpp
+index 4654d85..b03e571 100644
+--- a/tools/g9-server.cpp
++++ b/tools/g9-server.cpp
+@@ -301,6 +301,7 @@ struct GenEngine {
+ static int draft_vocab = 0;
+ static bool spec_on = true;   // MtpSettings::spec: off when the depth is a head file's
+ static float mtp_gap = 0;
++static bool joint_on = false;  // the gap is a Qwen4 head file's: DraftStop in its place (spec_ctl.h)
+ // --dflash FILE (or G9_DFLASH), default off: a DFlash2 drafter GGUF for Qwen4-35B-A3B on one card (or --cards): up to 7 drafts
+ // a pass beside the MTP head's; the verify is the same, so the text is too. Needs --mtp on.
+ static std::string dflash_path;
+@@ -574,6 +575,7 @@ private:
+         DflCtl dc;                                // DFlash2: drafts to verify
+         bool keep_pairs = false;                  // settle: append the cycle's pairs to hb
+         bool lk_run = false;                      // the last cycle took a long lookup's drafts, all of them
++        DraftStop stop;                           // a head file's: how far to draft
+         SpecCtl ctl;                              // MTP: depth and lookup drafts (spec_ctl.h)
+         CopyCtl::Reply copy;                      // dense models: this reply's copied stretches
+         std::unique_ptr<Sampler> smp;
+@@ -845,6 +847,7 @@ private:
+             fprintf(stderr, "g9-server: lookup, match length %d: head %ld cycles %.0f tok/s, lookup %ld cycles %.0f tok/s\n", b,
+                     lkc_.arm[b][0].n, 1e3 * lkc_.arm[b][0].rate(), lkc_.arm[b][1].n, 1e3 * lkc_.arm[b][1].rate());
+         S.ctl.init(mtp_d_, m.cfg().qwen4 && spec_on, draft_vocab);
++        S.stop.init(joint_on);
+         S.ctl.toks(T.begin(), T.end());
+         S.ph = m.hpend();
+         const int32_t y = pick(S, row);
+@@ -950,12 +953,14 @@ private:
+         const int np = (int) S.pt.size();
+         SpecCtl & ctl = S.ctl;
+         // gap g (as g9-gen): adaptive depth, draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
++        // (a head file's gap: DraftStop). 0: leave draft k out, 1: it is the last, 2: go on
+         const float gap = mtp_gap;
+         int32_t tk2[2]; float tv2[2];
+         auto draft = [&](const float * lg, int k) {
+-            if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
++            if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return 2; }
+             m.topk_rows(lg, 0, 1, 2, tk2, tv2, m.mtp_nlog()); d[k] = tk2[0];
+-            return tv2[0] - tv2[1] >= gap;
++            const float lead = tv2[0] - tv2[1];
++            return S.stop.on ? S.stop.see(k, lead) : lead >= gap ? 2 : 1;
+         };
+         // lookup drafts over cur then y (spec_ctl.h; G9_NGRAM): fixed tokens like the MTP head's, so the accept rules
+         // below are unchanged (greedy: plain decode's text; sampled: draft k kept with p(draft), else a draw without it)
+@@ -976,17 +981,18 @@ private:
+         const bool d0 = ng == 0 || ctl.mtp_first();
+         m.mtp_vocab = ctl.draft_vocab();
+         const float * lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, d0);
+-        bool more = d0 ? draft(lgd, 0) : false;
++        int more = d0 ? draft(lgd, 0) : 0;
+         const int32_t md0 = d0 ? d[0] : -1;
+         ng = ctl.take(ng, nd.data(), md0);
+         if (lb >= 0 && nd[0] != md0) lb = -1;   // the head disagrees: no offer
+         if (lb >= 0 && dense) ng = cpc_.pick(S.copy, lc, Dmax);
+         else if (lb >= 0 && lkc_.pick(lb)) { ng = lc; S.lk_run = lc == NM - 1; }
+         if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
+-        int dd = ng > 0 ? ng : 1;
+-        for (int k = 1; ng == 0 && k < std::min(Dmax, ctl.mtp_depth()) && more; ++k, ++dd) {
++        int dd = ng > 0 ? ng : more > 0;
++        for (int k = 1; ng == 0 && k < std::min(Dmax, ctl.mtp_depth()) && more == 2; ++k) {
+             lgd = m.mtp(m.mtp_h(), &d[k - 1], 1, m.n_past() + k, true);
+             more = draft(lgd, k);
++            dd += more > 0;
+         }
+         const int D = dd;   // drafts this cycle
+         in[0] = S.y;
+@@ -2861,6 +2867,8 @@ int main(int argc, char ** argv) {
+             MtpSettings ms{};
+             fprintf(stderr, "g9-server: %s\n",
+                     mtp_settings(hd, mc.qwen.has_mtp || !hd.path.empty(), mtp_d, gap_arg, vocab_arg, false, true, ms).c_str());
++            joint_on = mc.qwen.qwen4 && !hd.path.empty() && hd.gap > 0 && gap_arg < 0 && !getenv("G9_MTP_GAP") && DraftStop::joint();
++            if (joint_on) fprintf(stderr, "g9-server: drafts: as long as they are likely all right (G9_MTP_JOINT=0: the head file's gap)\n");
+             mtp_d = ms.depth; mtp_gap = ms.gap; draft_vocab = ms.vocab; spec_on = ms.spec; mtp_file = mtp_d > 0 ? hd.path : "";
+             // G9_MTP_CLAMP (default 1; audit 2): one verify checks at most NMAX tokens, so NMAX - 1 drafts (g9-gen refuses more).
+             // In 2.1.2 --mtp 8 or more at a fixed depth wrote past an MTP cycle's arrays, and every cycle failed (forward_n throws)
