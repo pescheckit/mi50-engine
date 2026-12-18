@@ -11,7 +11,7 @@ tools written for llama-server work with it.
 | | Setting | Effect on one card |
 |---|---|---|
 | Qwen's MTP head of 2026-12-07 | `--mtp-file` with `mtp-Qwen4-35B-A3B-1207-Q8_0.gguf` | better drafts (the head file sets depth 4, gap 4) |
-| Kernel table | `G9_TUNE` in `Dockerfile` | Ruby's tuned choices for Q4_K_M (it picks them by file name) |
+| Kernel table | `G9_TUNE` in `Dockerfile` | Ruby's tuned choices for UD-Q4_K_XL (it picks them by file name) |
 | System-prompt checkpoint | `G9_SYS_CHECKPOINT=1` | new coding-agent session: first token 17 s -> 0.4 s |
 | Prompt chunk 2048 | `G9_PCHUNK=2048` | prompts +7 % |
 | Q8-dense model file (replaced) | `../model/hybrid.py` | prompts +8 %, replies +15-28 % |
@@ -157,7 +157,7 @@ edits. Ruby as released is already at its best for one chat on our card.
 - **Kernel table.** Ruby picks its tuned kernel choices by file name, and our file's name does not match
   Unsloth's. The image points `G9_TUNE` at the table for the same quant. Within noise, kept because it is
   what Ruby measured best.
-- **Drafting with the sampler's draw** (`patches/01-draft-with-the-samplers-draw.patch`). At temperature 1 the
+- **Drafting with the sampler's draw** (patch 01, until 2.1.2-p1). At temperature 1 the
   reply is a random draw from the model's top tokens, and Ruby's MTP head drafts its top-1, so a draft only
   survives when the draw lands on it. Ruby's draw is a counter draw (seed and position), so the draft can make
   the very same draw on the head's distribution. Drafts are then kept more often (0.78 -> 0.93 a cycle on chat),
@@ -174,8 +174,8 @@ ruby/build.sh dev                                          # mi50/ruby:dev (firs
 bench/ab.sh "name|mi50/ruby:dev|-e G9_X=1" ...             # A/B on CARD (default 7)
 docker run -d --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined --ulimit memlock=-1 \
   -e ROCR_VISIBLE_DEVICES=0 -v /srv/models/qwen4-35b-a3b:/models:ro -p 8080:8080 \
-  -e MODEL=Qwen4-35B-A3B-Q4_K_M-Q8dense.gguf -e CTX=131072 -e G9_SYS_CHECKPOINT=1 -e G9_PCHUNK=2048 \
-  -e G9_CHAT_RESUME_MB=8192 -e G9_MTP_JOINT=0 -e ARGS="--mtp-file /models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf" \
+  -e MODEL=Qwen4-35B-A3B-UD-Q4_K_XL.gguf -e CTX=131072 -e G9_SYS_CHECKPOINT=1 -e G9_PCHUNK=2048 \
+  -e G9_CHAT_RESUME_MB=8192 -e G9_MTP_JOINT=0 -e G9_MOE_DEV=1 -e ARGS="--mtp-file /models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf" \
   mi50/ruby:2.1.3-p3                                       # serve one card
 ```
 

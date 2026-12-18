@@ -1,5 +1,46 @@
 # Results: Ruby, llama.cpp and vLLM with all improvements
 
+## 2026-12-18, evening: the three at 190 W with their best settings
+
+Each engine on its own card at 190 W, UD-Q4_K_XL file, same tests as below (`prefill.py`, `seeds.py`, `code.py`), with
+the best of the settings tried for llama.cpp and vLLM (cards 6 and 5; Ruby on card 7), now in `bench/compare.sh`.
+
+| tok/s, one chat on one card | **Ruby** 2.1.3-p3 | llama.cpp `6546e4a` | vLLM ttdxq |
+|---|--:|--:|--:|
+| Programming, all six tasks | **236** | 96.4 | 99.9 |
+| Prompt 1.6K / 6.5K / 26K / 52K | **1817 / 1758 / 1721 / 1686** | 1148 / 1108 / 1027 / 989 | 968 / 963 / 975 / 971 |
+| New agent session, first token | **12.0 s**, then 0.3 s | 20.0 s, then 0.5 s | 21.0 s, then 11.1 s |
+| Reply: chat / Dutch | **168 / 155** | 73.0 / 64.4 | 75.5 / 69.1 |
+| Reply: code / edit / thinking | **220 / 299 / 152** | 93.9 / 103.5 / 65.5 | 97.4 / 107.8 / 68.7 |
+
+Ruby against llama.cpp: replies 2.3-2.9x, programming 2.4x, prompts 1.6-1.7x. Against vLLM: replies 2.2-2.8x,
+programming 2.4x, prompts 1.7-1.9x. vLLM now replies a little faster than llama.cpp but reads short prompts slower;
+its prefix cache often misses the second agent session. 190 W barely moves llama.cpp and vLLM (they draw 137-144 W,
+below the cap); their gains are the settings.
+
+### Settings tried
+
+Each against that engine's run line at 190 W, same text unless noted:
+
+| llama.cpp | chat | code | edit | programming | prompt 26K |
+|---|--:|--:|--:|--:|--:|
+| run line | 72.5 | 93.6 | 101.8 | 95.9 | 1027 |
+| **+ `GGML_CUDA_MMVQ_MULTI_DEPS=1`** (kept, +0.5-1.7 %) | **73.0** | **93.9** | **103.5** | **96.4** | **1027** |
+| + `GGML_CUDA_GRAPH_OPT=1` (no change) | 72.5 | 93.2 | 102.9 | 95.8 | 1026 |
+| `-b 4096 -ub 4096` (prompts -1 %) | 73.0 | 93.9 | 103.6 | 96.3 | 1013 |
+| `--spec-type draft-mtp,ngram-mod` (other text) | 72.5 | 91.4 | 79.2 | 98.2 | 1027 |
+
+The n-gram drafts lifted the tool-call edit from 104.8 to 163.2 tok/s, but file edits fell 22 % and the text
+changed, so they are not kept.
+
+| vLLM | chat | code | edit | programming | prompt 26K |
+|---|--:|--:|--:|--:|--:|
+| run line | 68.5 | 90.5 | 102.6 | 94.7 | 753 |
+| **+ `--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'`** (kept) | **75.5** | **97.4** | **107.8** | **99.9** | **975** |
+| + `VLLM_GGUF_MMQ_GRIDSWAP=1 VLLM_GGUF_Q8_0_M1_SPECIALIZE=1 VLLM_GGUF_SHARED_ACTIVATION=1` on top (no gain) | 74.8 | 96.6 | 106.7 | 99.2 | 947 |
+
+Full decode graphs: replies +5-10 %, prompts +29 % at 26K and +63 % at 1.6K, same text, ready after 202 s.
+
 ## 2026-12-18: the three again, UD-Q4_K_XL file, with programming
 
 `bench/compare.sh` with every engine on the UD-Q4_K_XL file, at the same time on cards 5, 6 and 7 (150 W), now also
@@ -15,9 +56,9 @@ tests, an edit through a tool call, SQL), production sampling, seeds 1-2.
 | Reply: code / edit / thinking | **213.3 / 287.3 / 149.7** | 92.7 / 102.4 / 64.9 | 87.3 / 98.8 / 62.4 |
 
 Against 2026-12-17 Ruby gained 31-43 % on replies and 15 % on prompts (the model file, then 2.1.3 and patch 03),
-llama.cpp 3-6 % (newer furnace build, same file), vLLM nothing (no new commits). Ruby's chat here is below its
-163-164 on card 7 alone in four runs that day; its other rows match those runs. Since then the cards run at 190 W:
-another +2-5 % on replies and +7 % on prompts for Ruby ([ruby/README.md](ruby/README.md)).
+llama.cpp 3-6 % (newer furnace build and the UD-Q4_K_XL file together; 12-17 ran Q8-dense), vLLM nothing (no new
+commits). Ruby's chat here is below its 163-164 on card 7 alone in four runs that day; its other rows match those
+runs. Since then the cards run at 190 W: another +2-5 % on replies and +7 % on prompts for Ruby ([ruby/README.md](ruby/README.md)).
 
 ## 2026-12-17
 
@@ -29,7 +70,7 @@ and size as the original). Same tests for all: `bench/prefill.py`
 prompt and tools) and `bench/seeds.py` (replies of up to 500 tokens, Qwen's recommended sampling: temperature 1.0,
 top_p 0.95, top_k 20, seeds 1-3, timed by the client).
 
-## One chat on one card
+### One chat on one card
 
 | | **Ruby** | llama.cpp | vLLM |
 |---|--:|--:|--:|
@@ -51,7 +92,7 @@ use. Its prefix cache missed the second agent session (it read all 20K tokens ag
 llama.cpp remember a system prompt they have seen (Ruby's
 checkpoint, llama.cpp's RAM prompt cache), so only the first session on a card reads it in full.
 
-## Later the same day: Ruby with the UD-Q4_K_XL file
+### Later the same day: Ruby with the UD-Q4_K_XL file
 
 The table above used the Q8-dense file in all three engines. Ruby then moved to Unsloth's UD-Q4_K_XL mix of the same
 model (`model/udxl.sh`) with `G9_TUNE=/usr/local/tune/Qwen4-35B-A3B-UD-Q4_K_XL.tune`, measured on one card with
@@ -68,6 +109,8 @@ vLLM were not run again with this file.
 
 ## What each engine ran with
 
+On 2026-12-17:
+
 - **Ruby** (`ruby/`): `mi50/ruby:2.1.2-p1`, MTP head 2026-12-07, `G9_SYS_CHECKPOINT=1`,
   `G9_PCHUNK=2048`, `G9_CHAT_RESUME_MB=8192`, kernel table for Q4_K_M.
 - **llama.cpp** (`llamacpp/`): `mi50/llamacpp:59faad1` (sixvolts furnace fork), MTP head 2026-12-07 (ggml-org
@@ -76,6 +119,9 @@ vLLM were not run again with this file.
   against the plain Q4_K_M file.
 - **vLLM** (`vllm/`): `mi50/vllm:ttdxq-1211` (vLLM 0.26.1rc1 for gfx906), prefix caching,
   `--max-num-batched-tokens 2048`, MTP drafting with 2 tokens, tool calls (`qwen3_coder`), one chat.
+
+On 2026-12-18 (first section), all on the UD-Q4_K_XL file: Ruby `mi50/ruby:2.1.3-p3` (patch 02 off, patch 03 on,
+`Qwen4-35B-A3B-UD-Q4_K_XL.tune`), llama.cpp `mi50/llamacpp:6546e4a`, vLLM `mi50/vllm:ttdxq-1211`; otherwise as above.
 
 ## vLLM: getting it to start
 
@@ -93,4 +139,4 @@ kernels cached the second start took 237 s.
 ## Before all of this
 
 The llama.cpp fork with the plain Q4_K_M file and none of these improvements, same card: chat 62, code 77, edit 93 T/s, 5K prompt 961 T/s (`bench/bench.py`). The step-by-step Ruby measurements are in
-[ruby/README.md]([ruby/README.md](ruby/README.md)).
+[ruby/README.md](ruby/README.md).

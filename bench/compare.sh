@@ -21,15 +21,15 @@ run() {  # engine card port start-timeout-s docker-args...
     echo "--- programming (code.py)"; python3 "$B/code.py" --url http://127.0.0.1:$p/v1; } > "$out" 2>&1
   docker logs $c > "$RESULTS/cmp-$e.log" 2>&1
 }
-ruby() { run ruby ${RUBY_CARD:-5} 8085 600 -e MODEL="$MODEL" -e CTX="$CTX" -e G9_CHAT_RESUME_MB=8192 -e G9_MTP_JOINT=0 \
+ruby() { run ruby ${RUBY_CARD:-5} 8085 600 -e MODEL="$MODEL" -e CTX="$CTX" -e G9_CHAT_RESUME_MB=8192 -e G9_MTP_JOINT=0 -e G9_MOE_DEV=1 \
   -e G9_SYS_CHECKPOINT=1 -e G9_PCHUNK=2048 -e ARGS="--mtp-file /mtp/$RUBY_MTP" $IMAGE_PREFIX/ruby:${RUBY_TAG:-2.1.3-p3}; }
-llamacpp() { run llamacpp ${LLAMACPP_CARD:-6} 8086 900 $IMAGE_PREFIX/llamacpp:${LLAMACPP_TAG:-59faad1} --model /models/$MODEL \
+llamacpp() { run llamacpp ${LLAMACPP_CARD:-6} 8086 900 -e GGML_CUDA_MMVQ_MULTI_DEPS=1 $IMAGE_PREFIX/llamacpp:${LLAMACPP_TAG:-6546e4a} --model /models/$MODEL \
   --model-draft /mtp/$GGML_MTP --spec-type draft-mtp --spec-draft-n-max 2 -bs \
   --n-gpu-layers 99 --flash-attn on --ctx-size $CTX --parallel 1 --jinja --override-tensor per_layer_token_embd=CPU \
   --threads 3 --cache-ram 12288 -b 2048 -ub 2048 --host 0.0.0.0 --port 8080; }
 vllm() { mkdir -p "$VLLM_CACHE"; run vllm ${VLLM_CARD:-7} 8087 2700 -v "$VLLM_CACHE":/cache $IMAGE_PREFIX/vllm:${VLLM_TAG:-ttdxq-1211} /models/$MODEL \
   --served-model-name q --port 8080 --max-model-len $CTX --max-num-seqs 1 --reasoning-parser qwen3_5 \
   --language-model-only --enable-prefix-caching --max-num-batched-tokens 2048 --no-enable-extensible-kv-cache \
-  --enable-auto-tool-choice --tool-call-parser qwen3_coder \
+  --enable-auto-tool-choice --tool-call-parser qwen3_coder --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
   --speculative-config "{\"method\":\"mtp\",\"model\":\"/mtp/$GGML_MTP\",\"quantization\":\"gguf\",\"num_speculative_tokens\":2}"; }
 for e in ${@:-ruby llamacpp vllm}; do $e & done; wait; echo all done

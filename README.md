@@ -7,10 +7,11 @@ at a time on each.
 | Folder | Engine | One chat on one MI50, UD-Q4_K_XL file, all improvements on (2026-12-18) |
 |---|---|---|
 | [ruby/](ruby/) | [Ruby](https://github.com/G0ldd1/ruby-gfx906), written for gfx906 | **190 W: chat 168, code 220, file edit 299, programming 236 tok/s; prompts 1690-1820 tok/s** |
-| [llamacpp/](llamacpp/) | llama.cpp, [gfx906 fork](https://github.com/sixvolts/llamacpp-gfx906-furnace) | 150 W: chat 72, code 93, file edit 102, programming 95 tok/s; prompts 930-1090 tok/s |
-| [vllm/](vllm/) | vLLM, [gfx906 wheels](https://github.com/ttdxq/gfx906-vllm) | 150 W: chat 66, code 87, file edit 99, programming 91 tok/s; prompts 560-720 tok/s |
+| [llamacpp/](llamacpp/) | llama.cpp, [gfx906 fork](https://github.com/sixvolts/llamacpp-gfx906-furnace) | 190 W: chat 73, code 94, file edit 104, programming 96 tok/s; prompts 990-1150 tok/s |
+| [vllm/](vllm/) | vLLM, [gfx906 wheels](https://github.com/ttdxq/gfx906-vllm) | 190 W: chat 76, code 97, file edit 108, programming 100 tok/s; prompts 960-980 tok/s |
 
-At 150 W, side by side, Ruby wrote 230 tok/s on the programming tasks (`bench/code.py`) against 95 and 91.
+At 190 W, each with its best settings, Ruby wrote 236 tok/s on the programming tasks (`bench/code.py`), llama.cpp 96
+and vLLM 100.
 
 The three side by side, and how they were measured: [RESULTS.md](RESULTS.md). Each engine's folder has its build,
 the improvements that apply to it and its own measurements.

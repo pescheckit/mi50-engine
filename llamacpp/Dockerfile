@@ -4,7 +4,7 @@
 #   docker build --build-arg REF=<commit> -t mi50/llamacpp:<short> llamacpp/
 FROM ubuntu:26.04
 ARG REPO=https://github.com/sixvolts/llamacpp-gfx906-furnace
-ARG REF=59faad181052c9b0fa0375fe7333a9e056b5167f
+ARG REF=6546e4ab6cf7008c043344dcbae5a47a4f4be74e
 # Retried: a mirror caught mid-sync fails the update with a size mismatch
 RUN for i in 1 2 3 4 5; do apt-get update -o APT::Update::Error-Mode=any && break; sleep 60; done \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

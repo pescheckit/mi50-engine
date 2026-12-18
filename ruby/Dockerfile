@@ -6,5 +6,5 @@ FROM ${BASE}
 COPY patches /patches
 RUN cd /opt/ruby && for p in /patches/*.patch; do echo "== $p" && git apply --whitespace=nowarn "$p"; done \
     && ninja -C build g9-server g9-gen g9-info && cp build/bin/g9-server build/bin/g9-gen build/bin/g9-info /usr/local/bin/
-# Ruby picks its kernel table by file name; a Q4_K_M file not named like Unsloth's UD-Q4_K_M gets none.
-ENV G9_TUNE=/usr/local/tune/Qwen4-35B-A3B-UD-Q4_K_M.tune
+# Ruby picks its kernel table by file name; a UD-Q4_K_XL file not named like Unsloth's gets none.
+ENV G9_TUNE=/usr/local/tune/Qwen4-35B-A3B-UD-Q4_K_XL.tune
