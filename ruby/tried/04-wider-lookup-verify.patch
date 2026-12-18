@@ -1,0 +1,257 @@
+Pescheck port of vega-bench/ruby-gfx900 10427ff8 ("qwen35: forward_n up to 16 columns (NMAX 8 -> 16) for longer
+lookup checks"), on Ruby v2.1.3 + patches 02 and 03. A lookup run on a long match (a file copied back) checks up to
+15 drafts a cycle instead of 7; every other cycle drafts as before.
+
+- qwen35.h: NMAX 16 (forward_n columns), CMAX 8; mvq8n() splits a wider q8 matvec into near-equal launches of <= 8
+  columns (12 = 6 + 6, 16 = 8 + 8), so the 2..8-column Q4_K / wide kernels of mv.hip still apply (mv_q8 itself would
+  split 8 + rest through the generic kernels). Used by mv(), out_gdn, the merged GDN qkvz, the shared expert and rs_lm.
+- qwen35.hip: gqa-6 attention (Qwen3.8-27B) past 10 query tokens in groups of AQN; topk_rows takes rows in turn past
+  512 row x K entries (a 16-wide verify with a sampler's top K).
+- qwen4_batch.inc: AttnBTab holds 16 columns, so q4_attn_cols takes forward_n's 9..16 columns.
+- g9-server: G9_VERIFY_N (2..NMAX, default NMAX = 16): most tokens a lookup run's cycle verifies.
+  G9_LOOKUP_FIRST (default 7): most lookup drafts a plain cycle offers. G9_LOOKUP_WIDE_LEN (default 24): a run goes past
+  G9_LOOKUP_FIRST only on a match this long. G9_LOOKUP_RUN_MIN (default 7): fewest drafts a run starts / goes on with.
+  G9_VERIFY_N=8 gives the drafts of v2.1.3 + 03.
+Not ported: the fork's gfx900-only k_hcfn widening (qwen4_mixn.inc, G9_HC_FN default NMAX on gfx900; on gfx906 k_hcfn
+is used up to 3 columns, 9..16 columns take the k_q4_hcdown / hcup launches) and its rs_kcut path (not in upstream).
+Fork numbers (two MI25s, UD-Q4_K_XL): edit 274-279 -> 316 tok/s, rlong 260 -> 311, code / prose unchanged, same replies;
+VRAM +32 MiB a card; qwen35.hip compiles about twice as long.
+
+diff --git a/src/models/qwen3.8-27b/qwen35.h b/src/models/qwen3.8-27b/qwen35.h
+index a961422..e1b9542 100644
+--- a/src/models/qwen3.8-27b/qwen35.h
++++ b/src/models/qwen3.8-27b/qwen35.h
+@@ -91,7 +91,11 @@ public:
+     bool rsplit() const { return rs_; }
+ 
+     // ---- multi-token forward (MTP verify, chunked prefill) and the MTP head (ruby)
+-    static constexpr int NMAX = 8;                  // tokens a forward_n (MTP draft depth <= 4, DFlash2 7 drafts)
++    // tokens a forward_n (MTP draft depth <= 4, DFlash2 7 drafts, lookup runs up to NMAX - 1). Past CMAX columns the
++    // matvecs run as launches of at most CMAX columns each (mvq8n; mv.hip's kernels are written for <= 8): each column's
++    // sums are those of one column, so a forward_n of any width still matches decode() bit for bit
++    static constexpr int NMAX = 16;
++    static constexpr int CMAX = 8;
+     static constexpr int VMAX = 6;                  // columns a verify_batch (2 slots x 3); the saved GDN rows hold this many
+     // feed n (1..NMAX) tokens at positions n_past .. n_past + n - 1 WITHOUT committing the recurrent state: logits
+     // of every token (logits_n(i), device), the output-normed hidden of every token (h_n(i), device); KV rows are
+@@ -263,6 +267,9 @@ private:
+     void mvm(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt);
+     void mvq(const DevMat & W, float * out);
+     int mv_split(const std::string & name, const float * x, int64_t K, float * out);   // split-K partials; returns their count
++    // mv_q8 of nt (1..NMAX) columns in launches of at most CMAX (as even as possible: 12 -> 6 + 6, 16 -> 8 + 8); y: nt rows of
++    // ys q8_1 blocks, out: os floats apart (ks > 1: split-K partials ps floats apart, as mv_q8)
++    void mvq8n(const DevMat & W, const void * y, int64_t ys, float * out, int64_t os, int nt, int ks = 1, int64_t ps = 0);
+     void norm_q8(const float * add, const float * w, int nt = 1);                              // x += add; xn = rms(x) * w (+ q8)                                       // matvec on the current q8 buffer
+ 
+     const DevMat & M(const std::string & n) const;     // trunk weights, else the drafter file's
+diff --git a/src/models/qwen3.8-27b/qwen35.hip b/src/models/qwen3.8-27b/qwen35.hip
+index 9c95896..5477f98 100644
+--- a/src/models/qwen3.8-27b/qwen35.hip
++++ b/src/models/qwen3.8-27b/qwen35.hip
+@@ -2915,7 +2915,19 @@ void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * ou
+     if (!W.quant()) { mv_f32(W, 0, x, K, out, W.L.N, nt, st_); return; }
+     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, K, nt, st_); q8_src_ = x; }
+     if (nt == 1) mvq(W, out);
+-    else mv_q8(W, 0, q8_.p, K / QK8, out, W.L.N, nt, st_);
++    else mvq8n(W, q8_.p, K / QK8, out, W.L.N, nt);
++}
++
++void Qwen35::mvq8n(const DevMat & W, const void * y, int64_t ys, float * out, int64_t os, int nt, int ks, int64_t ps) {
++    if (nt <= CMAX) { mv_q8(W, 0, y, ys, out, os, nt, st_, ks, ps); return; }
++    // past CMAX: ceil(nt / CMAX) launches of nearly equal width (mv_q8's kernels take <= 8 columns; its own split of a wider
++    // call is 8 + the rest through the generic kernels, without the 2..8-column Q4_K / wide ones)
++    const int nl = (nt + CMAX - 1) / CMAX;
++    for (int l = 0, r = 0; l < nl; ++l) {
++        const int c = (nt - r) / (nl - l);
++        mv_q8(W, 0, (const block_q8_1 *) y + (size_t) r * ys, ys, out + (size_t) r * os, os, c, st_, ks, ps);
++        r += c;
++    }
+ }
+ 
+ int Qwen35::mv_split(const std::string & name, const float * x, int64_t K, float * out) {
+@@ -2979,7 +2991,7 @@ void Qwen35::out_gdn(int il, int nt) {
+         part(PJOIN);
+         y = rsj_.p;
+     }
+-    mv_q8(Wo, 0, y, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt, st_);
++    mvq8n(Wo, y, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt);
+ }
+ 
+ void Qwen35::out_gdn_f(int il, int nt) {
+@@ -3109,7 +3121,8 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
+     }
+     const bool wide = nt > AQN && nt <= NMAX && !pertok && (!kvq8_ || aq8) && chf(pbase + 1) == chf(pbase + nt);   // a check of 6 to 8 tokens: two groups
+     if ((nt > NMAX || wide) && !attn_old_ && c.n_head / c.n_head_kv == 6) {   // prefill chunk: groups of AQN query tokens
+-        for (int g0 = 0, st = wide ? (nt + 1) / 2 : AQN; g0 < nt; g0 += st) {
++        // (a check of 11 to NMAX tokens: groups of AQN as a prefill chunk's; the kernels take at most AQN query tokens)
++        for (int g0 = 0, st = wide && nt <= 2 * AQN ? (nt + 1) / 2 : AQN; g0 < nt; g0 += st) {
+             const int nq = std::min(st, nt - g0), nk = pbase + g0 + nq;
+             const int n0 = pbase + g0 + 1, CH = chf(nk), nch = (nk + CH - 1) / CH;
+             const dim3 gr(c.n_head_kv, nch);
+@@ -3364,11 +3377,11 @@ void Qwen35::layer_moe(int il, int nt) {
+         const int FS = (int) Su.L.N;
+         if (Sg.quant() && Su.quant() && Sd.quant() && FS <= c.n_ff && FS % 256 == 0 && Sg.L.N == FS && Sd.L.K == FS) {
+             if (nt > 1 || !mv_q8_pair(Sg, q8_.p, fg_.as<float>(), Su, q8_.p, fu_.as<float>(), st_)) {
+-                mv_q8(Sg, 0, q8_.p, E / QK8, fg_.as<float>(), FS, nt, st_);
+-                mv_q8(Su, 0, q8_.p, E / QK8, fu_.as<float>(), FS, nt, st_);
++                mvq8n(Sg, q8_.p, E / QK8, fg_.as<float>(), FS, nt);
++                mvq8n(Su, q8_.p, E / QK8, fu_.as<float>(), FS, nt);
+             }
+             k_swiglu_q8<<<dim3(FS / 256, nt), 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), FS, FS, (block_q8_1 *) q8b_.p);
+-            mv_q8(Sd, 0, q8b_.p, FS / QK8, msh_.as<float>(), E, nt, st_);
++            mvq8n(Sd, q8b_.p, FS / QK8, msh_.as<float>(), E, nt);
+             shx = true;
+         }
+     }
+@@ -3401,7 +3414,7 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C, const float *
+     } else if (Wm) {
+         const float * x = xn_.as<float>();
+         if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
+-        mv_q8(*Wm, 0, q8_.p, E / QK8, qkvs, Wm->L.N, nt, st_);
++        mvq8n(*Wm, q8_.p, E / QK8, qkvs, Wm->L.N, nt);
+         qst = zst = Wm->L.N; zp = qkvs + c.conv_dim();
+     } else {
+         mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkvs, nt);
+@@ -4048,6 +4061,12 @@ void Qwen35::rs_merge(const float * va, const float * vb, int nrows, int K, int3
+ }
+ 
+ void Qwen35::topk_rows(const float * src, int64_t stride, int nrows, int K, int32_t * ids, float * vals, int nv) {
++    if (K >= 1 && K <= 64 && nrows * K > 512) {   // rows x K <= 512 a pass (a NMAX-wide verify with a sampler's top K): rows in turn
++        const int step = 512 / K;
++        for (int r = 0; r < nrows; r += step)
++            topk_rows(src + (size_t) r * stride, stride, std::min(step, nrows - r), K, ids + (size_t) r * K, vals + (size_t) r * K, nv);
++        return;
++    }
+     if (ts_fan() && rs_) {   // each card's top K of its half rows, merged (the larger value first, the lower id on ties)
+         const bool mtp = src >= mtplog_.as<float>() && src < mtplog_.as<float>() + mtplog_.n / 4;
+         const int64_t off = src - (mtp ? mtplog_ : logits_).as<float>(), h = c_.n_vocab / 2;
+@@ -4153,7 +4172,7 @@ void Qwen35::rs_lm(const float * x, float * out, int nt, int64_t ids) {
+     if (nt > mv_cols_ || 2 * W.L.N != V || !W.quant()) throw std::runtime_error("row split: lm head");
+     if (ids > 0 && ids < V && ids % (2 * RS_RUN) == 0) { W.L.N = ids / 2; if (!W.L.row) W.L.n_rg = W.L.N / 64; }
+     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, W.L.K, nt, st_); q8_src_ = x; }
+-    mv_q8(W, 0, q8_.p, W.L.K / QK8, out + ts_rank_ * (V / 2), V, nt, st_);
++    mvq8n(W, q8_.p, W.L.K / QK8, out + ts_rank_ * (V / 2), V, nt);
+ }
+ 
+ void Qwen35::rs_row(bool mtp, int64_t off, float * out) const {
+diff --git a/src/models/qwen4-35b-a3b/qwen4_batch.inc b/src/models/qwen4-35b-a3b/qwen4_batch.inc
+index ad4be66..9b328b0 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_batch.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_batch.inc
+@@ -11,7 +11,7 @@
+ // dense attention for B columns at once: the one-column kernels' bodies, a grid dimension over the columns (each
+ // column's own KV cache, length and position from the table), so the columns' small launches run side by side.
+ struct AttnBCol { uint8_t * kc, * vc; const __half * K, * V; int pos, n_kv, CH, nch; };
+-struct AttnBTab { AttnBCol c[8]; };
++struct AttnBTab { AttnBCol c[16]; };   // decode_batch's B (<= BMAX) or forward_n's columns (<= NMAX)
+ 
+ __global__ void k_attn_prep_b(AttnBTab tab, const float * __restrict__ qg, const float * __restrict__ kin, const float * __restrict__ vin,
+         const float * __restrict__ qn, const float * __restrict__ kn, float * __restrict__ qout, float * __restrict__ gate,
+@@ -339,7 +339,8 @@ bool Qwen35::q4_attn_cols(int il, int nt, int pbase) {
+     const QwenConfig & c = c_;
+     const int hd = c.head_dim, nh = c.n_head, nkv = c.n_head_kv;
+     static const bool on = !getenv("G9_ATTN_COLS") || atoi(getenv("G9_ATTN_COLS")) != 0;
+-    if (!on || nt < 2 || nt > 8 || hd != 256 || nh != 8 * nkv || kvq8_ || kvh_ || attn_old_) return false;
++    static_assert(sizeof(AttnBTab::c) / sizeof(AttnBCol) >= (size_t) NMAX, "AttnBTab: a column a forward_n token");
++    if (!on || nt < 2 || nt > NMAX || hd != 256 || nh != 8 * nkv || kvq8_ || kvh_ || attn_old_) return false;
+     AttnBTab tab{};
+     for (int b = 0; b < nt; ++b) {
+         AttnBCol & a = tab.c[b];
+diff --git a/tools/g9-gen.cpp b/tools/g9-gen.cpp
+index 1561aa5..d32bc7b 100644
+--- a/tools/g9-gen.cpp
++++ b/tools/g9-gen.cpp
+@@ -364,7 +364,7 @@ int main(int argc, char ** argv) {
+         m.reset();
+         size_t s = 0; int it = 0, bad = 0, cols = 0; double md = 0;
+         while (s < toks.size()) {
+-            const int n = (int) std::min<size_t>(NM - it % (NM - 1), toks.size() - s);   // 8, 7, .. 2, 8, ..
++            const int n = (int) std::min<size_t>(NM - it % (NM - 1), toks.size() - s);   // NMAX, NMAX - 1, .. 2, NMAX, ..
+             m.forward_n(&toks[s], n);
+             G9_CK(hipStreamSynchronize(m.stream()));
+             for (int i = 0; i < n; ++i) {
+diff --git a/tools/g9-server.cpp b/tools/g9-server.cpp
+index 5850396..9da1cda 100644
+--- a/tools/g9-server.cpp
++++ b/tools/g9-server.cpp
+@@ -1007,23 +1007,39 @@ private:
+         m.use_slot(s);
+         static const int LKMAX = getenv("G9_LOOKUP_MAX") ? std::min(Qwen35::NMAX - 1, atoi(getenv("G9_LOOKUP_MAX"))) : 4;
+         const int Dmax = mtp_d_, NM = Qwen35::NMAX, V = m.n_vocab();
++        // Pescheck port of vega-bench/ruby-gfx900 10427ff8 (patch 04): NMAX 16, so a lookup run on a long match checks more.
++        // G9_VERIFY_N (2 .. NMAX, default NMAX): the most tokens a long lookup's cycle verifies (its drafts + 1); 8 drafts as
++        // before the patch. G9_LOOKUP_RUN_MIN (default 7, a whole run at NMAX 8): the fewest drafts a lookup run starts or goes
++        // on with, so a match that offers 7 .. NV - 2 tokens still runs without the head (NV - 1 only would end runs that
++        // NMAX 8 kept)
++        static const int NV = getenv("G9_VERIFY_N") ? std::clamp(atoi(getenv("G9_VERIFY_N")), 2, (int) Qwen35::NMAX) : (int) Qwen35::NMAX;
++        static const int LRMIN = std::min(NV - 1, getenv("G9_LOOKUP_RUN_MIN") ? std::max(1, atoi(getenv("G9_LOOKUP_RUN_MIN"))) : 7);
++        // G9_LOOKUP_FIRST (default 7, NMAX 8's): the most lookup drafts a plain cycle offers; only a run (the last offer
++        // held whole) goes past it. Offering NV - 1 at once lost more on the wide checks that broke early than it kept
++        // (fork: UD-Q4_K_XL, two MI25s, NV 16: redit 295 -> 302, mredit 288 -> 301 tok/s with the cap)
++        static const int LKFIRST = std::min(NV - 1, getenv("G9_LOOKUP_FIRST") ? std::max(1, atoi(getenv("G9_LOOKUP_FIRST"))) : 7);
++        // G9_LOOKUP_WIDE_LEN (default 24, LookupCtl's longest bucket): a run goes past LKFIRST drafts only on a match of
++        // this many tokens or more (a file copied back); shorter ones offer what a plain cycle does
++        static const int LKWIDE = getenv("G9_LOOKUP_WIDE_LEN") ? atoi(getenv("G9_LOOKUP_WIDE_LEN")) : 24;
+         if (m.n_past() + Dmax + 1 >= n_ctx_) { out.finish = "length"; S.done = true; return; }
+         std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM);
+         std::vector<float> vs(NM);
+-        // a lookup run (G9_LOOKUP_RUN, default on; Qwen4): after a cycle that took a long lookup's NMAX - 1 drafts and kept
+-        // all of them, a match with NMAX - 1 tokens to offer is checked without the MTP head (whose draft 0 only confirms the
++        // a lookup run (G9_LOOKUP_RUN, default on; Qwen4): after a cycle that took a long lookup's LRMIN or more drafts and
++        // kept all of them, a match with LRMIN or more tokens to offer (past LKFIRST on a long match only) is checked
++        // without the MTP head (whose draft 0 only confirms the
+         // match): the pairs wait in the slot's rows (hb, as DFlash2 cycles keep them) and the head reads them in one pass
+         // when the run ends (feed_pairs: past 32 pairs on the prefill's GEMMs). Not near the host KV's next copy, or with
+         // hb nearly full. It only picks drafts: the replies are the same.
+         static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
+         static const bool lk_run_on = !getenv("G9_LOOKUP_RUN") || atoi(getenv("G9_LOOKUP_RUN")) != 0;
+         if (lk_run_on && lk_on && S.lk_run && m.cfg().qwen4 && S.ctl.ngk == 0 &&
+-            S.pt.size() + NM + 1 <= (size_t) HBC && m.rows_to_flush() > NM + 1) {
++            S.pt.size() + NV + 1 <= (size_t) HBC && m.rows_to_flush() > NV + 1) {
+             const auto r0 = clk::now();
+             const int nh = (int) S.cur.size() + 1;
+             int lc = 0;
+-            const int len = lk_find(S, nh, nd.data(), NM - 1, lc);
+-            if (len > 0 && lc == NM - 1 && m.n_past() + lc + 1 < n_ctx_) {
++            const int len = lk_find(S, nh, nd.data(), NV - 1, lc);
++            if (len < LKWIDE) lc = std::min(lc, LKFIRST);
++            if (len > 0 && lc >= LRMIN && m.n_past() + lc + 1 < n_ctx_) {
+                 own(S);   // the pairs waiting so far to hb; this cycle's go after them
+                 std::copy(nd.begin(), nd.begin() + lc, d.begin());
+                 in[0] = S.y;
+@@ -1041,7 +1057,7 @@ private:
+             }
+         }
+         S.lk_run = false;
+-        if ((int) S.pt.size() > NM) feed_pairs(s, NM);
++        if ((int) S.pt.size() > NV) feed_pairs(s, NV);   // (NV: NMAX 8's head batches at G9_VERIFY_N=8)
+         const int np = (int) S.pt.size();
+         SpecCtl & ctl = S.ctl;
+         // gap g (as g9-gen): adaptive depth, draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
+@@ -1062,7 +1078,7 @@ private:
+         int lc = 0, lb = -1;   // a long match (LookupCtl): its tokens, its length's bucket
+         const auto lt0 = clk::now();
+         if (lk_on && ng == 0 && ctl.ngk == 0 && (m.cfg().qwen4 || !m.cfg().moe)) {
+-            const int len = lk_find(S, nh, nd.data(), NM - 1, lc);
++            const int len = lk_find(S, nh, nd.data(), LKFIRST, lc);
+             if (len > 0 && lc > 0 && m.n_past() + lc + 1 < n_ctx_) lb = LookupCtl::bucket(len);
+             if (dense) {
+                 S.copy.score([&](int i) { return i < nh - 1 ? S.cur[i] : S.y; }, nh);
+@@ -1078,7 +1094,7 @@ private:
+         ng = ctl.take(ng, nd.data(), md0);
+         if (lb >= 0 && nd[0] != md0) lb = -1;   // the head disagrees: no offer
+         if (lb >= 0 && dense) ng = cpc_.pick(S.copy, lc, Dmax);
+-        else if (lb >= 0 && lkc_.pick(lb)) { ng = lc; S.lk_run = lc == NM - 1; }
++        else if (lb >= 0 && lkc_.pick(lb)) { ng = lc; S.lk_run = lc >= LRMIN; }
+         if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
+         int dd = ng > 0 ? ng : more > 0;
+         for (int k = 1; ng == 0 && k < std::min(Dmax, ctl.mtp_depth()) && more == 2; ++k) {
+@@ -1096,7 +1112,7 @@ private:
+         const double lms = std::chrono::duration<double, std::milli>(clk::now() - lt0).count();
+         trace(S, ng, lb, D, std::chrono::duration<double, std::milli>(lt1 - lt0).count(), lms, (int) (out.accepted - acc0), ld);   // 5208b68
+         if (lb >= 0) lkc_.seen(lb, ng > 0, (int) (out.accepted - acc0) + 1, lms);   // dense: for the log only
+-        S.lk_run = S.lk_run && ng == NM - 1 && out.accepted - acc0 == D;
++        S.lk_run = S.lk_run && ng >= LRMIN && out.accepted - acc0 == D;
+         if (dense && lk_on) cpc_.seen(ng > 0, D + 1, lms);
+     }
+     // 5208b68 (G9_SPEC_TRACE): one cycle's line, after settle

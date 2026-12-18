@@ -1,5 +1,26 @@
 # Results: Ruby, llama.cpp and vLLM with all improvements
 
+## 2026-12-18: the three again, UD-Q4_K_XL file, with programming
+
+`bench/compare.sh` with every engine on the UD-Q4_K_XL file, at the same time on cards 5, 6 and 7 (150 W), now also
+`bench/code.py`: six programming tasks as a coding agent sends them (a new module, a bug fix, JS to TypeScript, pytest
+tests, an edit through a tool call, SQL), production sampling, seeds 1-2.
+
+| tok/s, one chat on one card | **Ruby** 2.1.3-p3 | llama.cpp `6546e4a` | vLLM ttdxq |
+|---|--:|--:|--:|
+| Programming, all six tasks | **230.3** | 95.0 | 91.2 |
+| Prompt 6.5K / 26K / 52K | **1665 / 1607 / 1571** | 1050 / 969 / 931 | 676 / 716 / 723 |
+| New agent session, first token | **12.8 s**, then 0.3 s | 21.2 s, then 0.5 s | 29.6 s, then 30.5 s and 2.0 s |
+| Reply: chat / Dutch | **148.3 / 151.3** | 72.3 / 63.8 | 65.9 / 63.4 |
+| Reply: code / edit / thinking | **213.3 / 287.3 / 149.7** | 92.7 / 102.4 / 64.9 | 87.3 / 98.8 / 62.4 |
+
+Against 2026-12-17 Ruby gained 31-43 % on replies and 15 % on prompts (the model file, then 2.1.3 and patch 03),
+llama.cpp 3-6 % (newer furnace build, same file), vLLM nothing (no new commits). Ruby's chat here is below its
+163-164 on card 7 alone in four runs that day; its other rows match those runs. Since then the cards run at 190 W:
+another +2-5 % on replies and +7 % on prompts for Ruby ([ruby/README.md](ruby/README.md)).
+
+## 2026-12-17
+
 Run with `bench/compare.sh` on 2026-12-17: the three engines at the same time, each on its own MI50 (cards 5, 6
 and 7, 150 W each), each with every improvement that applies to it (the README in each engine's folder). Same
 model for all: the Q8-dense file from `model/`, built from an uncensored fine-tune of Qwen4-35B-A3B (same architecture
@@ -72,4 +93,4 @@ kernels cached the second start took 237 s.
 ## Before all of this
 
 The llama.cpp fork with the plain Q4_K_M file and none of these improvements, same card: chat 62, code 77, edit 93 T/s, 5K prompt 961 T/s (`bench/bench.py`). The step-by-step Ruby measurements are in
-[ruby/README.md](ruby/README.md).
+[ruby/README.md]([ruby/README.md](ruby/README.md)).

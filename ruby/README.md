@@ -38,6 +38,37 @@ The 2.1.3 column is patch 03 with its switches off (`G9_LOOKUP_ANCHOR=0 G9_LOOKU
 G9_LOOKUP_STRIP=1`), which drafts as 2.1.3 does. The MTP head's own settings stay best: a draft vocabulary of 32K or 98K
 and patch 02's thresholds (`G9_MTP_PMIN` 0.4 / 0.6) gave 220-230 against 229-231 for programming.
 
+### 190 W, and where a cycle's time goes (2026-12-18)
+
+With both power supplies fed the cards run at 190 W (`rocm-smi --setpoweroverdrive 190`), the power Ruby's own figures are at. At
+150 W the card sat at its cap while decoding (1386-1485 MHz of 1725). Card 7, production settings, same text:
+
+| | 150 W | **190 W** | |
+|---|--:|--:|--:|
+| prompt 26K / 52K tokens | 1598 / 1565 | **1712 / 1674** | +7 % |
+| new agent session, 20K tokens | 12.8 s | **12.0 s** | |
+| chat / Dutch / thinking | 163.8 / 151.0 / 149.2 | **167.8 / 154.8 / 152.5** | +2-3 % |
+| code / edit / tool-call edit | 213.1 / 285.7 / 312.2 | **220.0 / 298.9 / 326.1** | +3-5 % |
+| programming, all six | 229.0 | **236.9** | +3 % |
+
+`bench/profile-cycle.sh` (g9-gen `G9_MTP_PROF` and rocprofv3, 150 W): an MTP cycle is 11.4 ms, of which the verify
+pass is 9.8, the drafts 0.8 and host work 0.2; GPU time is the wall time, so host work and launch gaps (hipGraph) have
+little to give. A token reads about 3 GB of weights (dense Q8_0 1.9 GB, 8 experts a layer 0.64, lm head 0.4) at about
+385 GB/s. By kernel: dense Q8_0 matvecs 21 % of GPU time (~610 GB/s by our estimate), the hc mixers `k_hcfn` 16 %
+(~190 GB/s), expert gate/up/down 28 %, the router 5 % (15 us for 2.1 MB), GDN 9 %, the lm head 7 %.
+
+Tried after that, one card at 150 W (`bench/ab.sh`), none kept:
+
+| | programming | chat / code / edit | text |
+|---|--:|--:|---|
+| production | 229.0 | 163.8 / 213.1 / 285.7 | |
+| `G9_GU_GMIN=4` / `2` (experts grouped from fewer columns) | 230.1 / - | 164.4 / 215.9 / 285.8, 162.4 / 214.7 / 286.0 | same |
+| `G9_RS_HC=1 G9_RS_HC_FN=1` (Ruby's streamed hc mixers, off unless set) | 222.1 | 151.0 / 205.4 / 285.1 | **changed** |
+| `tried/04-wider-lookup-verify.patch` (gfx900 fork 10427ff: lookup verify up to 16 columns) | 226.8 | 164.8 / 213.6 / **262.7** | same |
+
+The 16-column verify costs more than the longer lookup runs gain on one MI50 (edits -8 %, tool-call edits -9 %); the
+fork measured its gain on two MI25s with the row split.
+
 ## Measured
 
 One MI50 at 150 W, a Q4_K_M GGUF of Qwen4-35B-A3B (an uncensored fine-tune, same architecture and size), sampling
