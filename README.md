@@ -4,11 +4,13 @@ Fast Qwen4-35B-A3B on AMD Instinct MI50 32 GB (gfx906) cards: the engines, our p
 model file that runs faster, and the benchmarks behind every choice. One full copy of the model per card, one chat
 at a time on each.
 
-| Folder | Engine | One chat on one MI50 at 150 W, all improvements on |
+| Folder | Engine | One chat on one MI50, UD-Q4_K_XL file, all improvements on (2026-12-18) |
 |---|---|---|
-| [ruby/](ruby/) | [Ruby](https://github.com/G0ldd1/ruby-gfx906), written for gfx906 | **chat 116, code 157, file edit 215 tok/s; prompts 1370-1500 tok/s** |
-| [llamacpp/](llamacpp/) | llama.cpp, [gfx906 fork](https://github.com/sixvolts/llamacpp-gfx906-furnace) | chat 68, code 87, file edit 97 tok/s; prompts 900-1040 tok/s |
-| [vllm/](vllm/) | vLLM, [gfx906 wheels](https://github.com/ttdxq/gfx906-vllm) | chat 67, code 88, file edit 101 tok/s; prompts 630-760 tok/s |
+| [ruby/](ruby/) | [Ruby](https://github.com/G0ldd1/ruby-gfx906), written for gfx906 | **190 W: chat 168, code 220, file edit 299, programming 236 tok/s; prompts 1690-1820 tok/s** |
+| [llamacpp/](llamacpp/) | llama.cpp, [gfx906 fork](https://github.com/sixvolts/llamacpp-gfx906-furnace) | 150 W: chat 72, code 93, file edit 102, programming 95 tok/s; prompts 930-1090 tok/s |
+| [vllm/](vllm/) | vLLM, [gfx906 wheels](https://github.com/ttdxq/gfx906-vllm) | 150 W: chat 66, code 87, file edit 99, programming 91 tok/s; prompts 560-720 tok/s |
+
+At 150 W, side by side, Ruby wrote 230 tok/s on the programming tasks (`bench/code.py`) against 95 and 91.
 
 The three side by side, and how they were measured: [RESULTS.md](RESULTS.md). Each engine's folder has its build,
 the improvements that apply to it and its own measurements.
