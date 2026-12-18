@@ -18,6 +18,7 @@ tools written for llama-server work with it.
 | **UD-Q4_K_XL model file** | `../model/udxl.sh` + `G9_TUNE` | on top of Q8-dense: prompts +6-9 %, replies +31-41 % |
 | Conversations kept in RAM | `G9_CHAT_RESUME_MB=8192` (with `--ulimit memlock=-1`) | a chat that comes back to a card is not read again |
 | **Ruby 2.1.3** | `REF` in `build.sh` | prompts +6-8 % (6.5K-52K tokens), new agent session 13.8 -> 12.8 s |
+| **MoE route on the GPU in prompts** | `G9_MOE_DEV=1` | prompts +0.7 % (26K 1710 -> 1721 T/s, 52K 1674 -> 1686), replies the same |
 | **Edit lookups** from the gfx900 fork (its 5208b68) | `patches/03-...`, on | edits +1-2 %; follows a copy past its breaks and reads `grep -n` and diff output |
 | Draft depth by chain probability, gfx900 fork (its 1f45ea1) | `patches/02-...`, off (`G9_MTP_JOINT=0`) | 3-6 % slower on the MI50 |
 | Drafting with the sampler's draw (until 2.1.2-p1) | dropped | no net gain, see below |
@@ -65,6 +66,20 @@ Tried after that, one card at 150 W (`bench/ab.sh`), none kept:
 | `G9_GU_GMIN=4` / `2` (experts grouped from fewer columns) | 230.1 / - | 164.4 / 215.9 / 285.8, 162.4 / 214.7 / 286.0 | same |
 | `G9_RS_HC=1 G9_RS_HC_FN=1` (Ruby's streamed hc mixers, off unless set) | 222.1 | 151.0 / 205.4 / 285.1 | **changed** |
 | `tried/04-wider-lookup-verify.patch` (gfx900 fork 10427ff: lookup verify up to 16 columns) | 226.8 | 164.8 / 213.6 / **262.7** | same |
+
+Then at 190 W (`bench/ab.sh`, same text in every arm):
+
+| | prompt 26K / 52K | programming | chat / code / edit |
+|---|--:|--:|--:|
+| production, 190 W | 1710 / 1674 | 236.2 | 167.6 / 219.7 / 298.6 |
+| 225 W (the card's own limit) | 1767 / 1728 | 237.7 | 167.9 / 220.6 / 300.6 |
+| clock level forced `high` | 1714 / 1675 | 237.0 | 167.5 / 219.7 / 298.6 |
+| **`G9_MOE_DEV=1`** (kept) | **1721 / 1686** | - | 167.5 / 219.8 / 298.6 |
+| rewritten router (`tried/04-faster-router.patch`, `G9_ROUTER_V2=1` / `2`) | - | 235.3 / 234.8 | 166.4 / 219.2 / 296.5 |
+
+225 W gives prompts another 3 % and replies nothing: at 190 W decode no longer sits at the cap. Kept at 190 W. The
+router rewrite (one wave a block, every load issued before the first sum) left the replies where they were: the
+router is about 5 % of a cycle and most of its 15 us is one fixed pass over its 2.1 MB plus the hand-off.
 
 The 16-column verify costs more than the longer lookup runs gain on one MI50 (edits -8 %, tool-call edits -9 %); the
 fork measured its gain on two MI25s with the row split.

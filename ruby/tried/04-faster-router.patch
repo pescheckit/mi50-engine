@@ -1,0 +1,194 @@
+Faster MoE router for the MTP verify (forward_n, 2..8 columns): k_q4_router_v2.
+
+What: k_q4_router_b (rocprofv3: 15.3 us a call, 5.4 % of GPU time in MTP decode) is replaced by k_q4_router_v2<nt>, the
+same arithmetic laid out for gfx906 (60 CUs, wave64, in-order vmcnt):
+ - a block is one wave taking 2 rows (129 waves for 257 rows: no CU gets 8 rows as with 65 blocks of 4 waves on 60
+   CUs), the x columns (all of them for nt <= 5, two chunks above) and both rows' weights are issued before any sum, so
+   the logits cost one memory round trip instead of nt (the old loop waited an L2 round trip a column), and each x
+   column goes through L1 once for both rows;
+ - the route blocks are one wave each: block_max<256> / block_sum<256>'s order computed in a wave (lane l holds experts
+   l + 64 j), then k_q4_router's top-K loop unchanged; no block barriers.
+Every logit, probability, pick and weight is computed by the same operations in the same order (lane products k = 0..7,
+the __shfl_xor tree 32..1, sh[0..3] in order, the same DPP / ballot pick, the same renormalisation): bit-identical.
+Switch: G9_ROUTER_V2=0 falls back to k_q4_router_b / k_q4_router; 1 (default) takes nt = 2..8 where k_q4_router_b ran;
+2 also takes the one-column calls (decode, drafts) from k_q4_router (to measure; not the default).
+
+diff --git a/src/models/qwen4-35b-a3b/qwen4_host.inc b/src/models/qwen4-35b-a3b/qwen4_host.inc
+index d7a3617..c3d4784 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_host.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_host.inc
+@@ -599,7 +599,11 @@ bool Qwen35::q4_moe(int il, int nt) {
+         // decode_batch B > 1: k_q4_router_b reads the router weights once for all columns (G9_ROUTER_B=0: k_q4_router)
+         static const bool rb = !getenv("G9_ROUTER_B") || atoi(getenv("G9_ROUTER_B")) != 0;
+         const int nrb = (NE + (ws ? 1 : 0) + 3) / 4;
+-        if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8)
++        // G9_ROUTER_V2 (default 1): k_q4_router_v2 where k_q4_router_b runs; 2: and for one column; 0: the kernels below
++        static const int rv2 = getenv("G9_ROUTER_V2") ? atoi(getenv("G9_ROUTER_V2")) : 1;
++        if (rv2 && !o_.reader && ((rb && q4_cols() && nt > 1 && nt <= 8) || (rv2 >= 2 && nt == 1)) &&
++            q4_router_v2(nt, Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K, c.expert_weights_scale, ws, ids, wts, sg, st_)) {}
++        else if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8)
+             k_q4_router_b<<<nrb + nt, 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K, c.expert_weights_scale, ws,
+                                                      ids, wts, sg, nrb, nt);
+         else
+diff --git a/src/models/qwen4-35b-a3b/qwen4_slots.inc b/src/models/qwen4-35b-a3b/qwen4_slots.inc
+index aa5e339..cfbeac0 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_slots.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_slots.inc
+@@ -95,6 +95,157 @@ __global__ void __launch_bounds__(256) k_q4_router_b(const float * __restrict__
+     }
+ }
+ 
++// ---------------------------------------------------------------- router + route v2 (G9_ROUTER_V2, default 1)
++// k_q4_router_b's arithmetic bit for bit, the work laid out for gfx906. Its 65 row blocks of 4 waves land 5 CUs with 8
++// rows (60 CUs), and each wave loads x for column t only after column t - 1's sum: nt - 1 more L2 round trips after the
++// weights arrive. Here a block is one wave and takes R = 2 rows (129 waves for 257 rows, at most a wave a SIMD), with
++// the x columns of a chunk (all nt for nt <= 5) and both rows' weights issued before any sum, so the logits cost one
++// memory round trip; a wave reads each x column once for both rows (half the L1 traffic of a wave a row). Every logit is
++// the same sum as before: lane l's float4 products k = 0..7 in order, then the __shfl_xor tree 32..1.
++// Route: blocks nrw + t (one wave each) wait for the row waves as k_q4_router_b's route blocks do, then pick column t
++// with block_max<256> / block_sum<256>'s order done by one wave (lane l holds experts l + 64 j; wave j's tree is the
++// tree over j, then sh[0..3] in order), and k_q4_router's top-K loop as is. G9_ROUTER_V2=2 also takes nt = 1.
++__device__ unsigned int q4_rv2_cnt[2];
++
++template <int NT>
++__global__ void __launch_bounds__(64) k_q4_router_v2(const float * __restrict__ W, const float * __restrict__ x, int N, float * lg, int K,
++        float scale, const float * __restrict__ ws, int * __restrict__ ids, float * __restrict__ wts, float * __restrict__ sg, int nrw) {
++    constexpr int R = 2, CH = NT <= 5 ? NT : (NT + 1) / 2, NK = Q4_E / 256;
++    const int l = threadIdx.x;
++    if ((int) blockIdx.x < nrw) {
++        const int n0 = blockIdx.x * R;
++        const float * wr[R];
++#pragma unroll
++        for (int r = 0; r < R; ++r) { const int n = n0 + r; wr[r] = n < N ? W + (int64_t) n * Q4_E : (n == N ? ws : nullptr); }
++        const float4 * w4[R];
++#pragma unroll
++        for (int r = 0; r < R; ++r) w4[r] = (const float4 *) (wr[r] ? wr[r] : wr[0]);   // a missing row reads row 0, not stored
++        float4 a4[R][NK];
++#pragma unroll
++        for (int c0 = 0; c0 < NT; c0 += CH) {
++            float4 b4[CH][NK];
++#pragma unroll
++            for (int c = 0; c < CH; ++c)
++                if (c0 + c < NT) {
++                    const float4 * x4 = (const float4 *) (x + (int64_t) (c0 + c) * Q4_E);
++#pragma unroll
++                    for (int k = 0; k < NK; ++k) b4[c][k] = x4[k * 64 + l];
++                }
++            if (c0 == 0) {
++#pragma unroll
++                for (int r = 0; r < R; ++r)
++#pragma unroll
++                    for (int k = 0; k < NK; ++k) a4[r][k] = w4[r][k * 64 + l];
++            }
++#pragma unroll
++            for (int r = 0; r < R; ++r)
++#pragma unroll
++                for (int c = 0; c < CH; ++c)
++                    if (c0 + c < NT) {
++                        const int t = c0 + c, n = n0 + r;
++                        float a = 0.0f;
++#pragma unroll
++                        for (int k = 0; k < NK; ++k) { a += a4[r][k].x * b4[c][k].x; a += a4[r][k].y * b4[c][k].y; a += a4[r][k].z * b4[c][k].z; a += a4[r][k].w * b4[c][k].w; }
++#pragma unroll
++                        for (int o = 32; o > 0; o >>= 1) a += __shfl_xor(a, o, 64);
++                        if (l == 0 && wr[r]) {
++                            if (n < N) lg[(int64_t) t * N + n] = a;
++                            else sg[t] = 1.0f / (1.0f + expf(-a));
++                        }
++                    }
++        }
++        __threadfence();
++        if (l == 0) atomicAdd(&q4_rv2_cnt[0], 1u);
++        return;
++    }
++    const int t = blockIdx.x - nrw;
++    if (l == 0) {
++        while (__hip_atomic_load(&q4_rv2_cnt[0], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < (unsigned) nrw) __builtin_amdgcn_s_sleep(1);
++        if (atomicAdd(&q4_rv2_cnt[1], 1u) == (unsigned) NT - 1) { atomicExch(&q4_rv2_cnt[1], 0u); atomicExch(&q4_rv2_cnt[0], 0u); }
++    }
++    __builtin_amdgcn_wave_barrier();
++    __threadfence();
++    const float * lgt = lg + (int64_t) t * N;
++    ids += t * K; wts += t * K;
++    float lv[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) { const int e = l + 64 * j; lv[j] = e < N ? __hip_atomic_load(lgt + e, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) : -INFINITY; }
++    float mx;
++    {   // block_max<256>: wave j's xor tree, then sh[0], fmaxf with sh[1], sh[2], sh[3]
++        float m4[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            float v = lv[j];
++#pragma unroll
++            for (int o = 32; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, 64));
++            m4[j] = v;
++        }
++        mx = m4[0];
++#pragma unroll
++        for (int j = 1; j < 4; ++j) mx = fmaxf(mx, m4[j]);
++    }
++    float ex[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) ex[j] = l + 64 * j < N ? expf(lv[j] - mx) : 0.0f;
++    float tot;
++    {   // block_sum<256>: wave j's xor tree, then 0 + sh[0] + sh[1] + sh[2] + sh[3]
++        float s4[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            float v = ex[j];
++#pragma unroll
++            for (int o = 32; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
++            s4[j] = v;
++        }
++        tot = 0.0f;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) tot += s4[j];
++    }
++    const float rt = 1.0f / tot;
++    float kv[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) { const float p = ex[j] * rt; kv[j] = l + 64 * j < N ? p : -INFINITY; }
++    // k_q4_router's top-K, as is (e = the lane)
++    const int e = l;
++    int myid = 0; float myw = 0.0f, s = 0.0f;
++    for (int k = 0; k < K; ++k) {
++        float bv = kv[0]; int bj = 0;
++#pragma unroll
++        for (int j = 1; j < 4; ++j) if (kv[j] > bv) { bv = kv[j]; bj = j; }
++        float m = bv;
++        m = fmaxf(m, __int_as_float(q4_dppi<0xB1>(__float_as_int(m))));
++        m = fmaxf(m, __int_as_float(q4_dppi<0x4E>(__float_as_int(m))));
++        m = fmaxf(m, __int_as_float(q4_dppi<0x141>(__float_as_int(m))));
++        m = fmaxf(m, __int_as_float(q4_dppi<0x140>(__float_as_int(m))));
++        const int mi = __float_as_int(m);
++        const float mx2 = fmaxf(fmaxf(__int_as_float(__builtin_amdgcn_readlane(mi, 0)), __int_as_float(__builtin_amdgcn_readlane(mi, 16))),
++                                fmaxf(__int_as_float(__builtin_amdgcn_readlane(mi, 32)), __int_as_float(__builtin_amdgcn_readlane(mi, 48))));
++        int bi = 0x7fffffff;
++        if (mx2 != -INFINITY) {
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const unsigned long long msk = __ballot(bv == mx2 && bj == j);
++                if (msk) { const int ln = __ffsll((long long) msk) - 1; bi = ln + 64 * j; if (e == ln) kv[j] = -INFINITY; break; }
++            }
++        }
++        if (e == k) { myid = bi; myw = mx2; }
++        s += mx2;
++    }
++    if (e < K) { ids[e] = myid; wts[e] = myw / fmaxf(s, 6.103515625e-5f) * scale; }
++}
++
++// k_q4_router_v2<nt> for nt = 1 .. 8; false otherwise
++static bool q4_router_v2(int nt, const float * W, const float * x, int N, float * lg, int K, float scale, const float * ws, int * ids,
++                         float * wts, float * sg, hipStream_t st) {
++    const int nrw = (N + (ws ? 1 : 0) + 1) / 2;
++    switch (nt) {
++#define Q4RV2(n) case n: k_q4_router_v2<n><<<nrw + n, 64, 0, st>>>(W, x, N, lg, K, scale, ws, ids, wts, sg, nrw); return true;
++        Q4RV2(1) Q4RV2(2) Q4RV2(3) Q4RV2(4) Q4RV2(5) Q4RV2(6) Q4RV2(7) Q4RV2(8)
++#undef Q4RV2
++        default: return false;
++    }
++}
++
+ // ---------------------------------------------------------------- hc mixer down half for B columns (G9_HC_B, default on)
+ // k_q4_hcdown<3, C> / k_q4_hcup<12, C> run each column's chain (norm, q8_1, barrier, dot, barrier) one column after the
+ // other inside a block (B = 8: ~27 + 27 us a mixer, 81 mixers a step; hcup at 168 VGPRs is one block a CU). Here:
