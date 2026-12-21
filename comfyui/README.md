@@ -1,23 +1,34 @@
 # ComfyUI on the MI50
 
-Image generation on the same cards as the chat engines. AMD's PyTorch releases dropped gfx906, so this folder
-builds on [mixa3607/ML-gfx906](https://github.com/mixa3607/ML-gfx906), which publishes a daily ComfyUI image with
-PyTorch 2.14.1 on a ROCm 10.1 that still carries gfx906 kernels. We pin that image by digest and add the
-[GGUF loader](https://github.com/city96/ComfyUI-GGUF), so 20B image models such as Qwen-Image fit in 32 GB as Q8_0.
+Image generation on the same cards as the chat engines. AMD's PyTorch releases dropped gfx906. This image builds on
+our vLLM image ([../vllm/](../vllm/)), whose [ttdxq](https://github.com/ttdxq/gfx906-vllm) wheels bring PyTorch 2.15
+for gfx906 **with triton 3.9** on ROCm 10.1 libraries, and adds, all pinned:
+
+- ComfyUI v0.49.0;
+- [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF), for GGUF model files;
+- [ComfyUI-GPU-Tuning](https://github.com/LaoBro/ComfyUI-GPU-Tuning) (MIT), measured runtime patches for gfx906:
+  its own HIP attention, fp16 GEMM and int8 kernels (compiled here for this image's HIP), int8 linears through
+  triton, fp16 guards and a faster VAE. Its author measured Qwen-Image 2.1 int8 at 1024x1024 on an MI50 at
+  19.73 -> 3.55 s a step with the node on. The node was measured on PyTorch 2.15 + triton 3.9, which is why this
+  image uses ttdxq's stack: mixa3607's gfx906 PyTorch has no triton, and without it the int8 path fails on this card
+  (`torch._int_mm` throws on gfx906). That smaller build stays as [Dockerfile.mixa](Dockerfile.mixa).
 
 CI (`.github/workflows/build.yml`, job `comfyui`) builds the image on every change and every Monday, and starts
-ComfyUI once on the CPU (`--quick-test-for-ci`), so a broken base image or loader shows up before a deploy does.
+ComfyUI once on the CPU (`--quick-test-for-ci`), checking that the GPU-Tuning node loads and its kernels exist.
 
 ## Run
 
 ```bash
-docker build -t mi50/comfyui comfyui/
-docker run -d --device /dev/kfd --device /dev/dri --group-add video --group-add render \
-  -e ROCR_VISIBLE_DEVICES=7 -e PERSISTENCE_PATH=/data -v $PWD/comfy-data:/data -p 8188:8188 mi50/comfyui
+docker build -t mi50/comfyui comfyui/          # or pull ghcr.io/pescheckit/mi50-comfyui
+docker run -d --device /dev/kfd --device /dev/dri --group-add video --group-add render --stop-timeout 30 \
+  -e ROCR_VISIBLE_DEVICES=7 -v $PWD/comfy-data:/data -p 8188:8188 mi50/comfyui
 ```
 
-`--disable-dynamic-vram` is the default argument: ComfyUI 0.34+ needs it on gfx906 under ROCm 7.14 and newer.
-Arguments passed to `docker run` replace the defaults, so keep that one.
+`/data` holds models, input, output and the kernel and tuning caches (`--base-directory /data`). The node's settings
+are two nodes in a workflow (GPU Tuning Model Settings, GPU Tuning CLIP Settings) and `COMFY_GPU_TUNE_*` variables
+([its CONFIG.md](https://github.com/LaoBro/ComfyUI-GPU-Tuning/blob/master/docs/CONFIG.md)); `COMFY_GPU_TUNE=off` turns
+it off for an A/B. A TunableOp session: `-e PYTORCH_TUNABLEOP_TUNING=1` once at the real image sizes, then stop the
+container cleanly (it saves to `/data/cache/tunableop.csv`).
 
 ## Defaults, and why
 
@@ -29,13 +40,10 @@ picks **sub_quad** attention, because PyTorch attention is only turned on for ne
 |---|---|---|
 | `--use-split-cross-attention` | split attention instead of sub_quad | 121 -> 41 ms an attention call at the Qwen-Image shape on an MI50 ([LaoBro](https://github.com/LaoBro/ComfyUI-GPU-Tuning/blob/main/docs/GFX906_EXPERIMENTS.md)); same image |
 | `--fp16-unet` | fp16 instead of fp32 compute | fp16 GEMMs ~1.8x fp32 on an MI50 ([MI50TorchRecipe](https://github.com/ToJupiter/MI50TorchRecipe)); slightly different image. Qwen-Image 2.1 clamps for fp16; v1 may turn black |
-| `MIOPEN_USER_DB_PATH`, `MIOPEN_CUSTOM_CACHE_DIR` under `/data` | VAE kernels compiled once, not per container | first image only |
+| triton, MIOpen and TunableOp caches under `/data/cache` | kernels compiled once, not per container | first image only |
 | `STOPSIGNAL SIGINT` | TunableOp saves its results only on a clean exit | keeps a tuning session |
 
-Next, to measure on a card: a TunableOp session (`-e PYTORCH_TUNABLEOP_TUNING=1` once at the real sizes: ~30 %
-on an MI50 per mixa3607), and [LaoBro/ComfyUI-GPU-Tuning](https://github.com/LaoBro/ComfyUI-GPU-Tuning), a custom
-node with its own gfx906 attention and GEMM kernels: Qwen-Image 2.1 int8 at 1024x1024 from 19.7 to 3.55 s a step
-on an MI50 (their numbers).
+Still to measure on a card: the node on and off, and a TunableOp session (~30 % on an MI50 per mixa3607).
 
 ## Which model
 
