@@ -151,7 +151,7 @@ jobs:
             --label org.opencontainers.image.revision=${{ github.sha }} \
             -t $IMG:src-${{ steps.key.outputs.key }} -t $IMG:v0.49.0-${GITHUB_SHA::7} -t $IMG:latest comfyui
           docker run --rm $IMG:latest --cpu --quick-test-for-ci 2>&1 | tee /tmp/start.log
-          grep -q "ComfyUI-GPU-Tuning" /tmp/start.log && ! grep -q "IMPORT FAILED" /tmp/start.log
+          grep -q "ComfyUI-GPU-Tuning" /tmp/start.log && grep -q "ComfyUI-MultiGPU" /tmp/start.log && ! grep -q "IMPORT FAILED" /tmp/start.log
           docker run --rm --entrypoint python $IMG:latest -c 'import torch, triton; print("torch", torch.__version__, "triton", triton.__version__)'
           docker run --rm --entrypoint sh $IMG:latest -c 'ls /comfyui/custom_nodes/ComfyUI-GPU-Tuning/arch/gfx906/kernels/*.so'
           if [ "$PUSH" = true ]; then for i in 1 2 3; do docker push -a $IMG && break; [ $i = 3 ] && exit 1; sleep 30; done; fi

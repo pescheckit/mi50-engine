@@ -12,6 +12,9 @@ for gfx906 **with triton 3.9** on ROCm 10.1 libraries, and adds, all pinned:
   19.73 -> 3.55 s a step with the node on. The node was measured on PyTorch 2.15 + triton 3.9, which is why this
   image uses ttdxq's stack: mixa3607's gfx906 PyTorch has no triton, and without it the int8 path fails on this card
   (`torch._int_mm` throws on gfx906). That smaller build stays as [Dockerfile.mixa](Dockerfile.mixa).
+- [ComfyUI-MultiGPU](https://github.com/pollockjj/ComfyUI-MultiGPU) (GPL-3.0, archived upstream on 2026-09-30, pinned
+  at its last commit): each loader picks its card, so with two cards visible the text encoder sits on one and the
+  image or video model on the other, and nothing swaps through system memory.
 
 CI (`.github/workflows/build.yml`, job `comfyui`) builds the image on every change and every Monday, and starts
 ComfyUI once on the CPU (`--quick-test-for-ci`), checking that the GPU-Tuning node loads and its kernels exist.

@@ -10,6 +10,8 @@ FROM ${BASE}
 ARG COMFY_REF=81ede5430d11d1b4020e8bf0d84fbf990896696e
 ARG GGUF_REF=6ea2651e7df66d7585f6ffee804b20e92fb38b8a
 ARG TUNE_REF=dc5dc24121335e1929230d93241031c93de7c161
+# Puts each loader (text encoder, model, VAE) on a card of its choice. Archived upstream 2026-09-30; last commit.
+ARG MULTIGPU_REF=37a73feda5804045e4f39d8c640905d62a2169d1
 RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
 WORKDIR /comfyui
 # torch, torchvision, torchaudio and triton stay the gfx906 builds: ComfyUI's requirements leave them unpinned.
@@ -21,6 +23,8 @@ RUN git clone -q https://github.com/Comfy-Org/ComfyUI . && git checkout -q "$COM
     && uv pip install --no-cache --python /opt/venv/bin/python -c /tmp/keep.txt -r custom_nodes/ComfyUI-GGUF/requirements.txt \
     && git clone -q https://github.com/LaoBro/ComfyUI-GPU-Tuning custom_nodes/ComfyUI-GPU-Tuning \
     && git -C custom_nodes/ComfyUI-GPU-Tuning checkout -q "$TUNE_REF" \
+    && git clone -q https://github.com/pollockjj/ComfyUI-MultiGPU custom_nodes/ComfyUI-MultiGPU \
+    && git -C custom_nodes/ComfyUI-MultiGPU checkout -q "$MULTIGPU_REF" \
     && cd custom_nodes/ComfyUI-GPU-Tuning && python tools/build_hip_attn.py --force --arch gfx906 \
     && python -c "import torch, triton; print('torch', torch.__version__, 'triton', triton.__version__)"
 # Caches under /data (the volume), so a new container neither recompiles triton and MIOpen kernels nor loses a
