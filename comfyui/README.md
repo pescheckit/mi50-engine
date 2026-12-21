@@ -18,7 +18,7 @@ for gfx906 **with triton 3.9** on ROCm 10.1 libraries, and adds, all pinned:
   loaders do not on ComfyUI v0.49 (see the log). It also replaces ComfyUI's global model loader, which broke every
   model larger than its card until the patch in the Dockerfile.
 
-Three patches in the Dockerfile make the pinned pieces work together on v0.49; each asserts that the code it
+Four patches in the Dockerfile make the pinned pieces work together on v0.49; each asserts that the code it
 replaces is still there, so a version bump fails the build instead of silently doing nothing:
 
 | Patch | Without it |
@@ -26,6 +26,17 @@ replaces is still there, so a version bump fails the build instead of silently d
 | GPU-Tuning `gfx906_attention_containers` passes the mask and extra arguments through | Z-Image (Lumina-style models) fails every run: `takes 4 positional arguments but 5 were given` |
 | ComfyUI-MultiGPU: `lowvram_available` (removed in v0.49) treated as true | any model larger than its card fails to load, with or without a MultiGPU node: `cannot import name 'lowvram_available'` |
 | GPU-Tuning's `prefetch_queue_pop` wrapper passes extra arguments through | streaming weights from RAM (video models) fails at the first step: `unexpected keyword argument 'malloc_close_scope'` |
+| SeedVR2 VAE (`comfy/ldm/seedvr/vae.py`): skip the channels_last_3d layout and its memory factors where comfy_kitchen has no HIP backend | the layout only pays off with comfy_kitchen's kernels (CUDA, RDNA3/4); on gfx906 every conv3d ran in it on MIOpen, the planner assumed kitchen's footprint, ran out of memory and fell back to slow tiles. 21 frames at 1536x1152: stock ran out of memory in the decode after 16 min, patched encode+decode takes 200 s |
+
+Two custom nodes are added in the Dockerfile as well:
+
+- `SeedVR2 Multi-GPU VAE Encode/Decode` (`seedvr2_multigpu_vae.py`): ComfyUI's own `tiled_vae` plans and blends the
+  tiles, one thread per card runs them, with a VAE copy per extra card. Give it `cuda:0,cuda:1`. Bit-identical to one
+  card (0 of 111 M values differ on the test clip); 54 s instead of 76 s for 21 frames at 1536x1152 on two MI50s.
+- `fused_lumina.py`: Triton kernels for Z-Image's QK-norm + RoPE, norm + adaLN scale, gated residual and SiLU gate,
+  each in fp32 with one rounding. 3.69 -> 3.55 s a step, but the pixels differ slightly (PSNR 41 dB), so it is **off**
+  unless `COMFY_FUSED_LUMINA=1`. comfy-kitchen's Triton `rms_rope`, which GPU-Tuning switches on, turned out slower on
+  gfx906 (3.4 ms a call) than plain PyTorch (2.6 ms); the fused kernel takes 0.47 ms.
 
 CI (`.github/workflows/build.yml`, job `comfyui`) builds the image on every change and every Monday, and starts
 ComfyUI once on the CPU (`--quick-test-for-ci`), checking that the GPU-Tuning node loads and its kernels exist.
@@ -88,6 +99,13 @@ by eye and by pixels.
 | DisTorch2 loader (`UNETLoaderDisTorch2MultiGPU`) for the 42 GB LTX transformer | fails: `cannot import name 'lowvram_available'`; the pinned plugin predates ComfyUI v0.49 | use ComfyUI's own `UNETLoader`: it keeps what does not fit on the card in RAM by itself (27.3 GB on the card, 12.8 GB offloaded) |
 | Splitting one model's layers over two cards | only one card computes either way, and both routes cross the same PCIe link, so it is no faster than streaming from RAM | give the second card the text encoder or the VAE instead |
 | LTX text encoder (Gemma 12B, 26 GB) on the second card next to the VAEs | VAE decode ran out of memory there: Gemma stays loaded (23 GB) | text encoder on the LTX card (it runs first and is moved out for the transformer); the second card holds only the VAEs |
+| `ModelComputeDtype` fp16 on Qwen-Image 2.1 bf16 | 25 steps at 1024x1024 in 122 s (4.4 s a step), lettering right, no black output | use it; int8 was 72 s |
+| Qwen-Image 2.1 bf16, the plain bf16 loader | `manual cast: torch.float32`, like LTX | add `ModelComputeDtype` fp16 |
+| LTX-2.5 directly at 1536x1152 (stage 1 at 768x576) | stage 1 6.8 s a step, stage 2 144.7 s a step (4x the 1024x768 step for 2.25x the pixels), 13 min 22 s for the clip | the way to 1536x1152 on these cards |
+| SeedVR2 7B from numz/SeedVR2_comfyUI (`seedvr2_ema_7b_fp16`) in ComfyUI's native nodes | `Could not detect model type`: that file is for numz's own node | use Comfy-Org/SeedVR2's `seedvr2_7b_fp16` |
+| 1024x768 clip + SeedVR2 7B to 1536x1152, stock VAE | encode of 121 frames still running after 26 min, upscaling never started | stopped; slower than generating 1536x1152 directly even before the patch |
+| SeedVR2 7B, 21 frames, stock VAE | encode ~8 min (out of memory, then tiles), upscaling 23 s, decode out of memory after 16 min | the VAE, not the model, is the problem: the patch above |
+| SeedVR2 VAE over two cards (multi-GPU node), warm | 54 s against 76 s on one card tiled, bit-identical; decode splits evenly, encode barely | in the image; the gain grows with tile count (4K) |
 
 ## Measured
 
@@ -99,6 +117,7 @@ Images, warm, 1024x1024:
 | Z-Image Turbo | int8 | 8 | 2.32 s | 23 s |
 | Ming-Image 0.2 | int8 | 12 | 2.57 s | 31 s |
 | Qwen-Image 2.1 | int8 | 25 | 2.82 s | 72 s |
+| Qwen-Image 2.1 | bf16 (computed in fp16 via `ModelComputeDtype`) | 25 | 4.4 s | 122 s |
 
 On a hard prompt (hands, lettering on a mug and a sign, counted objects) Z-Image and Qwen-Image got the lettering right,
 Ming drew four apples where the prompt asked for three. Several cards running one model each, at the same time, do
@@ -114,6 +133,12 @@ one, VAEs on the other):
 | stage 2, 1024x768, 3 steps | 110 s (36.6 s a step) |
 | whole clip, including the text encoder and loading | 6 min 23 s |
 
+The same clip generated directly at 1536x1152 (stage 1 at 768x576): stage 1 at 6.8 s a step, stage 2 at 144.7 s a step,
+13 min 22 s in all.
+
+SeedVR2 7B fp16, 21 frames to 1536x1152, with the VAE patch: upscaling 23 s, encode+decode 200 s cold on one card,
+76 s warm tiled on one card, 54 s warm over two.
+
 ## Which model
 
 One model per card, so nothing swaps: an image model with its text encoder fits one 32 GB card in 16-bit, a 22B video
@@ -122,7 +147,7 @@ model does not and streams the rest of its weights from RAM.
 - **Z-Image Turbo** (Apache 2.0, 8 steps): the fast default, 32.5 s an image in 16-bit.
 - **Qwen-Image 2.1** (7B, Qwen3-VL 8B text encoder, 14 + 17.5 GB in bf16): editing, and long text in an image.
 - **LTX-2.5 22B distilled** (42 GB in bf16, Gemma 12B text encoder): image-to-video with sound.
-- **SeedVR2 7B** (fp16): video upscaling, next to be measured.
+- **SeedVR2 7B** (fp16, Comfy-Org's file): video upscaling; needs the VAE patch, use the multi-GPU VAE nodes.
 
 For clips: the start frame from the image model at the final size, drafts at 1024x768 to settle prompt and motion,
 the final at about 1080p natively (1536x1152: both stages need sizes divisible by 32), and SeedVR2 only for 4K.
@@ -142,6 +167,7 @@ it (Z-Image does, Qwen-Image 2.1 and LTX do not).
 
 - A faster fp16 attention: [renaissance](https://github.com/Archimedes1618/renaissance) (Apache-2.0) reports 13.3-13.9
   TFLOPS on an MI60 against ~9-10 for GPU-Tuning's at our clock; worth ~7-8% a step (estimate), not bit-identical.
-- Fused norm + adaLN kernels for Z-Image (QK-norm + RoPE is already one Triton kernel through GPU-Tuning).
+- Fused Z-Image kernels: built and measured (above), off because the output differs slightly.
 - The power cap: the only bit-identical speed-up, up to ~1.2-1.3x if the clock reaches ~1.6-1.7 GHz (estimate).
-- 1536x1152 clips, SeedVR2 7B to 2K and 4K, and Raylight (two cards computing one step together; untested on gfx906).
+- SeedVR2 7B on a whole 121-frame clip with the patched VAE over two cards, and 4K; MIOpen tuning for its conv3d.
+- Raylight (two cards computing one step together; untested on gfx906).
