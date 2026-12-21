@@ -18,7 +18,7 @@ for gfx906 **with triton 3.9** on ROCm 10.1 libraries, and adds, all pinned:
   loaders do not on ComfyUI v0.49 (see the log). It also replaces ComfyUI's global model loader, which broke every
   model larger than its card until the patch in the Dockerfile.
 
-Four patches in the Dockerfile make the pinned pieces work together on v0.49; each asserts that the code it
+Five patches in the Dockerfile make the pinned pieces work together on v0.49; each asserts that the code it
 replaces is still there, so a version bump fails the build instead of silently doing nothing:
 
 | Patch | Without it |
@@ -27,6 +27,7 @@ replaces is still there, so a version bump fails the build instead of silently d
 | ComfyUI-MultiGPU: `lowvram_available` (removed in v0.49) treated as true | any model larger than its card fails to load, with or without a MultiGPU node: `cannot import name 'lowvram_available'` |
 | GPU-Tuning's `prefetch_queue_pop` wrapper passes extra arguments through | streaming weights from RAM (video models) fails at the first step: `unexpected keyword argument 'malloc_close_scope'` |
 | SeedVR2 VAE (`comfy/ldm/seedvr/vae.py`): skip the channels_last_3d layout and its memory factors where comfy_kitchen has no HIP backend | the layout only pays off with comfy_kitchen's kernels (CUDA, RDNA3/4); on gfx906 every conv3d ran in it on MIOpen, the planner assumed kitchen's footprint, ran out of memory and fell back to slow tiles. 21 frames at 1536x1152: stock ran out of memory in the decode after 16 min, patched encode+decode takes 200 s |
+| SeedVR2 compute dtype (`comfy/supported_models.py`): fall back to fp32 instead of bf16 where there is no bf16 | the 7B computes in fp16 and overflows: every frame black (9 frames at 512x384: fp16 10 s and black, fp32 59 s cold and correct) |
 
 Two custom nodes are added in the Dockerfile as well:
 
@@ -106,6 +107,8 @@ by eye and by pixels.
 | 1024x768 clip + SeedVR2 7B to 1536x1152, stock VAE | encode of 121 frames still running after 26 min, upscaling never started | stopped; slower than generating 1536x1152 directly even before the patch |
 | SeedVR2 7B, 21 frames, stock VAE | encode ~8 min (out of memory, then tiles), upscaling 23 s, decode out of memory after 16 min | the VAE, not the model, is the problem: the patch above |
 | SeedVR2 VAE over two cards (multi-GPU node), warm | 54 s against 76 s on one card tiled, bit-identical; decode splits evenly, encode barely | in the image; the gain grows with tile count (4K) |
+| Full 121-frame clip, SeedVR2 7B upscale to 1536x1152, VAE over two cards, fp16 compute | 8 min 20 s, every frame black | fp16 overflows in the 7B: the fp32 patch above |
+| SeedVR2 7B in fp32, 21 frames at 1536x1152 | 173 s, correct | the default now; a faster fp16 path that keeps the output is being worked on |
 
 ## Measured
 
@@ -136,7 +139,7 @@ one, VAEs on the other):
 The same clip generated directly at 1536x1152 (stage 1 at 768x576): stage 1 at 6.8 s a step, stage 2 at 144.7 s a step,
 13 min 22 s in all.
 
-SeedVR2 7B fp16, 21 frames to 1536x1152, with the VAE patch: upscaling 23 s, encode+decode 200 s cold on one card,
+SeedVR2 7B, 21 frames to 1536x1152, with the VAE patch: upscaling 23 s in fp16 (black, see the log; fp32 is correct, 173 s for everything), encode+decode 200 s cold on one card,
 76 s warm tiled on one card, 54 s warm over two.
 
 ## Which model

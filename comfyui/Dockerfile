@@ -96,6 +96,20 @@ s = s.replace(b, "    return 1 if (dtype == torch.float16 and _CK_LAYOUT_OK) els
 open(p, "w").write(s)
 print("patched SeedVR2 VAE layout for gfx906")
 PATCH
+# SeedVR2 7B overflows in fp16 (every frame comes out black); upstream only falls back to bf16, which gfx906 lacks.
+# Compute in fp32 there: 9 frames at 512x384 black in fp16, correct in fp32.
+RUN python - <<'PATCH'
+p = "/comfyui/comfy/supported_models.py"
+s = open(p).read()
+a = ("            and comfy.model_management.should_use_bf16(device)\n"
+     "        ):\n"
+     "            manual_cast_dtype = torch.bfloat16\n")
+b = ("        ):\n"
+     "            manual_cast_dtype = torch.bfloat16 if comfy.model_management.should_use_bf16(device) else torch.float32\n")
+assert s.count(a) == 1, "SeedVR2 set_inference_dtype changed upstream"
+open(p, "w").write(s.replace(a, b))
+print("patched SeedVR2 fp32 fallback")
+PATCH
 # SeedVR2 VAE over several cards: the spatial tiles of ComfyUI's tiled encode/decode go to a worker per card, and
 # ComfyUI's own tiled_vae blends them in its order, so the output is that of the single-card tiled path.
 COPY <<'PY' /comfyui/custom_nodes/seedvr2_multigpu_vae.py
