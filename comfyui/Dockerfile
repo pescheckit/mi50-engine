@@ -40,5 +40,7 @@ ENTRYPOINT ["python", "/comfyui/main.py"]
 #   node replaces attention with its own kernel where it applies, and split is the fallback.
 # --fp16-unet: ComfyUI sees no bf16 on gfx906 and would compute in fp32 (fp16 GEMMs are ~1.8x faster).
 # Arguments given to docker run replace these, so keep the first one when adding others.
-CMD ["--disable-dynamic-vram", "--use-split-cross-attention", "--fp16-unet", "--base-directory", "/data", \
-     "--listen", "0.0.0.0", "--port", "8188"]
+# Output, input and user settings under /data; models in /comfyui/models (mount them there). Not
+# --base-directory /data: it would also look for custom nodes there and skip the ones in this image.
+CMD ["--disable-dynamic-vram", "--use-split-cross-attention", "--fp16-unet", "--output-directory", "/data/output", \
+     "--input-directory", "/data/input", "--user-directory", "/data/user", "--listen", "0.0.0.0", "--port", "8188"]

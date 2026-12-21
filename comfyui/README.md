@@ -24,10 +24,10 @@ ComfyUI once on the CPU (`--quick-test-for-ci`), checking that the GPU-Tuning no
 ```bash
 docker build -t mi50/comfyui comfyui/          # or pull ghcr.io/pescheckit/mi50-comfyui
 docker run -d --device /dev/kfd --device /dev/dri --group-add video --group-add render --stop-timeout 30 \
-  -e ROCR_VISIBLE_DEVICES=7 -v $PWD/comfy-data:/data -p 8188:8188 mi50/comfyui
+  -e ROCR_VISIBLE_DEVICES=6,7 -v $PWD/comfy-data:/data -v $PWD/models:/comfyui/models -p 8188:8188 mi50/comfyui
 ```
 
-`/data` holds models, input, output and the kernel and tuning caches (`--base-directory /data`). The node's settings
+`/data` holds input, output, user settings and the kernel and tuning caches; models go in `/comfyui/models`. The node's settings
 are two nodes in a workflow (GPU Tuning Model Settings, GPU Tuning CLIP Settings) and `COMFY_GPU_TUNE_*` variables
 ([its CONFIG.md](https://github.com/LaoBro/ComfyUI-GPU-Tuning/blob/master/docs/CONFIG.md)); `COMFY_GPU_TUNE=off` turns
 it off for an A/B. A TunableOp session: `-e PYTORCH_TUNABLEOP_TUNING=1` once at the real image sizes, then stop the
