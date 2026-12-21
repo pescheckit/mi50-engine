@@ -42,11 +42,14 @@ picks **sub_quad** attention, because PyTorch attention is only turned on for ne
 | Argument / setting | Why | Effect (theirs or estimated) |
 |---|---|---|
 | `--use-split-cross-attention` | split attention instead of sub_quad | 121 -> 41 ms an attention call at the Qwen-Image shape on an MI50 ([LaoBro](https://github.com/LaoBro/ComfyUI-GPU-Tuning/blob/main/docs/GFX906_EXPERIMENTS.md)); same image |
-| `--fp16-unet` | fp16 instead of fp32 compute | fp16 GEMMs ~1.8x fp32 on an MI50 ([MI50TorchRecipe](https://github.com/ToJupiter/MI50TorchRecipe)); slightly different image. Qwen-Image 2.1 clamps for fp16; v1 may turn black |
+| no `--fp16-unet`, `COMFY_GPU_TUNE_DIT_FP16=all` | GPU-Tuning's fp16 forward for every DiT | with `--fp16-unet` ComfyUI keeps fp16 weights but still computes in fp32 (manual cast), and the node's fp16 forward only takes bf16 weights; its author measured ~2x a step from it. Overflowing steps rerun in fp32. Not yet measured here |
 | triton, MIOpen and TunableOp caches under `/data/cache` | kernels compiled once, not per container | first image only |
 | `STOPSIGNAL SIGINT` | TunableOp saves its results only on a clean exit | keeps a tuning session |
 
-Still to measure on a card: the node on and off, and a TunableOp session (~30 % on an MI50 per mixa3607).
+First run on an MI50 (2026-12-21, still with `--fp16-unet`): Qwen-Image 2.1 int8 at 1024x1024, 25 steps, 2.99 s a step,
+142 s in all with the first load. Still to measure: without `--fp16-unet`, step-distilled models (Viggle turbo, 6 steps),
+EasyCache, the text encoder on the second card. TunableOp does nothing for the node's int8 and attention paths, which
+never reach rocBLAS.
 
 ## Which model
 

@@ -12,7 +12,9 @@ ARG GGUF_REF=6ea2651e7df66d7585f6ffee804b20e92fb38b8a
 ARG TUNE_REF=dc5dc24121335e1929230d93241031c93de7c161
 # Puts each loader (text encoder, model, VAE) on a card of its choice. Archived upstream 2026-09-30; last commit.
 ARG MULTIGPU_REF=37a73feda5804045e4f39d8c640905d62a2169d1
-RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+# Viggle's Qwen-Image 2.1 turbo nodes (sigmas with its resolution shift, unmerged LoRA): one file, Qwen research license.
+ARG VIGGLE_REF=009a44a895ef85f7e643c80fdca9543795248867
+RUN apt-get update && apt-get install -y --no-install-recommends git curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /comfyui
 # torch, torchvision, torchaudio and triton stay the gfx906 builds: ComfyUI's requirements leave them unpinned.
 RUN git clone -q https://github.com/Comfy-Org/ComfyUI . && git checkout -q "$COMFY_REF" \
@@ -25,6 +27,8 @@ RUN git clone -q https://github.com/Comfy-Org/ComfyUI . && git checkout -q "$COM
     && git -C custom_nodes/ComfyUI-GPU-Tuning checkout -q "$TUNE_REF" \
     && git clone -q https://github.com/pollockjj/ComfyUI-MultiGPU custom_nodes/ComfyUI-MultiGPU \
     && git -C custom_nodes/ComfyUI-MultiGPU checkout -q "$MULTIGPU_REF" \
+    && curl -sfL -o custom_nodes/viggle_turbo.py \
+       "https://huggingface.co/Viggle/Qwen-Image-2.1-viggle-turbo/resolve/$VIGGLE_REF/comfyui/viggle_turbo.py" \
     && cd custom_nodes/ComfyUI-GPU-Tuning && python tools/build_hip_attn.py --force --arch gfx906 \
     && python -c "import torch, triton; print('torch', torch.__version__, 'triton', triton.__version__)"
 # Caches under /data (the volume), so a new container neither recompiles triton and MIOpen kernels nor loses a
@@ -32,15 +36,18 @@ RUN git clone -q https://github.com/Comfy-Org/ComfyUI . && git checkout -q "$COM
 ENV TRITON_CACHE_DIR=/data/cache/triton MIOPEN_USER_DB_PATH=/data/cache/miopen MIOPEN_CUSTOM_CACHE_DIR=/data/cache/miopen \
     PYTORCH_TUNABLEOP_ENABLED=1 PYTORCH_TUNABLEOP_TUNING=0 PYTORCH_TUNABLEOP_HIPBLASLT_ENABLED=0 \
     PYTORCH_TUNABLEOP_FILENAME=/data/cache/tunableop.csv COMFY_GPU_TUNE_MANIFEST_DIR=/data/cache/gpu-tune \
+    COMFY_GPU_TUNE_DIT_FP16=all \
     HF_HUB_OFFLINE=0
 STOPSIGNAL SIGINT
 ENTRYPOINT ["python", "/comfyui/main.py"]
 # --disable-dynamic-vram: ComfyUI 0.34+ fails on gfx906 under ROCm 7.14+ without it (mixa3607's notes).
 # --use-split-cross-attention: ComfyUI picks sub_quad on gfx906, ~3x slower at Qwen-Image's shape; the GPU-Tuning
 #   node replaces attention with its own kernel where it applies, and split is the fallback.
-# --fp16-unet: ComfyUI sees no bf16 on gfx906 and would compute in fp32 (fp16 GEMMs are ~1.8x faster).
+# No --fp16-unet: with fp16 weights ComfyUI still computes in fp32 (manual cast), and GPU-Tuning's fp16
+#   forward (COMFY_GPU_TUNE_DIT_FP16, ~2x per step by its author) only takes bf16 weights, which ComfyUI picks
+#   on gfx906 by itself.
 # Arguments given to docker run replace these, so keep the first one when adding others.
 # Output, input and user settings under /data; models in /comfyui/models (mount them there). Not
 # --base-directory /data: it would also look for custom nodes there and skip the ones in this image.
-CMD ["--disable-dynamic-vram", "--use-split-cross-attention", "--fp16-unet", "--output-directory", "/data/output", \
+CMD ["--disable-dynamic-vram", "--use-split-cross-attention", "--output-directory", "/data/output", \
      "--input-directory", "/data/input", "--user-directory", "/data/user", "--listen", "0.0.0.0", "--port", "8188"]

@@ -9,7 +9,7 @@ at a time on each.
 | [ruby/](ruby/) | [Ruby](https://github.com/G0ldd1/ruby-gfx906), written for gfx906 | **190 W: chat 168, code 220, file edit 299, programming 236 tok/s; prompts 1690-1820 tok/s** |
 | [llamacpp/](llamacpp/) | llama.cpp, [gfx906 fork](https://github.com/sixvolts/llamacpp-gfx906-furnace) | 190 W: chat 73, code 94, file edit 104, programming 96 tok/s; prompts 990-1150 tok/s |
 | [vllm/](vllm/) | vLLM, [gfx906 wheels](https://github.com/ttdxq/gfx906-vllm) | 190 W: chat 76, code 97, file edit 108, programming 100 tok/s; prompts 960-980 tok/s |
-| [comfyui/](comfyui/) | ComfyUI, gfx906 PyTorch image | Image generation (Qwen-Image as GGUF); built and smoke-tested in CI, not measured yet |
+| [comfyui/](comfyui/) | ComfyUI 0.49, gfx906 PyTorch 2.15 + triton, GPU-Tuning node | Qwen-Image 2.1 int8 at 1024x1024: 2.99 s a step, 25 steps in 74 s (142 s with the first load), one run on one MI50; faster settings still to measure |
 
 At 190 W, each with its best settings, Ruby wrote 236 tok/s on the programming tasks (`bench/code.py`), llama.cpp 96
 and vLLM 100.
