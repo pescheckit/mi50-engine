@@ -1,5 +1,5 @@
 # Checks that every engine still builds from its pinned upstream source (sources.env) plus our patches.
-# Compiles for gfx906 without a GPU, and on main publishes the images to ghcr.io/pescheckit/mi50-{ruby,llamacpp,vllm}.
+# Compiles for gfx906 without a GPU, and on main publishes the images to ghcr.io/pescheckit/mi50-{ruby,llamacpp,vllm,comfyui}.
 name: build
 on:
   push:
@@ -129,4 +129,26 @@ jobs:
             -t $IMG:src-${{ steps.key.outputs.key }} -t $IMG:ttdxq-1211 -t $IMG:latest vllm
           rm -rf vllm/wheels
           docker run --rm --entrypoint python $IMG:latest -c 'import importlib.metadata as m; print("vllm", m.version("vllm"))'
+          if [ "$PUSH" = true ]; then for i in 1 2 3; do docker push -a $IMG && break; [ $i = 3 ] && exit 1; sleep 30; done; fi
+
+  comfyui:
+    runs-on: ubuntu-latest
+    env:
+      ENGINE: comfyui
+      IMG: ghcr.io/pescheckit/mi50-comfyui
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - *key
+      - *free
+      - *login
+      - name: Build ComfyUI (comfyui/Dockerfile) and start it once on the CPU
+        if: steps.key.outputs.skip != 'true'
+        run: |
+          docker build \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            --label org.opencontainers.image.revision=${{ github.sha }} \
+            -t $IMG:src-${{ steps.key.outputs.key }} -t $IMG:v0.49.0-${GITHUB_SHA::7} -t $IMG:latest comfyui
+          docker run --rm $IMG:latest --cpu --quick-test-for-ci
+          docker run --rm --entrypoint python3 $IMG:latest -c 'import torch; print("torch", torch.__version__, "hip", torch.version.hip)'
           if [ "$PUSH" = true ]; then for i in 1 2 3; do docker push -a $IMG && break; [ $i = 3 ] && exit 1; sleep 30; done; fi

@@ -10,7 +10,7 @@
 : "${IMAGE_PREFIX:=mi50}"                            # images: mi50/ruby, mi50/llamacpp, mi50/vllm
 # When the cards already serve: the container on card N ({n} is replaced), stopped for a test and started again
 # after it. Empty: the cards are free.
-: "${SERVING:=}"                                     # e.g. llama-{n}
+: "${SERVING:=}"                                     # e.g. gpu-{n}
 # Optional: a URL returning {"cards": [{"name": ..., "busy": true|false}]}; a test waits until its card is idle.
 : "${STATUS_URL:=}"
 mkdir -p "$RESULTS"
