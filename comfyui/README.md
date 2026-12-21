@@ -29,11 +29,16 @@ replaces is still there, so a version bump fails the build instead of silently d
 | SeedVR2 VAE (`comfy/ldm/seedvr/vae.py`): skip the channels_last_3d layout and its memory factors where comfy_kitchen has no HIP backend | the layout only pays off with comfy_kitchen's kernels (CUDA, RDNA3/4); on gfx906 every conv3d ran in it on MIOpen, the planner assumed kitchen's footprint, ran out of memory and fell back to slow tiles. 21 frames at 1536x1152: stock ran out of memory in the decode after 16 min, patched encode+decode takes 200 s |
 | SeedVR2 fp16 compute (`comfy/ldm/seedvr/model.py`): residual stream, norms, modulation and gates in fp32, only matmuls and attention in fp16 | the text tokens' residual stream reaches 1.1e5, over fp16's 65504: inf at block 4, every frame black. With the patch 21 frames at 1536x1152 take 108 s (fp32 compute: 178 s); against fp32 max 7/255, 63.8 dB, the same as fp32 against itself (64.2 dB) |
 
-Two custom nodes are added in the Dockerfile as well:
+Three custom nodes are added in the Dockerfile as well:
 
 - `SeedVR2 Multi-GPU VAE Encode/Decode` (`seedvr2_multigpu_vae.py`): ComfyUI's own `tiled_vae` plans and blends the
   tiles, one thread per card runs them, with a VAE copy per extra card. Give it `cuda:0,cuda:1`. Bit-identical to one
   card (0 of 111 M values differ on the test clip); 54 s instead of 76 s for 21 frames at 1536x1152 on two MI50s.
+- `KSampler (SeedVR2 chunks, multi-GPU)` (`seedvr2_multigpu_chunks.py`): replaces the KSampler between SeedVR2's
+  temporal chunk and merge nodes and samples the chunks in parallel, one worker thread per card, with a cached model
+  copy per extra card (about 16 GB of weights stays on it). Each chunk gets exactly the call KSampler would make, so
+  the result is bit-identical to one card (6 of 6 seeds); 41 frames at 1536x1152 sample in 23 s instead of 42 s on
+  two MI50s. The first call loads the copy and is slower.
 - `fused_lumina.py`: Triton kernels for Z-Image's QK-norm + RoPE, norm + adaLN scale, gated residual and SiLU gate,
   each in fp32 with one rounding. 3.69 -> 3.55 s a step, but the pixels differ slightly (PSNR 41 dB), so it is **off**
   unless `COMFY_FUSED_LUMINA=1`. comfy-kitchen's Triton `rms_rope`, which GPU-Tuning switches on, turned out slower on
@@ -109,10 +114,16 @@ by eye and by pixels.
 | SeedVR2 VAE over two cards (multi-GPU node), warm | 54 s against 76 s on one card tiled, bit-identical; decode splits evenly, encode barely | in the image; the gain grows with tile count (4K) |
 | Full 121-frame clip, SeedVR2 7B upscale to 1536x1152, VAE over two cards, fp16 compute | 8 min 20 s, every frame black | fp16 overflows in the 7B: the fp32 patch above |
 | SeedVR2 7B in fp32, 21 frames at 1536x1152 | 173 s, correct | correct but slow; replaced by the fp16 patch with an fp32 residual stream (108 s, same output) |
+| SeedVR2 chunks sampled in parallel on two cards (node above) | 41 frames at 1536x1152: 42 -> 23 s sampling, bit-identical in 6 of 6 seeds | in the image |
+| SeedVR2 DiT profiled (torch.profiler, one forward) | GPU-Tuning's fp16 GEMM 79-86% of the time at ~17 TFLOPS, text-token GEMMs (58 rows, rocBLAS) 10% at small sizes, attention 3-4% on GPU-Tuning's HIP kernel with no fallbacks, no CPU gaps | nothing worth changing in attention or windowing |
+| SeedVR2 chunk size 9/13/21/33 frames | 512x384: 0.49/0.47/0.45/0.45 s per latent frame; 1536x1152: 21 and 33 the same (3.93 vs 3.96 s). Every chunk size gives a different sample (28-38 dB against 21) | keep 21, or 33 where memory allows: no speed in it |
+| Cards 4-7 at the stock 225 W instead of 190 W, only the cap changed | Z-Image 33.7 -> 32.0 s, Qwen-Image bf16 117.5 -> 110.8 s, SeedVR2 DiT 1.45 -> 1.38 s a forward; clock 1380-1450 -> 1490-1530 MHz, cards still at the cap | the only speed-up that keeps the output bit for bit; on |
+| TunableOp tuned (41 GEMMs: text-token, modulation and VAE attention shapes; the DiT's own GEMMs run on GPU-Tuning and never reach it) | Qwen-Image 109.5 -> 109.4 s, Z-Image 32.3 -> 32.0 s; with the tuned file Z-Image is no longer deterministic (a rerun differs, 48 dB) | not used. Note: `PYTORCH_TUNABLEOP_FILENAME=/data/cache/tunableop.csv` reads and writes `tunableop0.csv` (device number added) |
+| Every video-VAE conv3d as one conv2d with the time taps stacked into channels (exact up to fp32 noise on the CPU, 1e-6) | no gain: GPU-Tuning's `vae_t` already runs every multi-frame kernel as conv2d taps, MIOpen's 3D path is no longer hit. 21 frames 1536x1152 warm: 62.7 vs 60.4 s on one card, 44.0 vs 37.7 s on two, within noise; output 74-76 dB | not used. MIOpen's 3D kernels on gfx906 (im2col at 3-11 TFLOPS, naive at 0.2) are what to avoid if `vae_t` is ever off |
 
 ## Measured
 
-Images, warm, 1024x1024:
+Images, warm, 1024x1024 (at 190 W; at 225 W, as now, Z-Image takes 32.0 s and Qwen-Image bf16 110.8 s):
 
 | Model | Files | Steps | Per step | Per image |
 |---|---|---|---|---|
@@ -140,7 +151,7 @@ The same clip generated directly at 1536x1152 (stage 1 at 768x576): stage 1 at 6
 13 min 22 s in all.
 
 SeedVR2 7B, 21 frames to 1536x1152, with the VAE patch: 108 s for everything with the fp16 fix (plain fp16: black; fp32: 178 s), encode+decode 200 s cold on one card,
-76 s warm tiled on one card, 54 s warm over two.
+76 s warm tiled on one card, 54 s warm over two. Sampling 41 frames: 42 s on one card, 23 s on two with the chunk node.
 
 ## Which model
 
@@ -171,6 +182,9 @@ it (Z-Image does, Qwen-Image 2.1 and LTX do not).
 - A faster fp16 attention: [renaissance](https://github.com/Archimedes1618/renaissance) (Apache-2.0) reports 13.3-13.9
   TFLOPS on an MI60 against ~9-10 for GPU-Tuning's at our clock; worth ~7-8% a step (estimate), not bit-identical.
 - Fused Z-Image kernels: built and measured (above), off because the output differs slightly.
-- The power cap: the only bit-identical speed-up, up to ~1.2-1.3x if the clock reaches ~1.6-1.7 GHz (estimate).
-- SeedVR2 7B on a whole 121-frame clip with the patched VAE over two cards, and 4K; MIOpen tuning for its conv3d.
+- GPU-Tuning's attention kernel fills 64 KB of LDS, so one block per CU; Q in registers would allow two, +20-40% on
+  attention (estimate, mostly LTX at long sequences), bit-identical if the key-block order is kept.
+- Splitting one LTX-2.5 clip over two cards (Ulysses sequence parallel, e.g. Raylight): ~1.7x on stage 2 (estimate),
+  needs RCCL between the cards, output close but not bit-identical.
+- SeedVR2 7B on a whole 121-frame clip with the chunk and VAE nodes over two cards, and 4K.
 - Raylight (two cards computing one step together; untested on gfx906).
