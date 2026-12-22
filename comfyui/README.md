@@ -132,6 +132,7 @@ by eye and by pixels.
 | TunableOp tuned (41 GEMMs: text-token, modulation and VAE attention shapes; the DiT's own GEMMs run on GPU-Tuning and never reach it) | Qwen-Image 109.5 -> 109.4 s, Z-Image 32.3 -> 32.0 s; with the tuned file Z-Image is no longer deterministic (a rerun differs, 48 dB) | not used. Note: `PYTORCH_TUNABLEOP_FILENAME=/data/cache/tunableop.csv` reads and writes `tunableop0.csv` (device number added) |
 | GPU-Tuning's attention at two blocks per CU (Q in registers) | the D=128 kernel already needs 204 VGPRs, one wave per SIMD whatever the LDS; the only tile that fits 128 VGPRs is LDS-bound. Prefetching the next K/V tile: bit-identical but 3-40 % slower | not possible; the grid swap above is what helped |
 | Every video-VAE conv3d as one conv2d with the time taps stacked into channels (exact up to fp32 noise on the CPU, 1e-6) | no gain: GPU-Tuning's `vae_t` already runs every multi-frame kernel as conv2d taps, MIOpen's 3D path is no longer hit. 21 frames 1536x1152 warm: 62.7 vs 60.4 s on one card, 44.0 vs 37.7 s on two, within noise; output 74-76 dB | not used. MIOpen's 3D kernels on gfx906 (im2col at 3-11 TFLOPS, naive at 0.2) are what to avoid if `vae_t` is ever off |
+| Renaissance's flash attention v7 (Apache-2.0, [Archimedes1618/renaissance](https://github.com/Archimedes1618/renaissance), through the Linux port [stegorg/gfx906-enlightenment-linux](https://github.com/stegorg/gfx906-enlightenment-linux)) in front of GPU-Tuning's attention for unmasked fp16 calls, video models at ~850x480 for 5 s, 225 W, current image on two cards against v7 on two others, same seeds (2026-12-22) | HunyuanVideo 1.5 (50k tokens): 109.8 -> 97.9 s a step (-11 %). Wan 2.2 high-noise expert (33k tokens): 126.2 -> 119.9 s a step (-5 %), then the low-noise expert on the second card failed (`hipModuleLaunchKernel rc=101`: the kernel module is loaded on the first card only). LTX-2.5 stage 1 6.14 -> 5.82 s, stage 2 (7k video + audio tokens) **17.4 -> 49.8 s** a step. Output: worst frame 17.2 dB against the current image, a visibly different clip | not used: small gains on the long sequences, a 3x loss on LTX, a multi-card bug, and the output changes. Its claimed 14 TFLOPS (vs ~9-10 for GPU-Tuning's kernel) does not show up end to end; attention is a smaller share of a step than the token counts suggest |
 
 ## Measured
 
@@ -197,6 +198,27 @@ model does not and streams the rest of its weights from RAM.
 For clips: the start frame from the image model at the final size, drafts at 1024x768 to settle prompt and motion,
 the final at about 1080p natively (1536x1152: both stages need sizes divisible by 32), and SeedVR2 only for 4K.
 
+### Other video models, measured (2026-12-22)
+
+Image-to-video, one clip of 5 s at about 850x480, the start frame and prompt of `bench/comfyui/workflows/*-small.json`,
+two MI50s at 225 W, 16-bit weights computed in fp16. Warm: models already loaded; cold: the first run, with loading.
+
+| Model | Steps | Per step | Clip, warm | Clip, cold | Sound |
+|---|---|---|---|---|---|
+| LTX-2.5 22B distilled, 896x512 (stage 1 at 448x256), 121 frames | 8 + 3 | 16.7 s (stage 2) | **117 s** | 314 s | yes |
+| Wan 2.2 A14B I2V + lightx2v 4-step LoRA, 832x480, 81 frames at 16 fps | 2 + 2 | 117-126 s | 466 s | 584 s | no |
+| HunyuanVideo 1.5 480p I2V step-distilled, 848x480, 121 frames | 8 | 106 s | | 19 min 48 s | no |
+
+LTX stays the video model. Its VAE packs 32x32x8 pixels into one token, so a step has a quarter of the tokens of
+HunyuanVideo 1.5 (16x16x4) at the same size, and attention, the slowest part on this card, grows with the square of
+that. NVIDIA's table in the SANA-Video 2.5 model card shows the same order on a GB200 (LTX 5.3 s, HunyuanVideo 4-step
+17.4 s, Wan 2.2 A14B + Lightning 27.4 s a clip); on the MI50 the gap is wider.
+
+Two things the runs showed: ComfyUI held back ~19 GB per card for a step's working memory while the cards used 41-53%,
+so half of each 28.6 GB Wan expert streamed from RAM every step; and MiniMax H3 and everything built on it (H3-Tiny,
+Pika H3 Flex, the H3 turbo LoRAs) are licensed for use outside the EU, UK, US and Korea only. SANA-Video 2.5
+(Apache 2.0, linear attention, as fast as LTX on NVIDIA's table) takes text only and has no ComfyUI support yet.
+
 Avoid fp8, mxfp8 and nvfp4 files: gfx906 has no hardware for them. ComfyUI-GGUF issue #487 reports Qwen-Image 2.1
 GGUF failing on newer ComfyUI.
 
@@ -210,8 +232,9 @@ it (Z-Image does, Qwen-Image 2.1 and LTX do not).
 
 ## Still open
 
-- A faster fp16 attention: [renaissance](https://github.com/Archimedes1618/renaissance) (Apache-2.0) reports 13.3-13.9
-  TFLOPS on an MI60 against ~9-10 for GPU-Tuning's at our clock; worth ~7-8% a step (estimate), not bit-identical.
+- ComfyUI's memory estimate for big video steps: it held back ~19 GB per card while the cards used 41-53 %, so Wan's
+  experts streamed half their weights from RAM. gfx906-enlightenment-linux's `GFX906_FULL_LOAD_GB` overrides it;
+  the output stays the same, untested here.
 - Fused Z-Image kernels: built and measured (above), off because the output differs slightly.
 - Splitting one LTX-2.5 clip over two cards (Ulysses sequence parallel, e.g. Raylight): ~1.7x on stage 2 (estimate),
   needs RCCL between the cards, output close but not bit-identical.
