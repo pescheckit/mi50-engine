@@ -18,7 +18,7 @@ for gfx906 **with triton 3.9** on ROCm 10.1 libraries, and adds, all pinned:
   loaders do not on ComfyUI v0.49 (see the log). It also replaces ComfyUI's global model loader, which broke every
   model larger than its card until the patch in the Dockerfile.
 
-Five patches in the Dockerfile make the pinned pieces work together on v0.49; each asserts that the code it
+Six patches in the Dockerfile make the pinned pieces work together on v0.49 or faster; each asserts that the code it
 replaces is still there, so a version bump fails the build instead of silently doing nothing:
 
 | Patch | Without it |
@@ -27,6 +27,7 @@ replaces is still there, so a version bump fails the build instead of silently d
 | ComfyUI-MultiGPU: `lowvram_available` (removed in v0.49) treated as true | any model larger than its card fails to load, with or without a MultiGPU node: `cannot import name 'lowvram_available'` |
 | GPU-Tuning's `prefetch_queue_pop` wrapper passes extra arguments through | streaming weights from RAM (video models) fails at the first step: `unexpected keyword argument 'malloc_close_scope'` |
 | SeedVR2 VAE (`comfy/ldm/seedvr/vae.py`): skip the channels_last_3d layout and its memory factors where comfy_kitchen has no HIP backend | the layout only pays off with comfy_kitchen's kernels (CUDA, RDNA3/4); on gfx906 every conv3d ran in it on MIOpen, the planner assumed kitchen's footprint, ran out of memory and fell back to slow tiles. 21 frames at 1536x1152: stock ran out of memory in the decode after 16 min, patched encode+decode takes 200 s |
+| GPU-Tuning `hip_attn.cu`: launch grid with heads fastest (`blockIdx.x` = batch x head, `blockIdx.y` = query tile) | all resident blocks walked one head, whose key rows lie H x D x 2 bytes apart. Only the block order changes, so the output is bitwise identical (LTX-2.5 clip latents `torch.equal`). Attention at 14080 tokens x 32 heads 380 -> 261 ms, at 32640 tokens 2913 -> 1398 ms; LTX stage 2 36.6 -> 30.9 s a step; images +0.6-1.2 % |
 | SeedVR2 fp16 compute (`comfy/ldm/seedvr/model.py`): residual stream, norms, modulation and gates in fp32, only matmuls and attention in fp16 | the text tokens' residual stream reaches 1.1e5, over fp16's 65504: inf at block 4, every frame black. With the patch 21 frames at 1536x1152 take 108 s (fp32 compute: 178 s); against fp32 max 7/255, 63.8 dB, the same as fp32 against itself (64.2 dB) |
 
 Three custom nodes are added in the Dockerfile as well:
@@ -119,6 +120,7 @@ by eye and by pixels.
 | SeedVR2 chunk size 9/13/21/33 frames | 512x384: 0.49/0.47/0.45/0.45 s per latent frame; 1536x1152: 21 and 33 the same (3.93 vs 3.96 s). Every chunk size gives a different sample (28-38 dB against 21) | keep 21, or 33 where memory allows: no speed in it |
 | Cards 4-7 at the stock 225 W instead of 190 W, only the cap changed | Z-Image 33.7 -> 32.0 s, Qwen-Image bf16 117.5 -> 110.8 s, SeedVR2 DiT 1.45 -> 1.38 s a forward; clock 1380-1450 -> 1490-1530 MHz, cards still at the cap | the only speed-up that keeps the output bit for bit; on |
 | TunableOp tuned (41 GEMMs: text-token, modulation and VAE attention shapes; the DiT's own GEMMs run on GPU-Tuning and never reach it) | Qwen-Image 109.5 -> 109.4 s, Z-Image 32.3 -> 32.0 s; with the tuned file Z-Image is no longer deterministic (a rerun differs, 48 dB) | not used. Note: `PYTORCH_TUNABLEOP_FILENAME=/data/cache/tunableop.csv` reads and writes `tunableop0.csv` (device number added) |
+| GPU-Tuning's attention at two blocks per CU (Q in registers) | the D=128 kernel already needs 204 VGPRs, one wave per SIMD whatever the LDS; the only tile that fits 128 VGPRs is LDS-bound. Prefetching the next K/V tile: bit-identical but 3-40 % slower | not possible; the grid swap above is what helped |
 | Every video-VAE conv3d as one conv2d with the time taps stacked into channels (exact up to fp32 noise on the CPU, 1e-6) | no gain: GPU-Tuning's `vae_t` already runs every multi-frame kernel as conv2d taps, MIOpen's 3D path is no longer hit. 21 frames 1536x1152 warm: 62.7 vs 60.4 s on one card, 44.0 vs 37.7 s on two, within noise; output 74-76 dB | not used. MIOpen's 3D kernels on gfx906 (im2col at 3-11 TFLOPS, naive at 0.2) are what to avoid if `vae_t` is ever off |
 
 ## Measured
@@ -146,6 +148,8 @@ one, VAEs on the other):
 | stage 1, 512x384, 8 steps | 60 s (7.5 s a step) |
 | stage 2, 1024x768, 3 steps | 110 s (36.6 s a step) |
 | whole clip, including the text encoder and loading | 6 min 23 s |
+
+At 225 W with the attention grid swap: stage 2 30.9 s a step (36.6 s without it, same output), sampling the clip in 5 min 34 s.
 
 The same clip generated directly at 1536x1152 (stage 1 at 768x576): stage 1 at 6.8 s a step, stage 2 at 144.7 s a step,
 13 min 22 s in all.
@@ -182,8 +186,8 @@ it (Z-Image does, Qwen-Image 2.1 and LTX do not).
 - A faster fp16 attention: [renaissance](https://github.com/Archimedes1618/renaissance) (Apache-2.0) reports 13.3-13.9
   TFLOPS on an MI60 against ~9-10 for GPU-Tuning's at our clock; worth ~7-8% a step (estimate), not bit-identical.
 - Fused Z-Image kernels: built and measured (above), off because the output differs slightly.
-- GPU-Tuning's attention kernel fills 64 KB of LDS, so one block per CU; Q in registers would allow two, +20-40% on
-  attention (estimate, mostly LTX at long sequences), bit-identical if the key-block order is kept.
+- LTX-2.5's tiled video decode (512 tiles, temporal 64) ran out of memory on the VAE card after a clip on 2026-12-22,
+  on the old and the new image alike: check the text encoder is moved off that card before the decode.
 - Splitting one LTX-2.5 clip over two cards (Ulysses sequence parallel, e.g. Raylight): ~1.7x on stage 2 (estimate),
   needs RCCL between the cards, output close but not bit-identical.
 - SeedVR2 7B on a whole 121-frame clip with the chunk and VAE nodes over two cards, and 4K.
