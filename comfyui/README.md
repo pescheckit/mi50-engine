@@ -18,7 +18,7 @@ for gfx906 **with triton 3.9** on ROCm 10.1 libraries, and adds, all pinned:
   loaders do not on ComfyUI v0.49 (see the log). It also replaces ComfyUI's global model loader, which broke every
   model larger than its card until the patch in the Dockerfile.
 
-Six patches in the Dockerfile make the pinned pieces work together on v0.49 or faster; each asserts that the code it
+Seven patches in the Dockerfile make the pinned pieces work together on v0.49 or faster; each asserts that the code it
 replaces is still there, so a version bump fails the build instead of silently doing nothing:
 
 | Patch | Without it |
@@ -28,6 +28,7 @@ replaces is still there, so a version bump fails the build instead of silently d
 | GPU-Tuning's `prefetch_queue_pop` wrapper passes extra arguments through | streaming weights from RAM (video models) fails at the first step: `unexpected keyword argument 'malloc_close_scope'` |
 | SeedVR2 VAE (`comfy/ldm/seedvr/vae.py`): skip the channels_last_3d layout and its memory factors where comfy_kitchen has no HIP backend | the layout only pays off with comfy_kitchen's kernels (CUDA, RDNA3/4); on gfx906 every conv3d ran in it on MIOpen, the planner assumed kitchen's footprint, ran out of memory and fell back to slow tiles. 21 frames at 1536x1152: stock ran out of memory in the decode after 16 min, patched encode+decode takes 200 s |
 | GPU-Tuning `hip_attn.cu`: launch grid with heads fastest (`blockIdx.x` = batch x head, `blockIdx.y` = query tile) | all resident blocks walked one head, whose key rows lie H x D x 2 bytes apart. Only the block order changes, so the output is bitwise identical (LTX-2.5 clip latents `torch.equal`). Attention at 14080 tokens x 32 heads 380 -> 261 ms, at 32640 tokens 2913 -> 1398 ms; LTX stage 2 36.6 -> 30.9 s a step; images +0.6-1.2 % |
+| Video VAE make-room (`comfy/sd.py`): a video VAE that does not fit next to the other models on its card unloads them completely first | LTX-2.5 with Gemma (24 GB) on the VAE card: ComfyUI's estimate for the fp32 decode is ~2 GB short (6.6 GB real per 512/64 tile, 4.7 estimated), it unloads ~1 GB of the encoder, the card stays fragmented and the decode runs out of memory at the end of every clip. Output unchanged; nothing is unloaded when the VAE fits |
 | SeedVR2 fp16 compute (`comfy/ldm/seedvr/model.py`): residual stream, norms, modulation and gates in fp32, only matmuls and attention in fp16 | the text tokens' residual stream reaches 1.1e5, over fp16's 65504: inf at block 4, every frame black. With the patch 21 frames at 1536x1152 take 108 s (fp32 compute: 178 s); against fp32 max 7/255, 63.8 dB, the same as fp32 against itself (64.2 dB) |
 
 Three custom nodes are added in the Dockerfile as well:
@@ -149,7 +150,8 @@ one, VAEs on the other):
 | stage 2, 1024x768, 3 steps | 110 s (36.6 s a step) |
 | whole clip, including the text encoder and loading | 6 min 23 s |
 
-At 225 W with the attention grid swap: stage 2 30.9 s a step (36.6 s without it, same output), sampling the clip in 5 min 34 s.
+At 225 W with the attention grid swap: stage 2 30.9 s a step (36.6 s without it, same output), the whole clip
+including the decode in 5 min 41 s.
 
 The same clip generated directly at 1536x1152 (stage 1 at 768x576): stage 1 at 6.8 s a step, stage 2 at 144.7 s a step,
 13 min 22 s in all.
@@ -186,8 +188,6 @@ it (Z-Image does, Qwen-Image 2.1 and LTX do not).
 - A faster fp16 attention: [renaissance](https://github.com/Archimedes1618/renaissance) (Apache-2.0) reports 13.3-13.9
   TFLOPS on an MI60 against ~9-10 for GPU-Tuning's at our clock; worth ~7-8% a step (estimate), not bit-identical.
 - Fused Z-Image kernels: built and measured (above), off because the output differs slightly.
-- LTX-2.5's tiled video decode (512 tiles, temporal 64) ran out of memory on the VAE card after a clip on 2026-12-22,
-  on the old and the new image alike: check the text encoder is moved off that card before the decode.
 - Splitting one LTX-2.5 clip over two cards (Ulysses sequence parallel, e.g. Raylight): ~1.7x on stage 2 (estimate),
   needs RCCL between the cards, output close but not bit-identical.
 - SeedVR2 7B on a whole 121-frame clip with the chunk and VAE nodes over two cards, and 4K.
