@@ -159,6 +159,22 @@ The same clip generated directly at 1536x1152 (stage 1 at 768x576): stage 1 at 6
 SeedVR2 7B, 21 frames to 1536x1152, with the VAE patch: 108 s for everything with the fp16 fix (plain fp16: black; fp32: 178 s), encode+decode 200 s cold on one card,
 76 s warm tiled on one card, 54 s warm over two. Sampling 41 frames: 42 s on one card, 23 s on two with the chunk node.
 
+### Power
+
+The ComfyUI cards run at a 225 W cap, the chat cards at 190 W. The A/B below changed only the cap: same image,
+same workflow, same card, warm.
+
+| | 190 W | 225 W |
+|---|---|---|
+| clock under load | 1380-1450 MHz | 1490-1530 MHz |
+| Z-Image Turbo bf16, 1024x1024 | 33.7 s | 32.0 s (-5%) |
+| Qwen-Image 2.1 bf16, 1024x1024 | 117.5 s | 110.8 s (-6%) |
+| SeedVR2 7B, one sampling step | 1.45 s | 1.38 s (-5%) |
+
+Video (LTX-2.5) was not measured at both caps on its own: its 225 W numbers above also include the attention grid
+swap.
+The whole box then draws at most 4 x 190 + 4 x 225 = 1660 W for the GPUs.
+
 ## Which model
 
 One model per card, so nothing swaps: an image model with its text encoder fits one 32 GB card in 16-bit, a 22B video
