@@ -1,0 +1,130 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "qwen_image_2.1_bf16.safetensors",
+   "weight_dtype": "default"
+  }
+ },
+ "11": {
+  "class_type": "GpuTuningModelSettings",
+  "inputs": {
+   "attention": "default",
+   "contiguous": "on",
+   "convrot": "default",
+   "dit_fp16": "default",
+   "fp16_attn": "guarded",
+   "fp16_trace": "default",
+   "gemv": "default",
+   "int8_attn": "off",
+   "int8_attn_rotate": "128",
+   "int8_gemm": "on",
+   "int8_linear_act": "on",
+   "int8_tile": "on",
+   "model": [
+    "12",
+    0
+   ],
+   "prefix_kv": "on",
+   "profile": "off",
+   "qkv": "off",
+   "qwen21_int8_cache": "off",
+   "qwen21_residual_fuse": "on",
+   "small_batch": "on",
+   "vae": "default"
+  }
+ },
+ "12": {
+  "class_type": "ModelComputeDtype",
+  "inputs": {
+   "dtype": "fp16",
+   "model": [
+    "1",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "qwen3vl_8b_bf16.safetensors",
+   "type": "qwen_image"
+  }
+ },
+ "3": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+  }
+ },
+ "4": {
+  "class_type": "TextEncodeQwenImage21",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "negative_prompt": "",
+   "prompt": "A close-up photo of a barista's hands pouring latte art into a white cup on a wooden counter, morning light, a chalkboard behind reading 'OPEN 7-17'",
+   "resolution": 1024
+  }
+ },
+ "5": {
+  "class_type": "KSampler",
+  "inputs": {
+   "cfg": 1.0,
+   "denoise": 1.0,
+   "latent_image": [
+    "8",
+    0
+   ],
+   "model": [
+    "11",
+    0
+   ],
+   "negative": [
+    "4",
+    1
+   ],
+   "positive": [
+    "4",
+    0
+   ],
+   "sampler_name": "euler",
+   "scheduler": "simple",
+   "seed": 42,
+   "steps": 25
+  }
+ },
+ "6": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "5",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  }
+ },
+ "7": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "bench/qwen-image",
+   "images": [
+    "6",
+    0
+   ]
+  }
+ },
+ "8": {
+  "class_type": "EmptyLatentImage",
+  "inputs": {
+   "batch_size": 1,
+   "height": 1024,
+   "width": 1024
+  }
+ }
+}

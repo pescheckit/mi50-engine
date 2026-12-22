@@ -1,6 +1,6 @@
 #!/bin/bash
 # Ruby, llama.cpp and vLLM side by side, each on its own card with all of its improvements (the README in each
-# engine's folder), measured with the same prefill.py, seeds.py and code.py (programming tasks). bench/compare.sh [engines]
+# engine's folder), measured with the same prefill.py, seeds.py and code.py (programming tasks). bench/chat/compare.sh [engines]
 # (default "ruby llamacpp vllm", on RUBY_CARD 5, LLAMACPP_CARD 6, VLLM_CARD 7). Each card is given back as soon as
 # its engine is done. Results: $RESULTS/cmp-<engine>.txt, server logs $RESULTS/cmp-<engine>.log
 B=$(cd "$(dirname "$0")" && pwd); . "$B/config.sh"; . "$B/card.sh"

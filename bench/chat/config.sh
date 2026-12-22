@@ -1,4 +1,4 @@
-# Settings for bench/*.sh and ruby/build.sh. Change them here or set them in the environment.
+# Settings for bench/chat/*.sh and ruby/build.sh. Change them here or set them in the environment.
 : "${MODEL_DIR:=/srv/models/qwen4-35b-a3b}"          # GGUF files, mounted read-only at /models
 : "${MODEL:=Qwen4-35B-A3B-UD-Q4_K_XL.gguf}"           # served file (model/udxl.sh builds it)
 : "${MTP_DIR:=$MODEL_DIR}"                           # MTP draft heads, mounted at /mtp

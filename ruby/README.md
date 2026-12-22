@@ -25,7 +25,7 @@ tools written for llama-server work with it.
 
 ### Ruby 2.1.3 with patches 02 and 03 (2026-12-18)
 
-One MI50 at 150 W, UD-Q4_K_XL file, `bench/suite.py` (`prefill.py`, `seeds.py` and `code.py`, six programming tasks as a
+One MI50 at 150 W, UD-Q4_K_XL file, `bench/chat/suite.py` (`prefill.py`, `seeds.py` and `code.py`, six programming tasks as a
 coding agent sends them). Every arm wrote the same text (same hashes), so only speed differs. Two rounds:
 
 | tok/s | 2.1.2-p1 | 2.1.3 | 2.1.3 + 02 | **2.1.3 + 03, 02 off** |
@@ -52,13 +52,13 @@ With both power supplies fed the cards run at 190 W (`rocm-smi --setpoweroverdri
 | code / edit / tool-call edit | 213.1 / 285.7 / 312.2 | **220.0 / 298.9 / 326.1** | +3-5 % |
 | programming, all six | 229.0 | **236.9** | +3 % |
 
-`bench/profile-cycle.sh` (g9-gen `G9_MTP_PROF` and rocprofv3, 150 W): an MTP cycle is 11.4 ms, of which the verify
+`bench/chat/profile-cycle.sh` (g9-gen `G9_MTP_PROF` and rocprofv3, 150 W): an MTP cycle is 11.4 ms, of which the verify
 pass is 9.8, the drafts 0.8 and host work 0.2; GPU time is the wall time, so host work and launch gaps (hipGraph) have
 little to give. A token reads about 3 GB of weights (dense Q8_0 1.9 GB, 8 experts a layer 0.64, lm head 0.4) at about
 385 GB/s. By kernel: dense Q8_0 matvecs 21 % of GPU time (~610 GB/s by our estimate), the hc mixers `k_hcfn` 16 %
 (~190 GB/s), expert gate/up/down 28 %, the router 5 % (15 us for 2.1 MB), GDN 9 %, the lm head 7 %.
 
-Tried after that, one card at 150 W (`bench/ab.sh`), none kept:
+Tried after that, one card at 150 W (`bench/chat/ab.sh`), none kept:
 
 | | programming | chat / code / edit | text |
 |---|--:|--:|---|
@@ -67,7 +67,7 @@ Tried after that, one card at 150 W (`bench/ab.sh`), none kept:
 | `G9_RS_HC=1 G9_RS_HC_FN=1` (Ruby's streamed hc mixers, off unless set) | 222.1 | 151.0 / 205.4 / 285.1 | **changed** |
 | `tried/04-wider-lookup-verify.patch` (gfx900 fork 10427ff: lookup verify up to 16 columns) | 226.8 | 164.8 / 213.6 / **262.7** | same |
 
-Then at 190 W (`bench/ab.sh`, same text in every arm):
+Then at 190 W (`bench/chat/ab.sh`, same text in every arm):
 
 | | prompt 26K / 52K | programming | chat / code / edit |
 |---|--:|--:|--:|
@@ -87,7 +87,7 @@ fork measured its gain on two MI25s with the row split.
 ## Measured
 
 One MI50 at 150 W, a Q4_K_M GGUF of Qwen4-35B-A3B (an uncensored fine-tune, same architecture and size), sampling
-at temperature 1.0, top_p 0.95, top_k 20, one chat, 2026-12-16/17. `../bench/bench.py`, same card and session for every row:
+at temperature 1.0, top_p 0.95, top_k 20, one chat, 2026-12-16/17. `../bench/chat/bench.py`, same card and session for every row:
 
 | tok/s | llama.cpp (gfx906 fork) | llama.cpp, new MTP head and `-bs` | **Ruby** |
 |---|--:|--:|--:|
@@ -99,12 +99,12 @@ at temperature 1.0, top_p 0.95, top_k 20, one chat, 2026-12-16/17. `../bench/ben
 Ruby with 8 chats on one card (`SLOTS=8`): 117 tok/s in total at 2, 156 at 4, 179 at 8. Slower per chat than
 a card each, so with eight cards we run one chat per card.
 
-`../bench/answers.py` passes on Ruby: maths, Dutch, effort off, a tool call and its result, a streamed tool call,
+`../bench/chat/answers.py` passes on Ruby: maths, Dutch, effort off, a tool call and its result, a streamed tool call,
 an image, and a needle in a 59K-token prompt.
 
 ## Prompt reading and the model file (2026-12-17)
 
-`../bench/prefill.py` on one card: fresh prompts of several lengths, and a coding agent starting three new conversations
+`../bench/chat/prefill.py` on one card: fresh prompts of several lengths, and a coding agent starting three new conversations
 with the same 20K-token system prompt and tools. Each change on top of the row above it; base ran twice, 1-2 % apart.
 
 | | 1.6K | 6.5K | 26K | 52K tokens | new agent chat, first token |
@@ -118,14 +118,14 @@ with the same 20K-token system prompt and tools. Each change on top of the row a
 **Q8-dense file** (`../model/hybrid.py`): our Q4_K_M file with its dense weights (attention, GDN out, shared expert;
 220 tensors) copied raw from the Q8_0 file of the same repo; the experts are byte-identical. Ruby's prefill GEMMs
 read Q8_0 directly and convert other types to int8 again for every chunk, and its decode matvecs are faster on
-Q8_0 too. +0.6 GB VRAM, more precise dense weights. Replies with `../bench/seeds.py`, same settings otherwise:
+Q8_0 too. +0.6 GB VRAM, more precise dense weights. Replies with `../bench/chat/seeds.py`, same settings otherwise:
 
 | tok/s | chat | Dutch | code | edit | thinking |
 |---|--:|--:|--:|--:|--:|
 | Q4_K_M file | 100.8 | 88.9 | 131.4 | 167.4 | 94.5 |
 | **Q8-dense file** | **116.5** | **105.9** | **157.0** | **214.4** | **109.0** |
 
-`../bench/answers.py`: all pass on the Q8-dense file.
+`../bench/chat/answers.py`: all pass on the Q8-dense file.
 
 **UD-Q4_K_XL file** (`../model/udxl.sh`, served since 2026-12-17): Unsloth's UD-Q4_K_XL recipe, read from the tensor
 types in their GGUF headers (gate/up experts Q4_K in layers 0-23 and Q5_K above, down experts Q5_K/Q6_K, dense
@@ -140,7 +140,7 @@ weights Q8_0, embeddings IQ4_NL), applied to the uncensored Q8_0 file with Unslo
 Tried in the same session, not deployed: `G9_LOOKUP_RUN=0` (Ruby issue #24: same speed here), `G9_EDIT_CHECKPOINT=1`
 (about 2 % slower replies).
 
-## What we tried on top (bench/seeds.py, fixed seeds: identical text in every arm)
+## What we tried on top (bench/chat/seeds.py, fixed seeds: identical text in every arm)
 
 | tok/s | chat | Dutch | code | edit | thinking |
 |---|--:|--:|--:|--:|--:|
@@ -171,7 +171,7 @@ From the repository's top folder:
 
 ```bash
 ruby/build.sh dev                                          # mi50/ruby:dev (first build ~12 minutes)
-bench/ab.sh "name|mi50/ruby:dev|-e G9_X=1" ...             # A/B on CARD (default 7)
+bench/chat/ab.sh "name|mi50/ruby:dev|-e G9_X=1" ...             # A/B on CARD (default 7)
 docker run -d --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined --ulimit memlock=-1 \
   -e ROCR_VISIBLE_DEVICES=0 -v /srv/models/qwen4-35b-a3b:/models:ro -p 8080:8080 \
   -e MODEL=Qwen4-35B-A3B-UD-Q4_K_XL.gguf -e CTX=131072 -e G9_SYS_CHECKPOINT=1 -e G9_PCHUNK=2048 \

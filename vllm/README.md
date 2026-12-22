@@ -14,7 +14,7 @@ first start and 202 s with the kernels cached. Tool calls need `--enable-auto-to
 
 ## Our improvements for vLLM
 
-All on in the measured run (`../bench/compare.sh`). What carries over from the Ruby work, as vLLM settings:
+All on in the measured run (`../bench/chat/compare.sh`). What carries over from the Ruby work, as vLLM settings:
 
 | Improvement | vLLM setting | Note |
 |---|---|---|

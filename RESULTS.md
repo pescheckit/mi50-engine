@@ -3,7 +3,7 @@
 ## 2026-12-18, evening: the three at 190 W with their best settings
 
 Each engine on its own card at 190 W, UD-Q4_K_XL file, same tests as below (`prefill.py`, `seeds.py`, `code.py`), with
-the best of the settings tried for llama.cpp and vLLM (cards 6 and 5; Ruby on card 7), now in `bench/compare.sh`.
+the best of the settings tried for llama.cpp and vLLM (cards 6 and 5; Ruby on card 7), now in `bench/chat/compare.sh`.
 
 | tok/s, one chat on one card | **Ruby** 2.1.3-p3 | llama.cpp `6546e4a` | vLLM ttdxq |
 |---|--:|--:|--:|
@@ -43,8 +43,8 @@ Full decode graphs: replies +5-10 %, prompts +29 % at 26K and +63 % at 1.6K, sam
 
 ## 2026-12-18: the three again, UD-Q4_K_XL file, with programming
 
-`bench/compare.sh` with every engine on the UD-Q4_K_XL file, at the same time on cards 5, 6 and 7 (150 W), now also
-`bench/code.py`: six programming tasks as a coding agent sends them (a new module, a bug fix, JS to TypeScript, pytest
+`bench/chat/compare.sh` with every engine on the UD-Q4_K_XL file, at the same time on cards 5, 6 and 7 (150 W), now also
+`bench/chat/code.py`: six programming tasks as a coding agent sends them (a new module, a bug fix, JS to TypeScript, pytest
 tests, an edit through a tool call, SQL), production sampling, seeds 1-2.
 
 | tok/s, one chat on one card | **Ruby** 2.1.3-p3 | llama.cpp `6546e4a` | vLLM ttdxq |
@@ -62,12 +62,12 @@ runs. Since then the cards run at 190 W: another +2-5 % on replies and +7 % on p
 
 ## 2026-12-17
 
-Run with `bench/compare.sh` on 2026-12-17: the three engines at the same time, each on its own MI50 (cards 5, 6
+Run with `bench/chat/compare.sh` on 2026-12-17: the three engines at the same time, each on its own MI50 (cards 5, 6
 and 7, 150 W each), each with every improvement that applies to it (the README in each engine's folder). Same
 model for all: the Q8-dense file from `model/`, built from an uncensored fine-tune of Qwen4-35B-A3B (same architecture
-and size as the original). Same tests for all: `bench/prefill.py`
+and size as the original). Same tests for all: `bench/chat/prefill.py`
 (prompt reading, timed by the server; a coding agent starting three conversations with the same 20K-token system
-prompt and tools) and `bench/seeds.py` (replies of up to 500 tokens, Qwen's recommended sampling: temperature 1.0,
+prompt and tools) and `bench/chat/seeds.py` (replies of up to 500 tokens, Qwen's recommended sampling: temperature 1.0,
 top_p 0.95, top_k 20, seeds 1-3, timed by the client).
 
 ### One chat on one card
@@ -138,5 +138,5 @@ kernels cached the second start took 237 s.
 
 ## Before all of this
 
-The llama.cpp fork with the plain Q4_K_M file and none of these improvements, same card: chat 62, code 77, edit 93 T/s, 5K prompt 961 T/s (`bench/bench.py`). The step-by-step Ruby measurements are in
+The llama.cpp fork with the plain Q4_K_M file and none of these improvements, same card: chat 62, code 77, edit 93 T/s, 5K prompt 961 T/s (`bench/chat/bench.py`). The step-by-step Ruby measurements are in
 [ruby/README.md](ruby/README.md).

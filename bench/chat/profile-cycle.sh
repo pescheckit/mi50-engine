@@ -1,5 +1,5 @@
 #!/bin/bash
-# Where Ruby's MTP decode cycle spends its time, on CARD (default 7): bench/profile-cycle.sh [ruby tag]
+# Where Ruby's MTP decode cycle spends its time, on CARD (default 7): bench/chat/profile-cycle.sh [ruby tag]
 # 1. g9-gen with G9_MTP_PROF: GPU ms a cycle by phase (draft / verify body, lm_head, top-k, commit + host) and wall.
 #    g9-gen drafts only greedy (--mtp), so this is the cycle's shape, not the served speed.
 # 2. the same run under rocprofv3 --kernel-trace --stats: launches and the kernels with the most GPU time.

@@ -1,0 +1,216 @@
+{
+ "1": {
+  "class_type": "LoadVideo",
+  "inputs": {
+   "file": "clip_1024.mp4"
+  }
+ },
+ "10": {
+  "class_type": "KSampler",
+  "inputs": {
+   "cfg": 1.0,
+   "denoise": 1.0,
+   "latent_image": [
+    "7",
+    0
+   ],
+   "model": [
+    "8b",
+    0
+   ],
+   "negative": [
+    "9",
+    1
+   ],
+   "positive": [
+    "9",
+    0
+   ],
+   "sampler_name": "euler",
+   "scheduler": "simple",
+   "seed": 959948902156062,
+   "steps": 1
+  }
+ },
+ "11": {
+  "class_type": "SeedVR2TemporalMerge",
+  "inputs": {
+   "latents": [
+    "10",
+    0
+   ],
+   "temporal_overlap": [
+    "7",
+    1
+   ]
+  }
+ },
+ "12": {
+  "class_type": "SeedVR2MultiGPUVAEDecode",
+  "inputs": {
+   "devices": "cuda:0,cuda:1",
+   "overlap": 64,
+   "plan_memory": "match_main",
+   "samples": [
+    "11",
+    0
+   ],
+   "tile_size": 512,
+   "vae": [
+    "5",
+    0
+   ]
+  }
+ },
+ "13": {
+  "class_type": "SeedVR2PostProcessing",
+  "inputs": {
+   "color_correction_method": "none",
+   "images": [
+    "12",
+    0
+   ],
+   "original_resized_images": [
+    "3",
+    0
+   ]
+  }
+ },
+ "14": {
+  "class_type": "CreateVideo",
+  "inputs": {
+   "audio": [
+    "2",
+    1
+   ],
+   "fps": [
+    "2",
+    2
+   ],
+   "images": [
+    "13",
+    0
+   ]
+  }
+ },
+ "15": {
+  "class_type": "SaveVideo",
+  "inputs": {
+   "codec": "auto",
+   "filename_prefix": "bench/seedvr2-small",
+   "format": "auto",
+   "video": [
+    "14",
+    0
+   ]
+  }
+ },
+ "1b": {
+  "class_type": "Video Slice",
+  "inputs": {
+   "duration": 0.375,
+   "start_time": 2.0,
+   "strict_duration": false,
+   "video": [
+    "1",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "GetVideoComponents",
+  "inputs": {
+   "video": [
+    "1b",
+    0
+   ]
+  }
+ },
+ "3": {
+  "class_type": "ImageScale",
+  "inputs": {
+   "crop": "disabled",
+   "height": 384,
+   "image": [
+    "2",
+    0
+   ],
+   "upscale_method": "lanczos",
+   "width": 512
+  }
+ },
+ "4": {
+  "class_type": "SeedVR2Preprocess",
+  "inputs": {
+   "resized_images": [
+    "3",
+    0
+   ]
+  }
+ },
+ "5": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "seedvr2_ema_vae_fp16.safetensors"
+  }
+ },
+ "6": {
+  "class_type": "SeedVR2MultiGPUVAEEncode",
+  "inputs": {
+   "devices": "cuda:0,cuda:1",
+   "overlap": 64,
+   "pixels": [
+    "4",
+    0
+   ],
+   "plan_memory": "match_main",
+   "tile_size": 512,
+   "vae": [
+    "5",
+    0
+   ]
+  }
+ },
+ "7": {
+  "class_type": "SeedVR2TemporalChunk",
+  "inputs": {
+   "chunking_mode": "manual",
+   "chunking_mode.frames_per_chunk": 21,
+   "latent": [
+    "6",
+    0
+   ],
+   "temporal_overlap": 0
+  }
+ },
+ "8": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "seedvr2_7b_fp16.safetensors",
+   "weight_dtype": "default"
+  }
+ },
+ "8b": {
+  "class_type": "ModelComputeDtype",
+  "inputs": {
+   "dtype": "fp16",
+   "model": [
+    "8",
+    0
+   ]
+  }
+ },
+ "9": {
+  "class_type": "SeedVR2Conditioning",
+  "inputs": {
+   "model": [
+    "8b",
+    0
+   ],
+   "vae_conditioning": [
+    "7",
+    0
+   ]
+  }
+ }
+}

@@ -1,5 +1,5 @@
 #!/bin/bash
-# A/B of Ruby settings or images on one card: bench/ab.sh "name|image|-e VAR=x ..." ...
+# A/B of Ruby settings or images on one card: bench/chat/ab.sh "name|image|-e VAR=x ..." ...
 # Runs BENCH (default seeds.py) against each arm in turn, on CARD (default 7). Server logs: $RESULTS/ab-<name>.log
 B=$(cd "$(dirname "$0")" && pwd); . "$B/config.sh"; . "$B/card.sh"; CARD=${CARD:-7}
 take_card $CARD || exit 1

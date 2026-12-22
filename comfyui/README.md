@@ -16,22 +16,23 @@ for gfx906 **with triton 3.9** on ROCm 10.1 libraries, and adds, all pinned:
   at its last commit): each loader picks its card, so with two cards visible the text encoder sits on one and the
   image or video model on the other. Its plain loaders (`CLIPLoaderMultiGPU`, `VAELoaderMultiGPU`) work; its DisTorch2
   loaders do not on ComfyUI v0.49 (see the log). It also replaces ComfyUI's global model loader, which broke every
-  model larger than its card until the patch in the Dockerfile.
+  model larger than its card until our patch 03.
 
-Seven patches in the Dockerfile make the pinned pieces work together on v0.49 or faster; each asserts that the code it
-replaces is still there, so a version bump fails the build instead of silently doing nothing:
+Seven patches make the pinned pieces work together on v0.49 or faster. Each is one file in [patches/](patches/), with
+the reason at the top, and the Dockerfile runs them in order. Each asserts that the code it replaces is still there,
+so a version bump fails the build instead of silently doing nothing:
 
 | Patch | Without it |
 |---|---|
-| GPU-Tuning `gfx906_attention_containers` passes the mask and extra arguments through | Z-Image (Lumina-style models) fails every run: `takes 4 positional arguments but 5 were given` |
-| ComfyUI-MultiGPU: `lowvram_available` (removed in v0.49) treated as true | any model larger than its card fails to load, with or without a MultiGPU node: `cannot import name 'lowvram_available'` |
-| GPU-Tuning's `prefetch_queue_pop` wrapper passes extra arguments through | streaming weights from RAM (video models) fails at the first step: `unexpected keyword argument 'malloc_close_scope'` |
-| SeedVR2 VAE (`comfy/ldm/seedvr/vae.py`): skip the channels_last_3d layout and its memory factors where comfy_kitchen has no HIP backend | the layout only pays off with comfy_kitchen's kernels (CUDA, RDNA3/4); on gfx906 every conv3d ran in it on MIOpen, the planner assumed kitchen's footprint, ran out of memory and fell back to slow tiles. 21 frames at 1536x1152: stock ran out of memory in the decode after 16 min, patched encode+decode takes 200 s |
-| GPU-Tuning `hip_attn.cu`: launch grid with heads fastest (`blockIdx.x` = batch x head, `blockIdx.y` = query tile) | all resident blocks walked one head, whose key rows lie H x D x 2 bytes apart. Only the block order changes, so the output is bitwise identical (LTX-2.5 clip latents `torch.equal`). Attention at 14080 tokens x 32 heads 380 -> 261 ms, at 32640 tokens 2913 -> 1398 ms; LTX stage 2 36.6 -> 30.9 s a step; images +0.6-1.2 % |
-| Video VAE make-room (`comfy/sd.py`): a video VAE that does not fit next to the other models on its card unloads them completely first | LTX-2.5 with Gemma (24 GB) on the VAE card: ComfyUI's estimate for the fp32 decode is ~2 GB short (6.6 GB real per 512/64 tile, 4.7 estimated), it unloads ~1 GB of the encoder, the card stays fragmented and the decode runs out of memory at the end of every clip. Output unchanged; nothing is unloaded when the VAE fits |
-| SeedVR2 fp16 compute (`comfy/ldm/seedvr/model.py`): residual stream, norms, modulation and gates in fp32, only matmuls and attention in fp16 | the text tokens' residual stream reaches 1.1e5, over fp16's 65504: inf at block 4, every frame black. With the patch 21 frames at 1536x1152 take 108 s (fp32 compute: 178 s); against fp32 max 7/255, 63.8 dB, the same as fp32 against itself (64.2 dB) |
+| `02` GPU-Tuning `gfx906_attention_containers` passes the mask and extra arguments through | Z-Image (Lumina-style models) fails every run: `takes 4 positional arguments but 5 were given` |
+| `03` ComfyUI-MultiGPU: `lowvram_available` (removed in v0.49) treated as true | any model larger than its card fails to load, with or without a MultiGPU node: `cannot import name 'lowvram_available'` |
+| `04` GPU-Tuning's `prefetch_queue_pop` wrapper passes extra arguments through | streaming weights from RAM (video models) fails at the first step: `unexpected keyword argument 'malloc_close_scope'` |
+| `06` SeedVR2 VAE (`comfy/ldm/seedvr/vae.py`): skip the channels_last_3d layout and its memory factors where comfy_kitchen has no HIP backend | the layout only pays off with comfy_kitchen's kernels (CUDA, RDNA3/4); on gfx906 every conv3d ran in it on MIOpen, the planner assumed kitchen's footprint, ran out of memory and fell back to slow tiles. 21 frames at 1536x1152: stock ran out of memory in the decode after 16 min, patched encode+decode takes 200 s |
+| `01` GPU-Tuning `hip_attn.cu`: launch grid with heads fastest (`blockIdx.x` = batch x head, `blockIdx.y` = query tile) | all resident blocks walked one head, whose key rows lie H x D x 2 bytes apart. Only the block order changes, so the output is bitwise identical (LTX-2.5 clip latents `torch.equal`). Attention at 14080 tokens x 32 heads 380 -> 261 ms, at 32640 tokens 2913 -> 1398 ms; LTX stage 2 36.6 -> 30.9 s a step; images +0.6-1.2 % |
+| `05` Video VAE make-room (`comfy/sd.py`): a video VAE that does not fit next to the other models on its card unloads them completely first | LTX-2.5 with Gemma (24 GB) on the VAE card: ComfyUI's estimate for the fp32 decode is ~2 GB short (6.6 GB real per 512/64 tile, 4.7 estimated), it unloads ~1 GB of the encoder, the card stays fragmented and the decode runs out of memory at the end of every clip. Output unchanged; nothing is unloaded when the VAE fits |
+| `07` SeedVR2 fp16 compute (`comfy/ldm/seedvr/model.py`): residual stream, norms, modulation and gates in fp32, only matmuls and attention in fp16 | the text tokens' residual stream reaches 1.1e5, over fp16's 65504: inf at block 4, every frame black. With the patch 21 frames at 1536x1152 take 108 s (fp32 compute: 178 s); against fp32 max 7/255, 63.8 dB, the same as fp32 against itself (64.2 dB) |
 
-Three custom nodes are added in the Dockerfile as well:
+Three custom nodes of our own, one file each in [nodes/](nodes/):
 
 - `SeedVR2 Multi-GPU VAE Encode/Decode` (`seedvr2_multigpu_vae.py`): ComfyUI's own `tiled_vae` plans and blends the
   tiles, one thread per card runs them, with a VAE copy per extra card. Give it `cuda:0,cuda:1`. Bit-identical to one

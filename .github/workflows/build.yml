@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: for f in *.sh */*.sh; do bash -n "$f" && echo "ok $f"; done
-      - run: python3 -m py_compile bench/*.py model/*.py
+      - run: python3 -m py_compile bench/*/*.py model/*.py
 
   vllm:
     runs-on: ubuntu-latest

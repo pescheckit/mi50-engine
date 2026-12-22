@@ -11,7 +11,7 @@ at a time on each.
 | [vllm/](vllm/) | vLLM, [gfx906 wheels](https://github.com/ttdxq/gfx906-vllm) | 190 W: chat 76, code 97, file edit 108, programming 100 tok/s; prompts 960-980 tok/s |
 | [comfyui/](comfyui/) | ComfyUI 0.49, gfx906 PyTorch 2.15 + triton, GPU-Tuning node, seven compatibility and speed patches, three custom nodes (SeedVR2 VAE and sampling over several cards) | cards 4 (Qwen-Image), 5 (Z-Image), 6 and 7 (video), 225 W | Z-Image Turbo bf16 (computed in fp16) at 1024x1024: 32.0 s an image. Qwen-Image 2.1 bf16: 110.8 s an image. LTX-2.5 22B bf16 image-to-video, 1024x768, 5 s with audio, on two MI50s: 5 min 41 s a clip. SeedVR2 7B: 41 frames sampled in 23 s on two cards. 225 W instead of 190 W is 5-6% faster ([power](comfyui/README.md#power)). What we tried is logged in [comfyui/](comfyui/README.md#what-we-tried-and-what-happened) |
 
-At 190 W, each with its best settings, Ruby wrote 236 tok/s on the programming tasks (`bench/code.py`), llama.cpp 96
+At 190 W, each with its best settings, Ruby wrote 236 tok/s on the programming tasks (`bench/chat/code.py`), llama.cpp 96
 and vLLM 100.
 
 The three side by side, and how they were measured: [RESULTS.md](RESULTS.md). Each engine's folder has its build,
@@ -26,7 +26,7 @@ Shared by every engine:
   `hybrid.py` builds the earlier **Q8-dense** file: the MoE experts of a Q4_K_M GGUF byte for byte, with
   the dense weights (attention, GDN out, shared expert) copied raw from the Q8_0 GGUF of the same model. With Ruby:
   prompts +8 %, replies +15-28 %, 0.6 GB more VRAM.
-- [bench/](bench/): benchmarks over the OpenAI API, for any engine:
+- [bench/chat/](bench/chat/): chat benchmarks over the OpenAI API, for any engine:
   - `prefill.py`: prompt reading at 1.6K to 52K tokens, and a coding agent starting sessions with the same 20K-token
     system prompt and tools;
   - `seeds.py`: reply speed with fixed seeds, and a hash of every reply;
@@ -34,6 +34,10 @@ Shared by every engine:
   - `answers.py`: maths, Dutch, tool calls, images, a fact in a 59K prompt (must print ALL PASS);
   - `ab.sh`: A/B of Ruby settings or images on one card;
   - `compare.sh`: the three engines at once, one card each.
+- [bench/comfyui/](bench/comfyui/): image and video benchmarks for ComfyUI: `run.py` runs a workflow and times it, with the
+  cards' power and clock; `ab.sh` runs each arm in its own test container on its own card(s), all at once;
+  `compare.py` says whether two outputs (images, videos, latents) are identical; `workflows/` has Z-Image,
+  Qwen-Image, LTX-2.5 image-to-video and a small SeedVR2 upscale.
 
 - [sources.env](sources.env) and [src.sh](src.sh): each engine's upstream commit; `./src.sh ruby` clones it into
   `ruby/src` with our patches applied (also `llamacpp`, `vllm`, `all`).
@@ -50,16 +54,16 @@ docker pull ghcr.io/pescheckit/mi50-vllm:latest       # vLLM from ttdxq's gfx906
 
 ## Use
 
-On the GPU machine, with Docker and the cards' `/dev/kfd` and `/dev/dri`. Set the paths in `bench/config.sh`
+On the GPU machine, with Docker and the cards' `/dev/kfd` and `/dev/dri`. Set the paths in `bench/chat/config.sh`
 (model folder, model file, results folder), then:
 
 ```bash
 model/udxl.sh /models Qwen4-35B-A3B-Q8_0.gguf imatrix_unsloth.gguf Qwen4-35B-A3B-UD-Q4_K_XL.gguf   # ~6 min, CPU
 python3 model/hybrid.py Qwen4-35B-A3B-Q4_K_M.gguf Qwen4-35B-A3B-Q8_0.gguf Qwen4-35B-A3B-Q4_K_M-Q8dense.gguf
 ruby/build.sh 2.1.3-p3                                    # mi50/ruby:2.1.3-p3 (first build ~12 minutes)
-bench/ab.sh "base|mi50/ruby:2.1.3-p3|" "chunk|mi50/ruby:2.1.3-p3|-e G9_PCHUNK=2048"   # A/B on CARD (default 7)
-BENCH=prefill.py bench/ab.sh ...                          # prompt reading instead of seeds.py
-bench/compare.sh                                          # Ruby, llama.cpp, vLLM on cards 5, 6, 7
+bench/chat/ab.sh "base|mi50/ruby:2.1.3-p3|" "chunk|mi50/ruby:2.1.3-p3|-e G9_PCHUNK=2048"   # A/B on CARD (default 7)
+BENCH=prefill.py bench/chat/ab.sh ...                          # prompt reading instead of seeds.py
+bench/chat/compare.sh                                          # Ruby, llama.cpp, vLLM on cards 5, 6, 7
 ```
 
 `hybrid.py` needs `pip install gguf numpy`. If the cards already serve (a container per card), set `SERVING` (for

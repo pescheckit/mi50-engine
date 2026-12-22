@@ -41,4 +41,4 @@ GGML_CUDA_MMVQ_MULTI_DEPS=1 llama-server --model Qwen4-35B-A3B-UD-Q4_K_XL.gguf -
   --threads 3 --cache-ram 12288 -b 2048 -ub 2048 --host 0.0.0.0 --port 8080
 ```
 
-`../bench/compare.sh llamacpp` runs it with all of the above and measures it.
+`../bench/chat/compare.sh llamacpp` runs it with all of the above and measures it.
