@@ -1,15 +1,31 @@
 # mi50-engine
 
-Fast Qwen4-35B-A3B on AMD Instinct MI50 32 GB (gfx906) cards: the engines, our patches and settings for each, a
-model file that runs faster, and the benchmarks behind every choice. One full copy of the model per card, one chat
-at a time on each.
+Fast chat, images and video on AMD Instinct MI50 32 GB (gfx906) cards: the engines, our patches and settings for
+each, a model file that runs faster, and the benchmarks behind every choice. Every engine is published as an image
+with all patches in it (see [Images](#images)).
+
+Chat: Qwen4-35B-A3B, one full copy of the model per card, one chat at a time on each.
 
 | Folder | Engine | One chat on one MI50, UD-Q4_K_XL file, all improvements on (2026-12-18) |
 |---|---|---|
 | [ruby/](ruby/) | [Ruby](https://github.com/G0ldd1/ruby-gfx906), written for gfx906 | **190 W: chat 168, code 220, file edit 299, programming 236 tok/s; prompts 1690-1820 tok/s** |
 | [llamacpp/](llamacpp/) | llama.cpp, [gfx906 fork](https://github.com/sixvolts/llamacpp-gfx906-furnace) | 190 W: chat 73, code 94, file edit 104, programming 96 tok/s; prompts 990-1150 tok/s |
 | [vllm/](vllm/) | vLLM, [gfx906 wheels](https://github.com/ttdxq/gfx906-vllm) | 190 W: chat 76, code 97, file edit 108, programming 100 tok/s; prompts 960-980 tok/s |
-| [comfyui/](comfyui/) | ComfyUI 0.49, gfx906 PyTorch 2.15 + triton, GPU-Tuning node, seven compatibility and speed patches, three custom nodes (SeedVR2 VAE and sampling over several cards) | cards 4 (Qwen-Image), 5 (Z-Image), 6 and 7 (video), 225 W | Z-Image Turbo bf16 (computed in fp16) at 1024x1024: 32.0 s an image. Qwen-Image 2.1 bf16: 110.8 s an image. LTX-2.5 22B bf16 image-to-video, 1024x768, 5 s with audio, on two MI50s: 5 min 41 s a clip. SeedVR2 7B: 41 frames sampled in 23 s on two cards. 225 W instead of 190 W is 5-6% faster ([power](comfyui/README.md#power)). What we tried is logged in [comfyui/](comfyui/README.md#what-we-tried-and-what-happened) |
+
+Images and video: [comfyui/](comfyui/), ComfyUI 0.49 on PyTorch 2.15 + triton for gfx906 with the GPU-Tuning node,
+seven patches and three custom nodes of our own. All models in 16-bit (computed in fp16), warm (models loaded), 225 W
+per card unless noted:
+
+| Model | What | Cards | Time |
+|---|---|---|---|
+| Z-Image Turbo | image 1024x1024, 8 steps | 1 | **32.0 s** |
+| Qwen-Image 2.1 | image 1024x1024, 25 steps | 1 | **110.8 s** |
+| LTX-2.5 22B | video from an image, 1024x768, 5 s at 24 fps with audio | 2 | **5 min 41 s** |
+| SeedVR2 7B | video upscale, 21 frames to 1536x1152, everything (190 W) | 2 | **108 s** |
+| SeedVR2 7B | sampling 41 frames at 1536x1152 (190 W) | 2 | **23 s** (42 s on one) |
+
+225 W instead of 190 W is 5-6 % faster ([power](comfyui/README.md#power)); what was tried and what it gave is in
+[comfyui/README.md](comfyui/README.md#what-we-tried-and-what-happened).
 
 At 190 W, each with its best settings, Ruby wrote 236 tok/s on the programming tasks (`bench/chat/code.py`), llama.cpp 96
 and vLLM 100.
