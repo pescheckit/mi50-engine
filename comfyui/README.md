@@ -54,10 +54,15 @@ ComfyUI once on the CPU (`--quick-test-for-ci`), checking that the GPU-Tuning no
 ## Run
 
 ```bash
-docker build -t mi50/comfyui comfyui/          # or pull ghcr.io/pescheckit/mi50-comfyui
-docker run -d --device /dev/kfd --device /dev/dri --group-add video --group-add render --stop-timeout 30 \
-  -e ROCR_VISIBLE_DEVICES=6,7 -v $PWD/comfy-data:/data -v $PWD/models:/comfyui/models -p 8188:8188 mi50/comfyui
+docker pull ghcr.io/pescheckit/mi50-comfyui:latest     # or build it: docker build -t mi50/comfyui comfyui/
+docker run -d --device /dev/kfd --device /dev/dri \
+  --group-add $(getent group video | cut -d: -f3) --group-add $(getent group render | cut -d: -f3) --stop-timeout 30 \
+  -e ROCR_VISIBLE_DEVICES=6,7 -v $PWD/comfy-data:/data -v $PWD/models:/comfyui/models -p 8188:8188 \
+  ghcr.io/pescheckit/mi50-comfyui:latest
 ```
+
+`ROCR_VISIBLE_DEVICES` picks the cards: one is enough for images; video (LTX-2.5) wants two, text encoder on one and
+the video model on the other.
 
 `/data` holds input, output, user settings and the kernel and tuning caches; models go in `/comfyui/models`. The node's settings
 are two nodes in a workflow (GPU Tuning Model Settings, GPU Tuning CLIP Settings) and `COMFY_GPU_TUNE_*` variables
