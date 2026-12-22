@@ -1,0 +1,221 @@
+{
+ "1": {
+  "class_type": "UNETLoaderMultiGPU",
+  "inputs": {
+   "unet_name": "wan2.2_i2v_high_noise_14B_fp16.safetensors",
+   "weight_dtype": "default",
+   "device": "cuda:0"
+  }
+ },
+ "2": {
+  "class_type": "UNETLoaderMultiGPU",
+  "inputs": {
+   "unet_name": "wan2.2_i2v_low_noise_14B_fp16.safetensors",
+   "weight_dtype": "default",
+   "device": "cuda:1"
+  }
+ },
+ "3": {
+  "class_type": "LoraLoaderModelOnly",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+   "strength_model": 1.0
+  }
+ },
+ "4": {
+  "class_type": "LoraLoaderModelOnly",
+  "inputs": {
+   "model": [
+    "2",
+    0
+   ],
+   "lora_name": "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+   "strength_model": 1.0
+  }
+ },
+ "5": {
+  "class_type": "ModelSamplingSD3",
+  "inputs": {
+   "model": [
+    "3",
+    0
+   ],
+   "shift": 5.0
+  }
+ },
+ "6": {
+  "class_type": "ModelSamplingSD3",
+  "inputs": {
+   "model": [
+    "4",
+    0
+   ],
+   "shift": 5.0
+  }
+ },
+ "7": {
+  "class_type": "CLIPLoaderMultiGPU",
+  "inputs": {
+   "clip_name": "umt5_xxl_fp16.safetensors",
+   "type": "wan",
+   "device": "cuda:1"
+  }
+ },
+ "8": {
+  "class_type": "VAELoaderMultiGPU",
+  "inputs": {
+   "vae_name": "wan_2.1_vae.safetensors",
+   "device": "cuda:0"
+  }
+ },
+ "9": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "7",
+    0
+   ],
+   "text": "A barista in a sunlit Amsterdam canal-side cafe pours steamed milk into a white cup, forming latte art; warm morning light through the window, a bicycle passes on the street outside, steam rises from the cup. The camera slowly pushes in towards the cup while the milk swirls into a leaf pattern; the barista smiles and looks up. Soft cafe ambience, clinking cups, quiet chatter."
+  }
+ },
+ "10": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "7",
+    0
+   ],
+   "text": "pc game, console game, video game, cartoon, childish, ugly"
+  }
+ },
+ "11": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "clip_start.png"
+  }
+ },
+ "12": {
+  "class_type": "WanImageToVideo",
+  "inputs": {
+   "positive": [
+    "9",
+    0
+   ],
+   "negative": [
+    "10",
+    0
+   ],
+   "vae": [
+    "8",
+    0
+   ],
+   "width": 832,
+   "height": 480,
+   "length": 81,
+   "batch_size": 1,
+   "start_image": [
+    "11",
+    0
+   ]
+  }
+ },
+ "13": {
+  "class_type": "KSamplerAdvanced",
+  "inputs": {
+   "model": [
+    "5",
+    0
+   ],
+   "add_noise": "enable",
+   "noise_seed": 42,
+   "steps": 4,
+   "cfg": 1.0,
+   "sampler_name": "euler",
+   "scheduler": "simple",
+   "positive": [
+    "12",
+    0
+   ],
+   "negative": [
+    "12",
+    1
+   ],
+   "latent_image": [
+    "12",
+    2
+   ],
+   "start_at_step": 0,
+   "end_at_step": 2,
+   "return_with_leftover_noise": "enable"
+  }
+ },
+ "14": {
+  "class_type": "KSamplerAdvanced",
+  "inputs": {
+   "model": [
+    "6",
+    0
+   ],
+   "add_noise": "disable",
+   "noise_seed": 0,
+   "steps": 4,
+   "cfg": 1.0,
+   "sampler_name": "euler",
+   "scheduler": "simple",
+   "positive": [
+    "12",
+    0
+   ],
+   "negative": [
+    "12",
+    1
+   ],
+   "latent_image": [
+    "13",
+    0
+   ],
+   "start_at_step": 2,
+   "end_at_step": 10000,
+   "return_with_leftover_noise": "disable"
+  }
+ },
+ "15": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "14",
+    0
+   ],
+   "vae": [
+    "8",
+    0
+   ]
+  }
+ },
+ "16": {
+  "class_type": "CreateVideo",
+  "inputs": {
+   "images": [
+    "15",
+    0
+   ],
+   "fps": 16.0
+  }
+ },
+ "17": {
+  "class_type": "SaveVideo",
+  "inputs": {
+   "video": [
+    "16",
+    0
+   ],
+   "filename_prefix": "bench/wan22-i2v",
+   "format": "auto",
+   "codec": "auto"
+  }
+ }
+}

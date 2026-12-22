@@ -21,7 +21,7 @@ def call(url, path, body=None):
 
 def card_dirs():
     """Device dirs of the AMD cards in PCI order, the order rocm-smi numbers them."""
-    return sorted(os.path.dirname(os.path.dirname(h)) for h in glob.glob("/sys/bus/pci/drivers/amdgpu/0000:*/hwmon/hwmon*/name"))
+    return sorted(h.split("/hwmon/")[0] for h in glob.glob("/sys/bus/pci/drivers/amdgpu/0000:*/hwmon/hwmon*/name"))
 
 
 def read(path, scale=1.0):
