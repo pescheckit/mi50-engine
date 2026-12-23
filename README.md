@@ -13,7 +13,7 @@ Chat: Qwen4-35B-A3B, one full copy of the model per card, one chat at a time on 
 | [vllm/](vllm/) | vLLM, [gfx906 wheels](https://github.com/ttdxq/gfx906-vllm) | 190 W: chat 76, code 97, file edit 108, programming 100 tok/s; prompts 960-980 tok/s |
 
 Images and video: [comfyui/](comfyui/), ComfyUI 0.49 on PyTorch 2.15 + triton for gfx906 with the GPU-Tuning node,
-seven patches and three custom nodes of our own. All models in 16-bit (computed in fp16), warm (models loaded), 225 W
+seven patches and six custom nodes of our own. All models in 16-bit (computed in fp16), warm (models loaded), 225 W
 per card unless noted:
 
 | Model | What | Cards | Time |

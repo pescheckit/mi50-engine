@@ -38,7 +38,7 @@ RUN cd /tmp/patches \
     && cd /comfyui/custom_nodes/ComfyUI-GPU-Tuning && python tools/build_hip_attn.py --force --arch gfx906 \
     && rm -rf /tmp/patches
 # Our custom nodes: SeedVR2 VAE and sampling over several cards, fused Z-Image kernels (COMFY_FUSED_LUMINA=1).
-COPY nodes/seedvr2_multigpu_vae.py nodes/seedvr2_multigpu_chunks.py nodes/fused_lumina.py /comfyui/custom_nodes/
+COPY nodes/seedvr2_multigpu_vae.py nodes/seedvr2_multigpu_chunks.py nodes/fused_lumina.py nodes/distorch_pin.py nodes/ltx_text_projection_threads.py nodes/text_encoder_deterministic.py /comfyui/custom_nodes/
 # Compile caches on the /data volume; SIGINT because TunableOp saves only on a clean exit and ComfyUI ignores SIGTERM.
 ENV TRITON_CACHE_DIR=/data/cache/triton MIOPEN_USER_DB_PATH=/data/cache/miopen MIOPEN_CUSTOM_CACHE_DIR=/data/cache/miopen \
     PYTORCH_TUNABLEOP_ENABLED=1 PYTORCH_TUNABLEOP_TUNING=0 PYTORCH_TUNABLEOP_HIPBLASLT_ENABLED=0 \

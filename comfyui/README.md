@@ -33,7 +33,7 @@ so a version bump fails the build instead of silently doing nothing:
 | `05` Video VAE make-room (`comfy/sd.py`): a video VAE that does not fit next to the other models on its card unloads them completely first | LTX-2.5 with Gemma (24 GB) on the VAE card: ComfyUI's estimate for the fp32 decode is ~2 GB short (6.6 GB real per 512/64 tile, 4.7 estimated), it unloads ~1 GB of the encoder, the card stays fragmented and the decode runs out of memory at the end of every clip. Output unchanged; nothing is unloaded when the VAE fits |
 | `07` SeedVR2 fp16 compute (`comfy/ldm/seedvr/model.py`): residual stream, norms, modulation and gates in fp32, only matmuls and attention in fp16 | the text tokens' residual stream reaches 1.1e5, over fp16's 65504: inf at block 4, every frame black. With the patch 21 frames at 1536x1152 take 108 s (fp32 compute: 178 s); against fp32 max 7/255, 63.8 dB, the same as fp32 against itself (64.2 dB) |
 
-Three custom nodes of our own, one file each in [nodes/](nodes/):
+Six custom nodes of our own, one file each in [nodes/](nodes/):
 
 - `SeedVR2 Multi-GPU VAE Encode/Decode` (`seedvr2_multigpu_vae.py`): ComfyUI's own `tiled_vae` plans and blends the
   tiles, one thread per card runs them, with a VAE copy per extra card. Give it `cuda:0,cuda:1`. Bit-identical to one
@@ -47,6 +47,21 @@ Three custom nodes of our own, one file each in [nodes/](nodes/):
   each in fp32 with one rounding. 3.69 -> 3.55 s a step, but the pixels differ slightly (PSNR 41 dB), so it is **off**
   unless `COMFY_FUSED_LUMINA=1`. comfy-kitchen's Triton `rms_rope`, which GPU-Tuning switches on, turned out slower on
   gfx906 (3.4 ms a call) than plain PyTorch (2.6 ms); the fused kernel takes 0.47 ms.
+- `ltx_text_projection_threads.py`: LTX-2.5's text projection (188160 -> 3840 + 2048) stays on the CPU on cards
+  without bf16, and this PyTorch has no MKL or OpenBLAS (`USE_EIGEN_FOR_BLAS`), so that fp32 GEMM ran on one core:
+  87 s for an 80-token prompt plus 18 s for the negative, on every new prompt. Split by output rows over all CPU
+  threads, each output is still one dot product over the same K, so the conditioning is `torch.equal` and the clip
+  identical: 8.1 + 4.3 s. Only `F.linear` calls inside `DualLinearProjection.forward` on CPU tensors are touched.
+  `LTX_TE_THREADS=0` disables.
+- `distorch_pin.py`: MultiGPU's DisTorch2 moves the blocks that do not fit on the card to RAM with a plain
+  `.to("cpu")`, so every step copies them from pageable memory (14.8 GB/s); ComfyUI's own partial load pins. This pins
+  them in place with ComfyUI's `pin_memory` (26.3 GB/s), registered so the normal unload unpins. Same bytes, identical
+  clip. LTX-2.5 at 22 GB on the card: 17 GB pinned, stage 1 5.8 -> 4.9 s a step, stage 2 17.3 -> 16.6 s.
+  `DISTORCH_PIN=0` disables.
+- `text_encoder_deterministic.py`: text encoders run with `torch.use_deterministic_algorithms(True)`. HunyuanVideo
+  1.5's Qwen2.5-VL runs fp32 GEMMs on rocBLAS kernels with atomics, so the same prompt encoded twice differed (from
+  layer 0, up to 4e-4) and the same seed gave a different clip (29 dB). Only the encode call is switched, unlike
+  ComfyUI's `--deterministic`, which also turns off non-blocking copies. `TE_DETERMINISTIC=0` disables.
 
 CI (`.github/workflows/build.yml`, job `comfyui`) builds the image on every change and every Monday, and starts
 ComfyUI once on the CPU (`--quick-test-for-ci`), checking that the GPU-Tuning node loads and its kernels exist.
@@ -133,6 +148,11 @@ by eye and by pixels.
 | GPU-Tuning's attention at two blocks per CU (Q in registers) | the D=128 kernel already needs 204 VGPRs, one wave per SIMD whatever the LDS; the only tile that fits 128 VGPRs is LDS-bound. Prefetching the next K/V tile: bit-identical but 3-40 % slower | not possible; the grid swap above is what helped |
 | Every video-VAE conv3d as one conv2d with the time taps stacked into channels (exact up to fp32 noise on the CPU, 1e-6) | no gain: GPU-Tuning's `vae_t` already runs every multi-frame kernel as conv2d taps, MIOpen's 3D path is no longer hit. 21 frames 1536x1152 warm: 62.7 vs 60.4 s on one card, 44.0 vs 37.7 s on two, within noise; output 74-76 dB | not used. MIOpen's 3D kernels on gfx906 (im2col at 3-11 TFLOPS, naive at 0.2) are what to avoid if `vae_t` is ever off |
 | Renaissance's flash attention v7 (Apache-2.0, [Archimedes1618/renaissance](https://github.com/Archimedes1618/renaissance), through the Linux port [stegorg/gfx906-enlightenment-linux](https://github.com/stegorg/gfx906-enlightenment-linux)) in front of GPU-Tuning's attention for unmasked fp16 calls, video models at ~850x480 for 5 s, 225 W, current image on two cards against v7 on two others, same seeds (2026-12-22) | HunyuanVideo 1.5 (50k tokens): 109.8 -> 97.9 s a step (-11 %). Wan 2.2 high-noise expert (33k tokens): 126.2 -> 119.9 s a step (-5 %), then the low-noise expert on the second card failed (`hipModuleLaunchKernel rc=101`: the kernel module is loaded on the first card only). LTX-2.5 stage 1 6.14 -> 5.82 s, stage 2 (7k video + audio tokens) **17.4 -> 49.8 s** a step. Output: worst frame 17.2 dB against the current image, a visibly different clip | not used: small gains on the long sequences, a 3x loss on LTX, a multi-card bug, and the output changes. Its claimed 14 TFLOPS (vs ~9-10 for GPU-Tuning's kernel) does not show up end to end; attention is a smaller share of a step than the token counts suggest |
+| LTX-2.5 ~896x512 5 s clip (`bench/comfyui/workflows/ltx-i2v-small.json`) on two cards, test containers, same seeds, each output compared with `bench/comfyui/compare.py` (2026-12-23) | the text projection threads and the DisTorch2 pin nodes above. Cold clip 293-303 -> 173 s, warm with a new prompt 224 -> 136 s, warm same prompt 126 -> 116 s. Output identical in all three | used |
+| Same clip, more of the transformer on the card (DisTorch2 24 / 26 / 27 GB instead of 22) | 24 GB: peak 28.2 GiB, stage 1 5.4 s; 27 GB: peak 31.3 GiB (0.7 GiB left), stage 1 5.3 s, warm 115.9 s. Output identical. With pinning on, 24 GB adds nothing measurable | not used: pinning gives the same, without the memory risk |
+| The LTX text projection on the GPU instead of the CPU | 2.8 s instead of 87 s, but the conditioning differs by up to 1.9e-4 and the clip by 16.6 dB | not used: output changes |
+| Wan 2.2 and HunyuanVideo 1.5 loaded fully on the card (`GFX906_FULL_LOAD_GB`, gfx906-enlightenment-linux) | Wan: 26.6 GB on the card, 591 s against 541-565 s stock, output different (32 dB, the LoRA is merged in fp32 instead of applied in fp16). Hunyuan: 14:39 against 14:38, identical | not used: both are bound by compute, streaming costs them almost nothing |
+| HunyuanVideo 1.5's out-of-memory in the final decode (text encoder left on the VAE card) | `--disable-smart-memory` and `GFX906_VAE_FREE_GB=20` both fix it, at the same speed and with the same clip | the fix if Hunyuan is ever served |
 
 ## Measured
 
@@ -232,9 +252,6 @@ it (Z-Image does, Qwen-Image 2.1 and LTX do not).
 
 ## Still open
 
-- ComfyUI's memory estimate for big video steps: it held back ~19 GB per card while the cards used 41-53 %, so Wan's
-  experts streamed half their weights from RAM. gfx906-enlightenment-linux's `GFX906_FULL_LOAD_GB` overrides it;
-  the output stays the same, untested here.
 - Fused Z-Image kernels: built and measured (above), off because the output differs slightly.
 - Splitting one LTX-2.5 clip over two cards (Ulysses sequence parallel, e.g. Raylight): ~1.7x on stage 2 (estimate),
   needs RCCL between the cards, output close but not bit-identical.
