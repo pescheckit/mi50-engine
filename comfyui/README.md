@@ -83,6 +83,13 @@ Our own custom nodes, one file each in [nodes/](nodes/):
 - `conv2d_split_large.py` (off unless `CONV_SPLIT=1`): convs over 2 GiB (Z-Image VAE at 2048x2048) fall back to
   MIOpen's naive fp64-accumulating kernel, 19 s each; row bands with a halo get Winograd. Decode 49 -> 9-11 s, but the
   pixels change by rounding (99.4 dB), so it is off.
+- `split_t_conv3d_fast.py`: GPU-Tuning's `split_t_conv3d` copied the whole input once per time tap (three copies per
+  3x3x3 conv) and SeedVR2's padded conv inputs were built in a layout that was copied again. One permute, the padded
+  buffer allocated in the split's layout, contiguous sums in the same order: same conv2d inputs and sum order, so
+  identical. SeedVR2 two cards 64-65 -> 58-62 s (decode 28 -> 23 s); LTX's VAE identical and unchanged in time.
+  `SPLIT_T_FAST=0` disables.
+- `lanczos_threads.py`: `comfy.utils.lanczos` with the frames in a thread pool, the same PIL call per frame. 21 frames
+  1.05 -> 0.34 s, identical. `LANCZOS_THREADS=0` disables.
 
 CI (`.github/workflows/build.yml`, job `comfyui`) builds the image on every change and every Monday, and starts
 ComfyUI once on the CPU (`--quick-test-for-ci`), checking that the GPU-Tuning node loads and its kernels exist.
