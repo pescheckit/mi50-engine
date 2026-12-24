@@ -1,7 +1,7 @@
 # Ruby: the fastest of the three here
 
 [Ruby](https://github.com/G0ldd1/ruby-gfx906) (MIT), an inference engine written for gfx906, at a release (`REF` in
-`build.sh`, default v2.1.3), plus the patches in `patches/`. Ruby has its own GPU kernels for this card (decode matvecs, MoE experts,
+`build.sh`, default v2.2.2), plus the patches in `patches/`. Ruby has its own GPU kernels for this card (decode matvecs, MoE experts,
 Gated DeltaNet, QSA attention), MTP drafting that checks drafts in fewer passes over the weights, and drafts copied
 from the chat for file edits. Its API is OpenAI-compatible and returns the same `timings` llama-server does, so
 tools written for llama-server work with it.
@@ -11,17 +11,38 @@ tools written for llama-server work with it.
 | | Setting | Effect on one card |
 |---|---|---|
 | Qwen's MTP head of 2026-12-07 | `--mtp-file` with `mtp-Qwen4-35B-A3B-1207-Q8_0.gguf` | better drafts (the head file sets depth 4, gap 4) |
-| Kernel table | `G9_TUNE` in `Dockerfile` | Ruby's tuned choices for UD-Q4_K_XL (it picks them by file name) |
+| Kernel table (until 2.1.3) | `G9_TUNE` | Ruby's tuned choices for UD-Q4_K_XL; with 2.2.2's fast kernels it costs prompts 6 %, so it is empty |
 | System-prompt checkpoint | `G9_SYS_CHECKPOINT=1` | new coding-agent session: first token 17 s -> 0.4 s |
 | Prompt chunk 2048 | `G9_PCHUNK=2048` | prompts +7 % |
 | Q8-dense model file (replaced) | `../model/hybrid.py` | prompts +8 %, replies +15-28 % |
 | **UD-Q4_K_XL model file** | `../model/udxl.sh` + `G9_TUNE` | on top of Q8-dense: prompts +6-9 %, replies +31-41 % |
 | Conversations kept in RAM | `G9_CHAT_RESUME_MB=8192` (with `--ulimit memlock=-1`) | a chat that comes back to a card is not read again |
 | **Ruby 2.1.3** | `REF` in `build.sh` | prompts +6-8 % (6.5K-52K tokens), new agent session 13.8 -> 12.8 s |
+| **Ruby 2.2.2 fast Qwen4 kernels** | the 18 `G9_R*` switches in `Dockerfile` (G9_FAST turns them on only for a file named `Qwen4-35B-A3B`), `G9_TUNE` empty | 190 W: chat 167.8 -> 192.3, code 219.6 -> 258.3, programming 235.6 -> 273.6, edit 299.3 -> 342.0 tok/s (+14-18 %); prompts +8-9 %. Same text on every test |
 | **MoE route on the GPU in prompts** | `G9_MOE_DEV=1` | prompts +0.7 % (26K 1710 -> 1721 T/s, 52K 1674 -> 1686), replies the same |
 | **Edit lookups** from the gfx900 fork (its 5208b68) | `patches/03-...`, on | edits +1-2 %; follows a copy past its breaks and reads `grep -n` and diff output |
 | Draft depth by chain probability, gfx900 fork (its 1f45ea1) | `patches/02-...`, off (`G9_MTP_JOINT=0`) | 3-6 % slower on the MI50 |
 | Drafting with the sampler's draw (until 2.1.2-p1) | dropped | no net gain, see below |
+
+### Ruby 2.2.2 with its fast kernels (2026-12-24)
+
+One MI50, production settings (`G9_PCHUNK=2048`, `G9_MOE_DEV=1`, `G9_SYS_CHECKPOINT=1`, 128K context, MTP 1207 head),
+2.1.3 with `G9_TUNE` against 2.2.2 with patches 02 and 03 (ported) and the 18 switches. All 5 `seeds.py`, 5 greedy and
+6 `code.py` hashes identical; `answers.py` passes (tool calls, image, 59K needle); 30 minutes of `code.py` + `seeds.py`
+loops without a stall.
+
+| tok/s | 190 W: 2.1.3 | 190 W: 2.2.2 fast | 225 W: 2.1.3 | 225 W: 2.2.2 fast |
+|---|---|---|---|---|
+| chat | 167.8 | 192.3 | 167.9 | 192.1 |
+| code | 219.6 | 258.3 | 219.5 | 259.8 |
+| file edit | 299.3 | 342.0 | 300.4 | 340.7 |
+| programming (`code.py`) | 235.6 | 273.6 | 235.3 | 277.9 |
+| prompts 10.5K / 42K / 84K | 1780 / 1694 / 1662 | 1933 / 1847 / 1789 | 1834 / 1762 / 1708 | 2007 / 1912 / 1838 |
+
+2.2.2 with `G9_FAST=0` is as fast as 2.1.3: the gain is the kernels. Not used: the kernel table on top (prompts -6 %),
+`G9_R5_ROUTER`/`G9_R6_HC` (within noise; upstream leaves them off after a stall), MTP depth 3 or 5 (-9 %).
+v2.2.2's own Dockerfile does not build: its CMakeLists.txt needs `tests/fast-test.cpp`, which the Dockerfile and
+`.dockerignore` leave out, so CI and `build.sh` add it.
 
 ### Ruby 2.1.3 with patches 02 and 03 (2026-12-18)
 

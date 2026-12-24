@@ -202,10 +202,10 @@ index 5d00e0d..8d7bb2d 100644
  // check, 0: the MTP head's drafts. Every match is compared with what the reply then says, whether its tokens were used or
  // not, so the reply's own rate of broken copies is known without trying them (tool calls break often, file edits hardly
 diff --git a/tools/g9-server.cpp b/tools/g9-server.cpp
-index b03e571..5850396 100644
+index 438b20e..666e98f 100644
 --- a/tools/g9-server.cpp
 +++ b/tools/g9-server.cpp
-@@ -165,26 +165,72 @@ static TokLogprob token_logprob(const float * lg, int V, int32_t t, int n) {
+@@ -172,26 +172,72 @@ static TokLogprob token_logprob(const float * lg, int V, int32_t t, int n) {
  // numbered runs of the prompt (3 or more lines numbered n, n + 1, ...) without their numbers, tokenized on their own and
  // put end to end with -1 between them, are a second place for those lookups (G9_LOOKUP_STRIP, default on; 0: off). It only
  // picks drafts: the replies are the same.
@@ -285,7 +285,7 @@ index b03e571..5850396 100644
      for (size_t i = 0; i < s.size();) {
          size_t e = s.find('\n', i);
          if (e == std::string::npos) e = s.size();
-@@ -203,16 +249,39 @@ static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int3
+@@ -210,9 +256,32 @@ static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int3
              flush();
              if (num >= 0) { seg.append(s, body, e - body); nl = 1; prev = num; }
          }
@@ -319,15 +319,16 @@ index b03e571..5850396 100644
      return alt;
  }
  
- // One request: the HTTP thread that made it waits here and streams its text; the engine thread fills it in.
+@@ -220,7 +289,7 @@ static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int3
  struct Job {
+     std::unique_ptr<Sampler> resume_sampler;
      std::vector<int32_t> T;
 -    std::vector<int32_t> alt;       // the prompt's numbered lines without their numbers (lookup_strip), for LookupCtl
 +    LookupIndex alt;                // the prompt's numbered lines without their numbers (lookup_strip), for LookupCtl (5208b68: indexed)
      const std::chrono::steady_clock::time_point t_in = std::chrono::steady_clock::now();
      GenReq r;
      bool gone() const { return r.gone && r.gone->load(std::memory_order_relaxed); }
-@@ -348,6 +417,14 @@ static std::atomic<int> g_live_seq_{0};
+@@ -361,6 +430,14 @@ static std::atomic<int> g_live_seq_{0};
  // live prompt-read gauges for /metrics (ruby_prefill_*), a state a slot: g9-server-gauge.h
  static g9gauge::Prefill g_pf;
  
@@ -342,7 +343,7 @@ index b03e571..5850396 100644
  class Engine : public GenEngine {
  public:
      bool kv_host() const override { return m_->kv_host(); }
-@@ -526,9 +603,9 @@ public:
+@@ -542,9 +619,9 @@ public:
          static const bool lk_strip_on = !getenv("G9_LOOKUP_STRIP") || atoi(getenv("G9_LOOKUP_STRIP")) != 0;
          if (mtp_d_ > 0 && lk_on && lk_strip_on && (mc_.qwen.qwen4 || !mc_.qwen.moe)) {   // in this thread, before the queue: the engine never waits for it
              const auto ta = clk::now();
@@ -354,7 +355,7 @@ index b03e571..5850396 100644
                          std::chrono::duration<double, std::milli>(clk::now() - ta).count());
          }
          { std::lock_guard<std::mutex> lk(qm_); q_.push_back(j); }
-@@ -578,6 +655,8 @@ private:
+@@ -594,6 +671,8 @@ private:
          DraftStop stop;                           // a head file's: how far to draft
          SpecCtl ctl;                              // MTP: depth and lookup drafts (spec_ctl.h)
          CopyCtl::Reply copy;                      // dense models: this reply's copied stretches
@@ -363,7 +364,7 @@ index b03e571..5850396 100644
          std::unique_ptr<Sampler> smp;
          int max_new = 0;
          size_t maxstop = 0;
-@@ -839,6 +918,8 @@ private:
+@@ -903,6 +982,8 @@ private:
          S.bl_ok = mtp_d_ > 0;
          S.ctl = SpecCtl();
          S.copy = CopyCtl::Reply();
@@ -372,7 +373,7 @@ index b03e571..5850396 100644
          S.lk_run = false;
          if (getenv("G9_DFLASH_LOG") && S.sw.n[0] + S.sw.n[1])   // the slot's last reply
              fprintf(stderr, "g9-server: drafts: mtp %ld cycles %.0f tok/s, dflash2 %ld cycles %.0f tok/s, %ld switches\n", S.sw.n[0], 1e3 * S.sw.rate(0), S.sw.n[1], 1e3 * S.sw.rate(1), S.sw.n_sw);
-@@ -849,6 +930,12 @@ private:
+@@ -913,6 +994,12 @@ private:
          S.ctl.init(mtp_d_, m.cfg().qwen4 && spec_on, draft_vocab);
          S.stop.init(joint_on);
          S.ctl.toks(T.begin(), T.end());
@@ -385,7 +386,7 @@ index b03e571..5850396 100644
          S.ph = m.hpend();
          const int32_t y = pick(S, row);
          S.pt.assign(1, y);
-@@ -883,16 +970,20 @@ private:
+@@ -947,16 +1034,20 @@ private:
                  std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_->entries(), arch_->bytes_used() / 1048576.0);
      }
  
@@ -413,7 +414,7 @@ index b03e571..5850396 100644
          if (l2 <= len) return len;
          std::copy(o2, o2 + c2, out);
          c = c2;
-@@ -944,6 +1035,7 @@ private:
+@@ -1008,6 +1099,7 @@ private:
                  settle(s, d, lc, -1, lc, -1);
                  const int got = (int) (out.accepted - acc0);
                  S.lk_run = got == lc;
@@ -421,7 +422,7 @@ index b03e571..5850396 100644
                  lkc_.seen(LookupCtl::bucket(len), true, got + 1, std::chrono::duration<double, std::milli>(clk::now() - r0).count());
                  return;
              }
-@@ -955,11 +1047,11 @@ private:
+@@ -1019,11 +1111,11 @@ private:
          // gap g (as g9-gen): adaptive depth, draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
          // (a head file's gap: DraftStop). 0: leave draft k out, 1: it is the last, 2: go on
          const float gap = mtp_gap;
@@ -435,7 +436,7 @@ index b03e571..5850396 100644
              return S.stop.on ? S.stop.see(k, lead) : lead >= gap ? 2 : 1;
          };
          // lookup drafts over cur then y (spec_ctl.h; G9_NGRAM): fixed tokens like the MTP head's, so the accept rules
-@@ -995,16 +1087,29 @@ private:
+@@ -1059,16 +1151,29 @@ private:
              dd += more > 0;
          }
          const int D = dd;   // drafts this cycle

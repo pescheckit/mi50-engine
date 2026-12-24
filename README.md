@@ -8,7 +8,7 @@ Chat: Qwen4-35B-A3B, one full copy of the model per card, one chat at a time on 
 
 | Folder | Engine | One chat on one MI50, UD-Q4_K_XL file, all improvements on (2026-12-18) |
 |---|---|---|
-| [ruby/](ruby/) | [Ruby](https://github.com/G0ldd1/ruby-gfx906), written for gfx906 | **190 W: chat 168, code 220, file edit 299, programming 236 tok/s; prompts 1690-1820 tok/s** |
+| [ruby/](ruby/) | [Ruby](https://github.com/G0ldd1/ruby-gfx906), written for gfx906 | **190 W: chat 192, code 258, file edit 342, programming 274 tok/s; prompts 1790-1930 tok/s** (2.2.2, 2026-12-24) |
 | [llamacpp/](llamacpp/) | llama.cpp, [gfx906 fork](https://github.com/sixvolts/llamacpp-gfx906-furnace) | 190 W: chat 73, code 94, file edit 104, programming 96 tok/s; prompts 990-1150 tok/s |
 | [vllm/](vllm/) | vLLM, [gfx906 wheels](https://github.com/ttdxq/gfx906-vllm) | 190 W: chat 76, code 97, file edit 108, programming 100 tok/s; prompts 960-980 tok/s |
 
@@ -69,7 +69,7 @@ docker pull ghcr.io/pescheckit/mi50-vllm:latest       # vLLM from ttdxq's gfx906
 docker pull ghcr.io/pescheckit/mi50-comfyui:latest    # ComfyUI with GPU-Tuning and our patches, for images and video
 ```
 
-Besides `latest`, every build is tagged with the upstream version and our commit (`mi50-ruby:2.1.3-5d5dcf1`,
+Besides `latest`, every build is tagged with the upstream version and our commit (`mi50-ruby:2.2.2-<commit>`,
 `mi50-comfyui:v0.49.0-19933c7`): pin one of those to run a known build. The images carry every patch in this repository,
 so nothing needs to be built locally; [comfyui/README.md](comfyui/README.md) shows how to run ComfyUI.
 
