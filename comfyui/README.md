@@ -19,7 +19,7 @@ for gfx906 **with triton 3.9** on ROCm 10.1 libraries, and adds, all pinned:
   loaders do not on ComfyUI v0.49 (see the log). It also replaces ComfyUI's global model loader, which broke every
   model larger than its card until our patch 03.
 
-Seven patches make the pinned pieces work together on v0.49 or faster. Each is one file in [patches/](patches/), with
+Eleven patches make the pinned pieces work together on v0.49 or faster. Each is one file in [patches/](patches/), with
 the reason at the top, and the Dockerfile runs them in order. Each asserts that the code it replaces is still there,
 so a version bump fails the build instead of silently doing nothing:
 
@@ -32,8 +32,12 @@ so a version bump fails the build instead of silently doing nothing:
 | `01` GPU-Tuning `hip_attn.cu`: launch grid with heads fastest (`blockIdx.x` = batch x head, `blockIdx.y` = query tile) | all resident blocks walked one head, whose key rows lie H x D x 2 bytes apart. Only the block order changes, so the output is bitwise identical (LTX-2.5 clip latents `torch.equal`). Attention at 14080 tokens x 32 heads 380 -> 261 ms, at 32640 tokens 2913 -> 1398 ms; LTX stage 2 36.6 -> 30.9 s a step; images +0.6-1.2 % |
 | `05` Video VAE make-room (`comfy/sd.py`): a video VAE that does not fit next to the other models on its card unloads them completely first | LTX-2.5 with Gemma (24 GB) on the VAE card: ComfyUI's estimate for the fp32 decode is ~2 GB short (6.6 GB real per 512/64 tile, 4.7 estimated), it unloads ~1 GB of the encoder, the card stays fragmented and the decode runs out of memory at the end of every clip. Output unchanged; nothing is unloaded when the VAE fits |
 | `07` SeedVR2 fp16 compute (`comfy/ldm/seedvr/model.py`): residual stream, norms, modulation and gates in fp32, only matmuls and attention in fp16 | the text tokens' residual stream reaches 1.1e5, over fp16's 65504: inf at block 4, every frame black. With the patch 21 frames at 1536x1152 take 108 s (fp32 compute: 178 s); against fp32 max 7/255, 63.8 dB, the same as fp32 against itself (64.2 dB) |
+| `09` LTX-2.5 AV block: per-frame shift/scale/gate kept as `[B, F, 1, D]` instead of expanded per token | 18 per-token copies per block, ~1 GB written and read again per block at stage 2; stage 2 -0.25 s a step, output identical |
+| `10` An LTX transformer stored in fp16 (`tools/convert_ltx_fp16.py`) keeps fp16 parameters, no manual cast | every Linear cast its weight bf16 -> fp16 on every call (~0.3 s a step); the converted file holds exactly what that cast produced (checked on the card for all 65536 bf16 values), so the output is identical. bf16 files load as before |
+| `11` SaveVideo converts frames to 8-bit 16 at a time | three fresh 5 MB tensors per frame: 5.5 -> 3.0 s per 121-frame clip, the mp4 byte-identical |
+| `12` `comfy.ops` cast-buffer retry tries every offload stream | `--async-offload` with more than 2 streams crashed (`'NoneType' object has no attribute 'dim'`) |
 
-Six custom nodes of our own, one file each in [nodes/](nodes/):
+Our own custom nodes, one file each in [nodes/](nodes/):
 
 - `SeedVR2 Multi-GPU VAE Encode/Decode` (`seedvr2_multigpu_vae.py`): ComfyUI's own `tiled_vae` plans and blends the
   tiles, one thread per card runs them, with a VAE copy per extra card. Give it `cuda:0,cuda:1`. Bit-identical to one
@@ -62,6 +66,23 @@ Six custom nodes of our own, one file each in [nodes/](nodes/):
   1.5's Qwen2.5-VL runs fp32 GEMMs on rocBLAS kernels with atomics, so the same prompt encoded twice differed (from
   layer 0, up to 4e-4) and the same seed gave a different clip (29 dB). Only the encode call is switched, unlike
   ComfyUI's `--deterministic`, which also turns off non-blocking copies. `TE_DETERMINISTIC=0` disables.
+- `resident_small_params.py`: LTX's per-block `scale_shift_table`s in DisTorch2's RAM blocks are plain parameters in
+  pageable memory, so each step made ~890 blocking copies that kept the host in lockstep with the card and stopped the
+  weight prefetch from running ahead. This keeps the small non-Linear parameters of offloaded blocks on the card
+  (10.5 MB). Stage 1 4.78 -> 4.55 s a step, identical. `RESIDENT_SMALL_PARAMS=0` disables.
+- `ltx_vae_pipeline.py`: LTX's tiled VAE decode decodes the next tile while the CPU blends the last one. 12.5 -> 11.2 s
+  per small clip, identical. `LTX_VAE_PIPELINE=0` disables.
+- `rms_rope_rows.py`: comfy-kitchen's Triton QK-norm + RoPE ran one program per 128-element head vector (~100k tiny
+  programs a call). Same kernel body over 8 heads per program with the original's reduction layout: bitwise equal,
+  1.35 -> 0.22 ms a call, ~2.5 % a step on Qwen-Image and Z-Image. `RMS_ROPE_ROWS=0` disables.
+- `memory_estimates.py` (off unless `MEM_ESTIMATES=1`): ComfyUI's AMD factor x2.73 on AutoencoderKL decode estimates
+  (24.9 GB estimated for a +2.5 GB decode) and its materialized-attention DiT estimate (13.4 GB for +0.5 GB) made it
+  unload and reload 4.4 GB of Z-Image and 2.4 GB of its text encoder around every image. With realistic estimates
+  everything stays on the card: Z-Image 35.7 -> 30.8 s with a new prompt, identical. Only up to ~1 MP (a first decode
+  at a new larger size needs most of the card); not for Qwen-Image, whose encoder and model leave 1.4 GB.
+- `conv2d_split_large.py` (off unless `CONV_SPLIT=1`): convs over 2 GiB (Z-Image VAE at 2048x2048) fall back to
+  MIOpen's naive fp64-accumulating kernel, 19 s each; row bands with a halo get Winograd. Decode 49 -> 9-11 s, but the
+  pixels change by rounding (99.4 dB), so it is off.
 
 CI (`.github/workflows/build.yml`, job `comfyui`) builds the image on every change and every Monday, and starts
 ComfyUI once on the CPU (`--quick-test-for-ci`), checking that the GPU-Tuning node loads and its kernels exist.
@@ -154,6 +175,11 @@ by eye and by pixels.
 | Wan 2.2 and HunyuanVideo 1.5 loaded fully on the card (`GFX906_FULL_LOAD_GB`, gfx906-enlightenment-linux) | Wan: 26.6 GB on the card, 591 s against 541-565 s stock, output different (32 dB, the LoRA is merged in fp32 instead of applied in fp16). Hunyuan: 14:39 against 14:38, identical | not used: both are bound by compute, streaming costs them almost nothing |
 | HunyuanVideo 1.5's out-of-memory in the final decode (text encoder left on the VAE card) | `--disable-smart-memory` and `GFX906_VAE_FREE_GB=20` both fix it, at the same speed and with the same clip | the fix if Hunyuan is ever served |
 | Raylight 5dd9300 (v1.13.0): two cards computing each LTX-2.5 step together (Ulysses 2, Ray 2.61, xfuser 0.4.5), same ~896x512 clip, cards 6+7, 3 seeds (2026-12-23) | runs after six fixes: `HIP_VISIBLE_DEVICES` instead of `CUDA_VISIBLE_DEVICES`, `NCCL_P2P_DISABLE=1` (RCCL's P2P fails with one card per process; over shared memory all_to_all 3.4 GB/s), GPU-Tuning inside each Ray worker, pinned worker memory, the worker memory estimate divided by 3, and freeing 14 GB per worker before the decode. Warm clip **105 s** (stage 1 4.1 s, stage 2 7.9 s a step: 2.0x on stage 2), against 113 s for one card with pinned blocks and 117 s stock live. Output identical (video and audio). Uses ~131 GB of RAM | not used: 7 % over the pinned single-card setup, for Ray, six patches to Raylight and a third more RAM. Worth another look for longer or bigger clips, where stage 2 dominates |
+| LTX-2.5 round 2 (2026-12-24), cards 6+7 and 2+3, warm, same seed compared, new seeds timed: patches 09-12, `resident_small_params`, `ltx_vae_pipeline`, `--async-offload 4`, the fp16 file, DisTorch2 at 16 GB with the video VAE on cuda:0 so Gemma stays on cuda:1 | small clip 112.6 -> 102.4 s, with a new prompt 132.3 -> 112.1 s; full 1024x768 190.5 -> 175.9 s, new prompt 226.8 -> 183.5 s (-19 %). With weight streaming overlapped the compute stream is 98-99 % busy, so a step is GEMM (63 %) and attention. Output identical everywhere | used (the image and the flag; the fp16 file, 16 GB and the VAE device are workflow settings) |
+| Same, with the decode over both cards (`ltx_multigpu_vae`) instead of the VAE on cuda:0 | small 96.5 s, but 117.8 s with a new prompt (Gemma is reloaded every time); at 22 GB on cuda:0 it ran out of memory | not used: people write a new prompt per clip |
+| `--async-offload 8`; GPU-Tuning GEMM tile sweeps on LTX and image shapes; 8- and 16-byte LDS reads in its inner loop | 8 streams slower than 4; GEMM variants bit-identical but within -1.3 % or slower (latency-bound at 2 waves per SIMD) | not used |
+| Z-Image and Qwen-Image round 2 (2026-12-24): `rms_rope_rows`, `memory_estimates` (Z-Image) | Z-Image 31.7 -> 29.0 s, with a new prompt 35.7 -> 29.2 s; Qwen-Image 108.5 -> 106.2 s, 116.3 -> 113.3 s. Identical | used |
+| `--fp16-unet` on Qwen-Image 2.1 | 108.5 -> 107.2 s, identical on the test seeds, but GPU-Tuning's fp32 rerun of an overflowing step then starts from fp16-rounded weights | not used: 1 % for a different result in the rare overflow case |
 
 ## Measured
 

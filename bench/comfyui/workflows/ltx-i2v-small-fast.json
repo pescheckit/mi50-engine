@@ -1,0 +1,377 @@
+{
+ "1": {
+  "class_type": "UNETLoaderDisTorch2MultiGPU",
+  "inputs": {
+   "compute_device": "cuda:0",
+   "donor_device": "cpu",
+   "eject_models": false,
+   "expert_mode_allocations": "cuda:0,16gb;cpu,*",
+   "unet_name": "ltx-2.5-22b-distilled-transformer-fp16.safetensors",
+   "virtual_vram_gb": 4.0,
+   "weight_dtype": "default"
+  }
+ },
+ "10": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "A barista in a sunlit Amsterdam canal-side cafe pours steamed milk into a white cup, forming latte art; warm morning light through the window, a bicycle passes on the street outside, steam rises from the cup. The camera slowly pushes in towards the cup while the milk swirls into a leaf pattern; the barista smiles and looks up. Soft cafe ambience, clinking cups, quiet chatter."
+  }
+ },
+ "11": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "pc game, console game, video game, cartoon, childish, ugly"
+  }
+ },
+ "12": {
+  "class_type": "LTXVConditioning",
+  "inputs": {
+   "frame_rate": 24.0,
+   "negative": [
+    "11",
+    0
+   ],
+   "positive": [
+    "10",
+    0
+   ]
+  }
+ },
+ "2": {
+  "class_type": "CLIPLoaderMultiGPU",
+  "inputs": {
+   "clip_name": "gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+   "device": "cuda:1",
+   "type": "ltxv"
+  }
+ },
+ "20": {
+  "class_type": "EmptyLTXVLatentVideo",
+  "inputs": {
+   "batch_size": 1,
+   "height": 256,
+   "length": 121,
+   "width": 448
+  }
+ },
+ "21": {
+  "class_type": "LTXVImgToVideoInplace",
+  "inputs": {
+   "bypass": false,
+   "image": [
+    "7",
+    0
+   ],
+   "latent": [
+    "20",
+    0
+   ],
+   "strength": 0.7,
+   "vae": [
+    "3",
+    0
+   ]
+  }
+ },
+ "22": {
+  "class_type": "LTXVEmptyLatentAudio",
+  "inputs": {
+   "audio_vae": [
+    "4",
+    0
+   ],
+   "batch_size": 1,
+   "frame_rate": 24,
+   "frames_number": 121
+  }
+ },
+ "23": {
+  "class_type": "LTXVConcatAVLatent",
+  "inputs": {
+   "audio_latent": [
+    "22",
+    0
+   ],
+   "video_latent": [
+    "21",
+    0
+   ]
+  }
+ },
+ "24": {
+  "class_type": "LTXVDualCFGGuider",
+  "inputs": {
+   "audio_cfg": 1.0,
+   "model": [
+    "9",
+    0
+   ],
+   "negative": [
+    "12",
+    1
+   ],
+   "positive": [
+    "12",
+    0
+   ],
+   "video_cfg": 1.0
+  }
+ },
+ "25": {
+  "class_type": "RandomNoise",
+  "inputs": {
+   "noise_seed": 7
+  }
+ },
+ "26": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler_ancestral"
+  }
+ },
+ "27": {
+  "class_type": "ManualSigmas",
+  "inputs": {
+   "sigmas": "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
+  }
+ },
+ "28": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "guider": [
+    "24",
+    0
+   ],
+   "latent_image": [
+    "23",
+    0
+   ],
+   "noise": [
+    "25",
+    0
+   ],
+   "sampler": [
+    "26",
+    0
+   ],
+   "sigmas": [
+    "27",
+    0
+   ]
+  }
+ },
+ "3": {
+  "class_type": "VAELoaderMultiGPU",
+  "inputs": {
+   "device": "cuda:0",
+   "vae_name": "ltx-2.5-video-vae-conv-bf16.safetensors"
+  }
+ },
+ "30": {
+  "class_type": "LTXVSeparateAVLatent",
+  "inputs": {
+   "av_latent": [
+    "28",
+    0
+   ]
+  }
+ },
+ "31": {
+  "class_type": "LTXVLatentUpsampler",
+  "inputs": {
+   "samples": [
+    "30",
+    0
+   ],
+   "upscale_model": [
+    "5",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  }
+ },
+ "32": {
+  "class_type": "LTXVImgToVideoInplace",
+  "inputs": {
+   "bypass": false,
+   "image": [
+    "7",
+    0
+   ],
+   "latent": [
+    "31",
+    0
+   ],
+   "strength": 1.0,
+   "vae": [
+    "3",
+    0
+   ]
+  }
+ },
+ "33": {
+  "class_type": "LTXVConcatAVLatent",
+  "inputs": {
+   "audio_latent": [
+    "30",
+    1
+   ],
+   "video_latent": [
+    "32",
+    0
+   ]
+  }
+ },
+ "34": {
+  "class_type": "RandomNoise",
+  "inputs": {
+   "noise_seed": 42
+  }
+ },
+ "35": {
+  "class_type": "ManualSigmas",
+  "inputs": {
+   "sigmas": "0.85, 0.7250, 0.4219, 0.0"
+  }
+ },
+ "36": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "guider": [
+    "24",
+    0
+   ],
+   "latent_image": [
+    "33",
+    0
+   ],
+   "noise": [
+    "34",
+    0
+   ],
+   "sampler": [
+    "26",
+    0
+   ],
+   "sigmas": [
+    "35",
+    0
+   ]
+  }
+ },
+ "4": {
+  "class_type": "VAELoaderMultiGPU",
+  "inputs": {
+   "device": "cuda:1",
+   "vae_name": "ltx-2.5-audio-vae-bf16.safetensors"
+  }
+ },
+ "40": {
+  "class_type": "LTXVSeparateAVLatent",
+  "inputs": {
+   "av_latent": [
+    "36",
+    0
+   ]
+  }
+ },
+ "41": {
+  "class_type": "VAEDecodeTiled",
+  "inputs": {
+   "overlap": 64,
+   "samples": [
+    "40",
+    0
+   ],
+   "temporal_overlap": 16,
+   "temporal_size": 64,
+   "tile_size": 512,
+   "vae": [
+    "3",
+    0
+   ]
+  }
+ },
+ "42": {
+  "class_type": "LTXVAudioVAEDecode",
+  "inputs": {
+   "audio_vae": [
+    "4",
+    0
+   ],
+   "samples": [
+    "40",
+    1
+   ]
+  }
+ },
+ "43": {
+  "class_type": "CreateVideo",
+  "inputs": {
+   "audio": [
+    "42",
+    0
+   ],
+   "fps": 24.0,
+   "images": [
+    "41",
+    0
+   ]
+  }
+ },
+ "44": {
+  "class_type": "SaveVideo",
+  "inputs": {
+   "codec": "auto",
+   "filename_prefix": "bench/ltx-i2v-small",
+   "format": "auto",
+   "video": [
+    "43",
+    0
+   ]
+  }
+ },
+ "5": {
+  "class_type": "LatentUpscaleModelLoader",
+  "inputs": {
+   "model_name": "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+  }
+ },
+ "6": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "clip_start.png"
+  }
+ },
+ "7": {
+  "class_type": "LTXVPreprocess",
+  "inputs": {
+   "image": [
+    "6",
+    0
+   ],
+   "img_compression": 18
+  }
+ },
+ "9": {
+  "class_type": "ModelComputeDtype",
+  "inputs": {
+   "dtype": "fp16",
+   "model": [
+    "1",
+    0
+   ]
+  }
+ }
+}
