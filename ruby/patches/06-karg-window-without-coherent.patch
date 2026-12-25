@@ -1,0 +1,17 @@
+G9_R23_KARG (patch 04, PR #65: launch arguments in a CPU-visible VRAM window) never engaged here: the window's
+GEM_CREATE asked for AMDGPU_GEM_CREATE_COHERENT, which the in-tree amdgpu of the box's kernel (6.12) rejects with
+EINVAL ("r23: allocating the window failed"); CPU_ACCESS_REQUIRED alone is accepted. The writes stay ordered by the
+code's own sfence + HDP flush. Kernels and math are unchanged. Production env + G9_R23_KARG=1, same card pair:
+replies +5-6 % (seeds chat 213.2 -> 226.6, code 278.1 -> 294.9, edit 351.5 -> 367.7 tok/s; code.py 293.9 -> 309.3),
+prompts +0.7 %; seeds.py and code.py hashes identical to production.
+--- a/src/core/launch_vram.cpp	2026-12-25 11:48:22.788925390 +0100
++++ b/src/core/launch_vram.cpp	2026-12-25 11:48:22.788925390 +0100
+@@ -56,7 +56,7 @@
+         }
+         if (render < 0) return fail("opening the render node");
+     }
+-    drm_amdgpu_gem_create c{}; c.in.bo_size = bytes; c.in.alignment = 2 << 20; c.in.domains = AMDGPU_GEM_DOMAIN_VRAM; c.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED | AMDGPU_GEM_CREATE_COHERENT;
++    drm_amdgpu_gem_create c{}; c.in.bo_size = bytes; c.in.alignment = 2 << 20; c.in.domains = AMDGPU_GEM_DOMAIN_VRAM; c.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;   // no COHERENT: the in-tree amdgpu rejects it here (EINVAL)
+     if (ioctl(render, DRM_IOCTL_AMDGPU_GEM_CREATE, &c)) return fail("allocating the window");
+     drm_amdgpu_gem_mmap m{}; m.in.handle = c.out.handle; drm_prime_handle ph{}; ph.handle = c.out.handle; ph.flags = DRM_CLOEXEC | DRM_RDWR; ph.fd = -1;
+     void * cpu = ioctl(render, DRM_IOCTL_AMDGPU_GEM_MMAP, &m) ? MAP_FAILED : mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, render, m.out.addr_ptr);

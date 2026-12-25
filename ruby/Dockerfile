@@ -13,7 +13,8 @@ ENV G9_R3_MOE=3 G9_R8_FUSE=1 G9_R9_VER=1 G9_R11_PACK=1 G9_R12_DOWN=1 G9_R13_ATTN
     G9_R17_COMMIT=1 G9_R17_KV=1 G9_R17_ATTN=1 G9_R19_CAP=1 G9_R19_IC=1 G9_R19_HEAD=1 G9_R20_ATTN=1 G9_R20_GDN=1 \
     G9_R22_SEG=1 G9_R23_QGRID=1 G9_R23_TAIL4=1 \
     G9_R25_ASM=1 G9_R23_CODE=1 \
-    G9_MMQ_SWZ=0
+    G9_MMQ_SWZ=0 G9_R23_KARG=1
+# G9_R23_KARG=1 (launch arguments in VRAM, patch 04) engages only with patch 06: replies +5-6 %, same bits.
 # G9_MMQ_SWZ=0: prefill GEMM blocks in plain (row tile, token tile) order. The default (token tiles fastest) has the
 # resident blocks write the same 128 columns at one row stride, which camps on a few HBM channels: the hc up projection
 # (N 8192, K 256) took 1010 us, 401 us without. Prompts +8 % (pp8192 2121 -> 2295 tok/s), same bits (block order only).
