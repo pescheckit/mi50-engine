@@ -71,7 +71,14 @@ Our own custom nodes, one file each in [nodes/](nodes/):
   weight prefetch from running ahead. This keeps the small non-Linear parameters of offloaded blocks on the card
   (10.5 MB). Stage 1 4.78 -> 4.55 s a step, identical. `RESIDENT_SMALL_PARAMS=0` disables.
 - `ltx_vae_pipeline.py`: LTX's tiled VAE decode decodes the next tile while the CPU blends the last one. 12.5 -> 11.2 s
-  per small clip, identical. `LTX_VAE_PIPELINE=0` disables.
+  per small clip, identical. `LTX_VAE_PIPELINE=0` disables. During the decode it also sets the caching allocator to
+  `max_split_size_mb:1024,max_non_split_rounding_mb:8192` and restores it after (`LTX_VAE_ALLOC=0` disables): from the
+  second full-size clip in a process the 120 MiB conv outputs were carved out of the cached 3.5-3.75 GiB PixelNorm
+  blocks, which left 7.65 GiB free only in pinned pieces, and the decode ran out of memory. Now clips 2, 3, ... run
+  (125.1 / 123.2 s), decode 21.3-22.6 s instead of 25.4 s; the first decode of a process is 30-34 s. With
+  `LTX_VAE_DEVICES=cuda:0,cuda:1` the tiles decode on both cards (the VAE cloned bit for bit from pinned host copies,
+  the blend in the original order on the calling thread): decode 15-16 s, a full clip with a new prompt ~4 % faster,
+  but ComfyUI moves ~7 GB of Gemma off cuda:1 for it and the first such clip after a start is slower. Identical.
 - `rms_rope_rows.py`: comfy-kitchen's Triton QK-norm + RoPE ran one program per 128-element head vector (~100k tiny
   programs a call). Same kernel body over 8 heads per program with the original's reduction layout: bitwise equal,
   1.35 -> 0.22 ms a call, ~2.5 % a step on Qwen-Image and Z-Image. `RMS_ROPE_ROWS=0` disables.
@@ -111,13 +118,17 @@ Our own custom nodes, one file each in [nodes/](nodes/):
   `SELF-CHECK FAILED` and falls back to the CPU path (threaded by `ltx_text_projection_threads`). Pinned to the
   source it replaces. `LTX_TE_GPU=0` disables.
 - `ltx_audio_decode_async.py` (off unless `LTX_AUDIO_ASYNC=1`): when the audio VAE sits on another card than the video
-  VAE, the audio decode runs on its own thread during the video decode, -2.4 s a clip. Off because the two threads
-  race over ComfyUI's loaded-model list: with `ltx_split2` the video decode's `cleanup_models_gc` hit a half-unloaded
-  model (`'NoneType' object is not callable`) and the prompt worker thread died.
+  VAE, the audio decode runs on its own thread during the video decode, ~1 s a full clip. The first version raced
+  over ComfyUI's loaded-model list (with `ltx_split2` the video decode's `cleanup_models_gc` hit a half-unloaded
+  model and the prompt worker thread died). Now one RLock wraps every model-management entry point, re-applied
+  outermost on each call so MultiGPU's patched `load_models_gpu` sits inside, and the worker never enters model
+  management: 5 full clips with the split, no crash, identical.
 - `ltx_split2.py` (off unless `LTX_SPLIT_DEVICE=cuda:1`): every LTX-2.5 model call computed on two cards at once, split
   by video frames; the second card (which holds Gemma and the VAEs and idles during sampling) takes the second half
   and streams its own block weights. Only K and V cross over, at the self- and video->audio attention, through pinned
   host memory. Split queries give `torch.equal` rows in GPU-Tuning's GEMM and attention, so the output is identical.
+  The helper holds only weak references to the model (its pinned copies go with it): with strong ones an unloaded
+  LTX model kept its 16 GB of DisTorch2 blocks on cuda:0, so LTX -> SeedVR2 -> LTX ran out of memory.
   fp16 LTX files only. Both cards should be on x16: on x8 the K/V exchange limits it.
 
 CI (`.github/workflows/build.yml`, job `comfyui`) builds the image on every change and every Monday, and starts
@@ -226,6 +237,8 @@ by eye and by pixels.
 | Image round 3 (2026-12-25), profile per step at 768x768 | Z-Image: GEMM 83.5 %, attention 13.1 %, everything else 3.4 %, no CPU gaps. Qwen-Image: GEMM 82.7 %, attention 10.8 %, bf16 -> fp16 weight casts 4.6 % | the casts were the only sizeable non-kernel item: `fast_weight_cast` |
 | fp16 GEMM: tail wave on smaller tiles, hipcc scheduler options, XOR-swizzled LDS rows | all bit-identical, none faster than -1.1 % on one shape, most slower | not used: bank conflicts and scheduling are not what limits it |
 | SeedVR2 DiT fully resident (`MEM_ESTIMATES=1 MEM_EST_VAE=0`) | sampling 22.5 -> 22.1 s, decode on the same card 23-26 s | not used |
+| Few-step LoRAs for Qwen-Image 2.1 bf16 (fp16 compute, GPU-Tuning), 1024x1024, warm, 3 prompts, seed 42, card 4 (2026-12-25): lightx2v Lightning v1 4-step (rank 16), lightx2v Lightning v2-RL 4-step LoRA (rank 64), Comfy-Org's official Turbo LoRA (8 steps), Pruna P-Q v0.2 (6), Viggle turbo v0.3 r128 (6) | 25 steps 104-106 s; v1 18.2-18.6 s, v2-RL 18-20 s, P-Q and Viggle 26-28 s, Turbo 35-36 s. All give clean images; by eye v1 gets the lettering best (v2-RL garbled small text) but moves the composition more. v1's schedule is KSampler euler/simple at 4 steps with ComfyUI's Qwen-Image 2.1 shift (0.69). Edit with a reference: 26 s against 130 s. Loading the LoRA after a 25-step image ~5 s, back ~0 s; the 25-step output after LoRA runs is bit-identical to a fresh load | v1 as a separate fast option (`bench/comfyui/workflows/qwen-image-lightning.json`); it changes the image, so never the default |
+| Two-card image steps (`nodes/image_split2.py`): rows split over the model's card and a streaming helper card, K/V halves swapped through pinned host memory, as `ltx_split2` (Qwen-Image 2.1 on 4 with 5 as helper, Z-Image on 5 with 4), 1024x1024, warm (2026-12-25) | Qwen-Image 25 steps 105.8 -> 65.9 s, 8 steps 35.2 -> 23.2 s, edit 8 steps 46.0 -> 31.9 s, Lightning 4 steps 18.4 -> 13.6 s; Z-Image 8 steps 28.7 -> 18.3 s (768: 15.7 -> 10.3 s). Max pixel diff 0 for all, incl. after a LoRA run. The first Qwen step (fills the prefix cache) stays on one card. Helper: 2-3 GB on its card per step (handed back after each), 13 / 10 GB pinned host per instance. Needs `GPU_ENABLE_COOP_GROUPS=0`: with two processes per card each keeps a GWS queue, KFD oversubscribes and both run ~3x slower even idle. When the other card is busy (flock per card) a step runs on one card at full single-card speed | ready; needs both cards visible to both instances (Ansible) |
 
 ## Measured
 
@@ -326,11 +339,9 @@ it (Z-Image does, Qwen-Image 2.1 and LTX do not).
 ## Still open
 
 - Fused Z-Image kernels: built and measured (above), off because the output differs slightly.
-- LTX-2.5 full size (1024x768, `ltx-i2v-fast.json`, DisTorch2 16 GB, video VAE on cuda:0): the first clip after a
-  start runs (191-195 s cold), every next one runs out of memory in the first video decode tile on cuda:0 (3.75 GiB
-  asked, 2.6 GiB free, 7.65 GiB reserved but unallocated), with or without `ltx_split2`. `torch.cuda.empty_cache()`
-  and a retry of the tile do not free it, so the reserved blocks are in use by something that outlives the run.
-  ComfyUI then unloads everything and the next clip fails the same way. The small clip is not affected.
+- LTX after SeedVR2 reloads every model from disk (~234 s, like a cold start): ComfyUI's RAM cache drops the inactive
+  workflow's models. `--cache-ram 10 32` keeps them (160-172 s) but slows SeedVR2 after LTX (47 s) and takes much more
+  host RAM, so it is not on.
 - SeedVR2 7B on a whole 121-frame clip with the chunk and VAE nodes over two cards, and 4K.
 - Some LTX-2.5 runs in test containers took 280-291 s warm (stage 2 43 s a step, cards at ~60 W) where the same
   workflow normally takes 117-126 s. It happened with the MultiGPU loaders putting the text encoder and VAE on cuda:1

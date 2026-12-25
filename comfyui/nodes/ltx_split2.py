@@ -26,6 +26,7 @@ import queue
 import textwrap
 import threading
 import time
+import weakref
 
 import torch
 
@@ -133,14 +134,19 @@ def _shallow_tree(m):
 
 
 class _Helper:
-    """Shadow copies of the blocks on the helper card, weights streamed per block."""
+    """Shadow copies of the blocks on the helper card, weights streamed per block.
+
+    It refers to the model and its modules only weakly and looks the weights up at each use: a strong reference kept
+    an LTX model that ComfyUI had unloaded and dropped from its cache alive, with DisTorch's 16 GB of card-resident
+    blocks on the first card, until the next LTX run replaced the helper after loading its own 16 GB, so
+    LTX -> another workflow (SeedVR2) -> LTX ran out of memory on the first card."""
 
     def __init__(self, model, dev):
         self.dev = torch.device(dev)
-        self.model_ref = model
+        self.model_ref = weakref.ref(model)
         self.host = {}          # id(param) -> (data_ptr, pinned host copy) for params resident on a card
         self.shadows = []
-        self.sources = []       # per block: [(shadow submodule, kind, name, source tensor)]
+        self.refs = []          # per block: [(shadow submodule, kind, name, weakref to the source module)]
         for blk in model.transformer_blocks:
             sh = _shallow_tree(blk)
             src = []
@@ -148,19 +154,37 @@ class _Helper:
                 for kind in ("_parameters", "_buffers"):
                     for n, t in getattr(m_orig, kind).items():
                         if t is not None:
-                            src.append((m_sh, kind, n, t))
+                            src.append((m_sh, kind, n, weakref.ref(m_orig)))
                 if hasattr(m_sh, "comfy_cast_weights"):
                     m_sh.comfy_cast_weights = False
                 if hasattr(m_sh, "weight_function"):
                     m_sh.weight_function = []
                     m_sh.bias_function = []
             self.shadows.append(sh)
-            self.sources.append(src)
+            self.refs.append(src)
         self.copy_stream = None
         self.compute_stream = None
 
+    def source(self, i):
+        """[(shadow submodule, kind, name, the model's tensor now)] of block i."""
+        out = []
+        for m_sh, kind, n, r in self.refs[i]:
+            m = r()
+            t = getattr(m, kind).get(n) if m is not None else None
+            if t is None:
+                raise RuntimeError("ltx_split2: the model's weights are gone")
+            out.append((m_sh, kind, n, t))
+        return out
+
+    @property
+    def sources(self):
+        return [self.source(i) for i in range(len(self.refs))]
+
     def ok(self):
-        for blk, src in zip(self.model_ref.transformer_blocks, self.sources):
+        model = self.model_ref()
+        if model is None:
+            return False
+        for blk, src in zip(model.transformer_blocks, self.sources):
             for m in blk.modules():
                 if getattr(m, "weight_function", None) or getattr(m, "bias_function", None):
                     return False
@@ -200,7 +224,7 @@ class _Helper:
     def _load(self, i):
         loaded = []
         with torch.cuda.stream(self.copy_stream):
-            for m, kind, n, t in self.sources[i]:
+            for m, kind, n, t in self.source(i):
                 h = self._host_copy(t)
                 d = h if h.device == self.dev else h.to(self.dev, non_blocking=True)
                 loaded.append((m, kind, n, d))
@@ -306,12 +330,20 @@ def _to(x, dev):
 _helpers = {}
 
 
+def _drop_helper(key, href):
+    h = href()
+    if h is not None and _helpers.get(key) is h:
+        _helpers.pop(key, None)
+
+
 def _helper_for(model):
     h = _helpers.get(id(model))
-    if h is None or h.model_ref is not model:
+    if h is None or h.model_ref() is not model:
         h = _Helper(model, DEV)
         _helpers.clear()
         _helpers[id(model)] = h
+        # the pinned host copies go with the model
+        weakref.finalize(model, _drop_helper, id(model), weakref.ref(h))
     return h
 
 
