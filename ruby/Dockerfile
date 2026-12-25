@@ -13,5 +13,6 @@ ENV G9_R3_MOE=3 G9_R8_FUSE=1 G9_R9_VER=1 G9_R11_PACK=1 G9_R12_DOWN=1 G9_R13_ATTN
     G9_R17_COMMIT=1 G9_R17_KV=1 G9_R17_ATTN=1 G9_R19_CAP=1 G9_R19_IC=1 G9_R19_HEAD=1 G9_R20_ATTN=1 G9_R20_GDN=1 \
     G9_R22_SEG=1 G9_R23_QGRID=1 G9_R23_TAIL4=1 \
     G9_R25_ASM=1 G9_R23_CODE=1
-# patch 04 also brings G9_R27_HC (needs G9_R6_HC=1): chat +11 % together, but their mixers spin-wait without a
-# time limit until upstream's next release, so they are off here; set G9_R6_HC=1 G9_R27_HC=1 with -e to use them.
+# CI appends this ENV to Ruby's own Dockerfile, which is what it publishes.
+# patch 04 also brings G9_R27_HC (needs G9_R6_HC=1): chat +11 % together, no stall in a 65-min soak at 4 clients, but
+# their mixers spin-wait without a time limit until upstream's next release: opt in with -e G9_R6_HC=1 G9_R27_HC=1.

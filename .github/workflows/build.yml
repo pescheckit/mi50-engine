@@ -76,11 +76,13 @@ jobs:
                  -e 's#^COPY tools tools$#COPY tools tools\nCOPY tests tests#' ruby/src/Dockerfile
           # v2.2.2's CMakeLists.txt needs tests/fast-test.cpp, which its own Dockerfile and .dockerignore leave out
           echo '!tests' >> ruby/src/.dockerignore
+          # the G9_* switches of ruby/Dockerfile (the fast Qwen4 kernels), so `docker run` gets them without -e
+          awk '/^ENV /{e=1} e{print} e&&!/\\$/{e=0}' ruby/Dockerfile >> ruby/src/Dockerfile
           docker build --build-arg RUBY_PORTABLE=ON \
             --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
             --label org.opencontainers.image.revision=${{ github.sha }} \
             -t $IMG:src-${{ steps.key.outputs.key }} -t $IMG:2.2.2-${GITHUB_SHA::7} -t $IMG:latest ruby/src
-          docker run --rm --entrypoint sh $IMG:latest -c 'ls -la /usr/local/bin/g9-server /usr/local/bin/g9-gen'
+          docker run --rm --entrypoint sh $IMG:latest -c 'ls -la /usr/local/bin/g9-server /usr/local/bin/g9-gen; env | grep -q ^G9_R11_PACK=1'
           if [ "$PUSH" = true ]; then for i in 1 2 3; do docker push -a $IMG && break; [ $i = 3 ] && exit 1; sleep 30; done; fi
 
   llamacpp:
