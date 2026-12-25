@@ -10,6 +10,12 @@ previous conv), every tap is a contiguous slice of it, and the taps are summed c
 contiguous input values and the same weights, and the sums run in the same order (tap 0 + tap 1, + tap 2, + bias), so
 the result is bitwise identical; it is returned as the same N,C,D,H,W view of N,D,C,H,W memory as before.
 SPLIT_T_FAST=0 keeps GPU-Tuning's own function.
+
+Two memory-bound steps run in Triton (SPLIT_T_TRITON=0 keeps the PyTorch ops): the tap sum and bias in one pass
+(((tap 0 + tap 1) + tap 2) + bias, each add in fp32 rounded to fp16 as PyTorch's add does; 3.2 -> 1.4 ms at
+[4, 128, 512, 512]), and the copies into the padded input buffer, row by row (PyTorch's strided copy ran at ~400 GB/s:
+1.37 -> 0.74 ms). SeedVR2, 21 frames at 1536x1152 over two cards: decode 22.8 -> 22.2 s, encode 12.2 -> 11.7 s, the
+clip identical.
 """
 import logging
 import os
@@ -19,6 +25,73 @@ import threading
 import torch
 
 NODE_CLASS_MAPPINGS = {}
+
+# Triton kernels for the two memory-bound steps around the convs (SPLIT_T_TRITON=0 keeps the PyTorch ops):
+# the tap sum + bias in one pass, and the copies into the padded input buffer. Both do exactly what the PyTorch
+# ops do: each add in fp32 rounded to fp16 in the same order ((tap 0 + tap 1) + tap 2) + bias; copies move bits.
+_tapsum = _rowcopy = None
+if os.environ.get("SPLIT_T_TRITON", "1") == "1":
+    try:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _tapsum_k(p0, p1, p2, b_ptr, o_ptr, n, HW, C, NT: tl.constexpr, HAS_B: tl.constexpr, BLOCK: tl.constexpr):
+            off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+            m = off < n
+            acc = (tl.load(p0 + off, mask=m).to(tl.float32) + tl.load(p1 + off, mask=m).to(tl.float32)).to(tl.float16)
+            if NT == 3:
+                acc = (acc.to(tl.float32) + tl.load(p2 + off, mask=m).to(tl.float32)).to(tl.float16)
+            if HAS_B:
+                c = (off // HW) % C
+                acc = (acc.to(tl.float32) + tl.load(b_ptr + c, mask=m).to(tl.float32)).to(tl.float16)
+            tl.store(o_ptr + off, acc, mask=m)
+
+        def _tapsum(parts, bias):
+            """((p0 + p1) + p2) + bias[c] for contiguous fp16 [n, d, C, H, W] parts, written into p0."""
+            p0 = parts[0]
+            if (len(parts) not in (2, 3) or p0.dtype is not torch.float16 or p0.ndim != 5
+                    or any(p.dtype is not torch.float16 or p.shape != p0.shape or not p.is_contiguous() for p in parts)
+                    or (bias is not None and (bias.dtype is not torch.float16 or bias.numel() != p0.shape[2]
+                                              or not bias.is_contiguous()))):
+                return None
+            n = p0.numel()
+            with torch.cuda.device(p0.device):   # Triton launches on the current device; the VAE nodes use threads
+                _tapsum_k[(triton.cdiv(n, 1024),)](p0, parts[1], parts[-1], bias if bias is not None else p0, p0, n,
+                                                   p0.shape[3] * p0.shape[4], p0.shape[2], NT=len(parts),
+                                                   HAS_B=bias is not None, BLOCK=1024, num_warps=4)
+            return p0
+
+        @triton.jit
+        def _rowcopy_k(src, dst, W, rows, s1, s2, s3, ss0, ss1, ss2, ss3, ds0, ds1, ds2, ds3,
+                       R: tl.constexpr, BLOCK: tl.constexpr):
+            r = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
+            rm = r < rows
+            i3 = r % s3; q = r // s3
+            i2 = q % s2; q = q // s2
+            i1 = q % s1; i0 = q // s1
+            so = i0 * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3
+            do = i0 * ds0 + i1 * ds1 + i2 * ds2 + i3 * ds3
+            col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+            m = rm[:, None] & (col < W)[None, :]
+            tl.store(dst + do[:, None] + col[None, :], tl.load(src + so[:, None] + col[None, :], mask=m), mask=m)
+
+        def _rowcopy(dst, src):
+            """dst.copy_(src) for same-shape, same-dtype 5D tensors whose last dim is contiguous; False if not taken."""
+            if (dst.ndim != 5 or src.shape != dst.shape or src.dtype != dst.dtype or not dst.is_cuda
+                    or src.device != dst.device or dst.stride(4) != 1 or src.stride(4) != 1 or dst.numel() < 65536):
+                return False
+            s0, s1, s2, s3, W = dst.shape
+            rows = s0 * s1 * s2 * s3
+            BLOCK = min(512, triton.next_power_of_2(W))
+            R = max(1, 2048 // BLOCK)
+            with torch.cuda.device(dst.device):
+                _rowcopy_k[(triton.cdiv(rows, R), triton.cdiv(W, BLOCK))](
+                    src, dst, W, rows, s1, s2, s3, *src.stride()[:4], *dst.stride()[:4], R=R, BLOCK=BLOCK, num_warps=4)
+            return True
+    except Exception as e:
+        logging.warning("split_t_conv3d_fast: Triton kernels not active (%s)", e)
+        _tapsum = _rowcopy = None
 
 
 def split_t_conv3d(input, weight, bias, stride, padding, dilation, groups):
@@ -39,18 +112,22 @@ def split_t_conv3d(input, weight, bias, stride, padding, dilation, groups):
         xp = input.new_empty((n, d + 2 * pad_t, c, h, w))
         xp[:, :pad_t].zero_()
         xp[:, d + pad_t:].zero_()
-        xp[:, pad_t:d + pad_t].copy_(input.permute(0, 2, 1, 3, 4))
+        if _rowcopy is None or not _rowcopy(xp[:, pad_t:d + pad_t], input.permute(0, 2, 1, 3, 4)):
+            xp[:, pad_t:d + pad_t].copy_(input.permute(0, 2, 1, 3, 4))
     else:
         xp = input.permute(0, 2, 1, 3, 4).contiguous()  # N,D,C,H,W; a view, no copy, when input already is that layout
-    out = None
+    parts = []
     for t in range(kt):
         frames = xp[:, t: t + (d_out - 1) * sd + 1: sd]
         part = torch.nn.functional.conv2d(
             frames.reshape(n * d_out, c, h, w), weight[:, :, t], None, stride[1:], padding[1:], dilation[1:], groups)
-        part = part.reshape(n, d_out, *part.shape[1:])
-        out = part if out is None else out + part
-    if bias is not None:
-        out = out + bias.reshape(1, 1, -1, 1, 1)
+        parts.append(part.reshape(n, d_out, *part.shape[1:]))
+    out = _tapsum(parts, bias) if _tapsum is not None else None
+    if out is None:
+        for part in parts:
+            out = part if out is None else out + part
+        if bias is not None:
+            out = out + bias.reshape(1, 1, -1, 1, 1)
     return out.permute(0, 2, 1, 3, 4)
 
 
@@ -93,11 +170,12 @@ def _install_padded_layout():
         core = buf
         for dim, (lo, hi) in zip((2, 3, 4), pads):
             core = core.narrow(dim, lo, shape[dim] - lo - hi)
+        copy = (lambda d, s_: _rowcopy(d, s_) or d.copy_(s_)) if _rowcopy is not None else (lambda d, s_: d.copy_(s_))
         if cache_len:
-            core.narrow(concat_dim, 0, cache_len).copy_(prev_cache)
-            core.narrow(concat_dim, cache_len, x.size(concat_dim)).copy_(x)
+            copy(core.narrow(concat_dim, 0, cache_len), prev_cache)
+            copy(core.narrow(concat_dim, cache_len, x.size(concat_dim)), x)
         else:
-            core.copy_(x)
+            copy(core, x)
         return buf
 
     def memory_limit_conv(self, x, *a, **kw):

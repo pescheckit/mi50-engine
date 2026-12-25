@@ -90,6 +90,26 @@ Our own custom nodes, one file each in [nodes/](nodes/):
   `SPLIT_T_FAST=0` disables.
 - `lanczos_threads.py`: `comfy.utils.lanczos` with the frames in a thread pool, the same PIL call per frame. 21 frames
   1.05 -> 0.34 s, identical. `LANCZOS_THREADS=0` disables.
+  `split_t_conv3d_fast` also sums the time taps plus bias in one Triton pass and fills the padded input with
+  row-wise Triton copies, same roundings: SeedVR2 47.2 -> 46.6 s. `SPLIT_T_TRITON=0` keeps the PyTorch ops.
+- `fast_weight_cast.py`: a bf16 model computed in fp16 (Qwen-Image 2.1 with `ModelComputeDtype` fp16) casts every
+  Linear weight bf16 -> fp16 on every call, which PyTorch does at ~300 GB/s (105 ms of a 2.3 s step at 768x768). The
+  same conversion in Triton at ~820 GB/s, bitwise equal for all 65536 bf16 bit patterns. Resident weights without
+  weight functions only. `FAST_WEIGHT_CAST=0` disables.
+- `fused_silu_gate.py`: Qwen-Image's SwiGLU and Z-Image's `nan_to_num(silu(w1 x) * w3 x)` in one Triton kernel with
+  the same roundings (equal to `F.silu` for all 65536 fp16 inputs). Qwen-Image 106.9 -> 104.5 s with the cast node.
+  `FUSED_SILU_GATE=0` disables.
+- `ltx_text_projection_gpu.py`: LTX-2.5's text projection (`DualLinearProjection`, ~8 s a new prompt on the CPU) on
+  the card in Triton with the CPU's exact summation order, with a self-check against the CPU result at the first call; on a mismatch it logs
+  `SELF-CHECK FAILED` and falls back to the CPU path (threaded by `ltx_text_projection_threads`). Pinned to the
+  source it replaces. `LTX_TE_GPU=0` disables.
+- `ltx_audio_decode_async.py`: when the audio VAE sits on another card than the video VAE, the audio decode runs on
+  its own thread during the video decode. `LTX_AUDIO_ASYNC=0` disables.
+- `ltx_split2.py` (off unless `LTX_SPLIT_DEVICE=cuda:1`): every LTX-2.5 model call computed on two cards at once, split
+  by video frames; the second card (which holds Gemma and the VAEs and idles during sampling) takes the second half
+  and streams its own block weights. Only K and V cross over, at the self- and video->audio attention, through pinned
+  host memory. Split queries give `torch.equal` rows in GPU-Tuning's GEMM and attention, so the output is identical.
+  fp16 LTX files only. Both cards should be on x16: on x8 the K/V exchange limits it.
 
 CI (`.github/workflows/build.yml`, job `comfyui`) builds the image on every change and every Monday, and starts
 ComfyUI once on the CPU (`--quick-test-for-ci`), checking that the GPU-Tuning node loads and its kernels exist.
@@ -189,6 +209,10 @@ by eye and by pixels.
 | `--fp16-unet` on Qwen-Image 2.1 | 108.5 -> 107.2 s, identical on the test seeds, but GPU-Tuning's fp32 rerun of an overflowing step then starts from fp16-rounded weights | not used: 1 % for a different result in the rare overflow case |
 | Attention with 2 waves per SIMD (512 threads, same 128x64 tile and 64 KB LDS, 125 VGPR), written to keep the old kernel's exact FMA contraction (2026-12-25) | bit-identical on 16 shapes (LTX, Qwen-Image, Z-Image, batch 2, ragged) and end to end (Z-Image, Qwen-Image pixel diff 0). Kernel +2.5-4.6 %; Z-Image 32.25 -> 32.2 s, Qwen-Image 106.8 -> 106.2 s | not used: under 1 % a picture, and exactness depends on copying where the compiler fused the old kernel's multiply-adds, to recheck on every hipcc change. Attention here is bound by LDS reads (one b128 read costs 8 clocks a wave), not by waves |
 | Software-pipelined fp16 GEMM: next tile's LDS store and global loads moved into the k-loop, ping-pong LDS, LDS-only barrier (2026-12-25) | all variants bit-identical, all 1.5-5 % slower: ping-pong needs 145-256 VGPR (1 block per CU or spills), the mid-tile variant fits at 125 VGPR but the compiler schedules the inner loop worse. A pure dot2 loop issues at 12.3-12.7 TMAC/s at 8 waves per CU; GPU-Tuning's GEMM reaches 8.75-9.05 (72 %). Ablation: ~12 % of its time is global loads and the barrier | not used. The rest would need hand-written ISA or a 3-stage pipeline with BK=16: days, uncertain |
+| LTX-2.5 round 3 (2026-12-25), cards 6+7, 225 W: `ltx_text_projection_gpu`, `ltx_audio_decode_async`, `ltx_split2` | small clip 108.0 -> 79.4 s, new prompt 113.9 -> 82.2 s (-28 %); full 1024x768 123.1 s, new prompt 124.9 s against 175.9 / 183.5 s (-30 %). Stock now runs out of memory in the full-size video decode on cuda:0 (3.75 GiB, fragmented); with the split it does not. Peak host RAM the same (~113 GB). Video and audio identical | used |
+| Image round 3 (2026-12-25), profile per step at 768x768 | Z-Image: GEMM 83.5 %, attention 13.1 %, everything else 3.4 %, no CPU gaps. Qwen-Image: GEMM 82.7 %, attention 10.8 %, bf16 -> fp16 weight casts 4.6 % | the casts were the only sizeable non-kernel item: `fast_weight_cast` |
+| fp16 GEMM: tail wave on smaller tiles, hipcc scheduler options, XOR-swizzled LDS rows | all bit-identical, none faster than -1.1 % on one shape, most slower | not used: bank conflicts and scheduling are not what limits it |
+| SeedVR2 DiT fully resident (`MEM_ESTIMATES=1 MEM_EST_VAE=0`) | sampling 22.5 -> 22.1 s, decode on the same card 23-26 s | not used |
 
 ## Measured
 
