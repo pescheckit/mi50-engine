@@ -1,9 +1,19 @@
-G9_R23_KARG (patch 04, PR #65: launch arguments in a CPU-visible VRAM window) never engaged here: the window's
-GEM_CREATE asked for AMDGPU_GEM_CREATE_COHERENT, which the in-tree amdgpu of the box's kernel (6.12) rejects with
-EINVAL ("r23: allocating the window failed"); CPU_ACCESS_REQUIRED alone is accepted. The writes stay ordered by the
-code's own sfence + HDP flush. Kernels and math are unchanged. Production env + G9_R23_KARG=1, same card pair:
-replies +5-6 % (seeds chat 213.2 -> 226.6, code 278.1 -> 294.9, edit 351.5 -> 367.7 tok/s; code.py 293.9 -> 309.3),
-prompts +0.7 %; seeds.py and code.py hashes identical to production.
+G9_R23_KARG (patch 04, PR #65: launch arguments in a CPU-visible VRAM window) never engaged on the box: the
+window's DRM_IOCTL_AMDGPU_GEM_CREATE asked for CPU_ACCESS_REQUIRED | AMDGPU_GEM_CREATE_COHERENT, and the in-tree
+amdgpu of Debian's kernel 6.12 (6.12.111+deb13) rejects COHERENT (and UNCACHED) from a GEM create with EINVAL: "r23:
+allocating the window failed". Not the BAR (16 GB, all of VRAM CPU-visible), nor the render node or the HDP register:
+both are found in the container. Upstream presumably runs AMD's DKMS driver, which takes the flag. CPU_ACCESS_REQUIRED
+alone is accepted, and this patch asks for just that.
+Why that is safe: the window is written only by the CPU (through the BAR, write-combined) and read only by the GPU's
+packet processor and kernels. The code orders that itself: after a launch's arguments are copied in, _mm_sfence()
+drains the write-combining buffers, then a write and read-back of the HDP flush register (HDP_MEM_FLUSH_CNTL) pushes
+them through the host data path into VRAM, all before the dispatch packet's doorbell. A slot is reused
+only two queue lengths later, long after its launch ran. The same CPU-writes + HDP-flush pattern is what ROCr's own
+device-kernarg mode uses on ordinary (non-COHERENT) VRAM. A stale slot would show up as wrong output or a crash: a 65-min
+stress soak on two cards (4+ concurrent clients, aborts, 42K-token prompts) kept every hash equal to production.
+Kernels and math are unchanged. Production 2.2.2-3e146bf with gpu-0's env + G9_R23_KARG=1 (the same ioctl via a shim),
+same card pair: replies +5-6 % (seeds chat 213.2 -> 226.6, code 278.1 -> 294.9, edit 351.5 -> 367.7 tok/s; code.py
+293.9 -> 309.3), prompts +0.7 %; seeds.py and code.py hashes identical to production.
 --- a/src/core/launch_vram.cpp	2026-12-25 11:48:22.788925390 +0100
 +++ b/src/core/launch_vram.cpp	2026-12-25 11:48:22.788925390 +0100
 @@ -56,7 +56,7 @@
