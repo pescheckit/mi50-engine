@@ -19,10 +19,33 @@ tools written for llama-server work with it.
 | Conversations kept in RAM | `G9_CHAT_RESUME_MB=8192` (with `--ulimit memlock=-1`) | a chat that comes back to a card is not read again |
 | **Ruby 2.1.3** | `REF` in `build.sh` | prompts +6-8 % (6.5K-52K tokens), new agent session 13.8 -> 12.8 s |
 | **Ruby 2.2.2 fast Qwen4 kernels** | the 18 `G9_R*` switches in `Dockerfile` (G9_FAST turns them on only for a file named `Qwen4-35B-A3B`), `G9_TUNE` empty | 190 W: chat 167.8 -> 192.3, code 219.6 -> 258.3, programming 235.6 -> 273.6, edit 299.3 -> 342.0 tok/s (+14-18 %); prompts +8-9 %. Same text on every test |
+| **Upstream PRs #69, #66, #65 (aberthondeleo)** ported to 2.2.2 | `patches/04-upstream-r25-r27-code.patch`; `G9_R25_ASM=1 G9_R23_CODE=1` in `Dockerfile`, `G9_R6_HC=1 G9_R27_HC=1` with `-e` | all four, 190 W: chat 192 -> 213 (+11 %), code 258 -> 277 (+7 %), programming 276 -> 292 (+6 %), edit +2 %, prompts unchanged. Same text (seeds, code.py, greedy after 4.9K-48.6K prompts, answers.py). R6/R27 spin-wait without a time limit until upstream's next release. #65's `G9_R23_KARG` fails here (GEM create EINVAL) |
 | **MoE route on the GPU in prompts** | `G9_MOE_DEV=1` | prompts +0.7 % (26K 1710 -> 1721 T/s, 52K 1674 -> 1686), replies the same |
 | **Edit lookups** from the gfx900 fork (its 5208b68) | `patches/03-...`, on | edits +1-2 %; follows a copy past its breaks and reads `grep -n` and diff output |
 | Draft depth by chain probability, gfx900 fork (its 1f45ea1) | `patches/02-...`, off (`G9_MTP_JOINT=0`) | 3-6 % slower on the MI50 |
 | Drafting with the sampler's draw (until 2.1.2-p1) | dropped | no net gain, see below |
+
+### Patch 04: three upstream PRs on 2.2.2 (2026-12-25)
+
+One card at 190 W, two rounds back to back against 2.2.2 with the fast kernels (tok/s):
+
+| | 2.2.2 | + patch 04, all four switches |
+|---|---|---|
+| chat | 192.0 / 191.1 | 212.7 / 212.7 |
+| Dutch | 178.6 / 178.3 | 198.4 / 198.0 |
+| code | 258.3 / 258.2 | 277.8 / 276.3 |
+| file edit | 342.9 / 342.3 | 349.1 / 349.6 |
+| thinking | 173.9 / 172.7 | 192.4 / 192.6 |
+| programming (`code.py`) | 275.7 / 276.0 | 292.4 / 292.9 |
+| prompts 10.5K / 42K / 84K | 1937 / 1851 / 1775 | 1936 / 1853 / 1794 |
+
+R25+R27 alone gave +3-7 %, R23_CODE about 3.5 % more. Where a 2.2.2 decode cycle (MTP, ~2 tokens, 10.0 ms) goes:
+HC mixer 19.5 % (latency-bound), dense Q8_0 18 %, experts 26 % (Q6_K down 7.7 %), router 6 %, lm_head 6 %, GDN 5 %;
+~450 launches at ~1.4 us. With the patch the mixer goes 23 -> 17.4 us and the Q6_K down 31.9 -> 22.5 us.
+Not kept: `G9_PCHUNK` 1024/3072/4096 (changes the greedy text after long prompts; 2048 is fastest anyway), MTP gap 3/5
+and draft vocab 98304 (noise), draft vocab 0 (-3 %), `G9_SPEC_ADAPT=1` (-7 to -12 %), HIP/CLR launch env
+(`HIP_FORCE_DEV_KERNARG`, `ROC_SKIP_KERNEL_ARG_COPY`, `AMD_DIRECT_DISPATCH`: no change; the MI50's 16 GB BAR keeps
+kernel arguments in host memory), `G9_HC_FN=2`, `G9_HC_UH=4`, `G9_ROUTER_B=0` (noise).
 
 ### Ruby 2.2.2 with its fast kernels (2026-12-24)
 

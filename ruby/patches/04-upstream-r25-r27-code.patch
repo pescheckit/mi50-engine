@@ -1,0 +1,2403 @@
+Three open Ruby PRs by aberthondeleo, ported onto v2.2.2 (after patches 02 and 03). Each is off unless its switch is
+set; all three claim bit-identical output, and our seeds.py / code.py / long-prompt greedy hashes match production.
+  - G9_R25_ASM=1   PR #69 (own commit, qwen4-r19...qwen4-r25): Q6_K expert down projection in generated assembly.
+  - G9_R27_HC=1    PR #66: HC mixer rewritten for 1 to 3 columns; needs G9_R6_HC=1. Host hunk adapted to 2.2.2's
+                   rs_ checks; also adds PR #66's split_ == 0 check to the R6 2/3-column path.
+  - G9_R23_CODE=1  PR #65: a stub in front of each kernel loads its code into L2 with wide reads.
+                   (G9_R23_KARG, the other half of #65, fails to allocate its VRAM window here: GEM create EINVAL.)
+docs/env.md hunks dropped; the new sources are added to CMakeLists.txt; launch_vram.cpp links libhsa-runtime64.
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 46a1f54..72cd44b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -54,7 +54,7 @@ add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
+ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
+ 
+ # ---- our library ----
+-set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
++set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/launch_vram.cpp)
+ foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/mv.hip src/kernels/gemm.hip src/core/model.cpp
+           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
+           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip)
+@@ -63,6 +63,7 @@ foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dg
+     endif()
+ endforeach()
+ list(APPEND G9_SOURCES src/kernels/mv_r19.hip)
++list(APPEND G9_SOURCES src/models/qwen4-35b-a3b/qwen4_r25.hip src/models/qwen4-35b-a3b/qwen4_r27.hip)
+ list(APPEND G9_SOURCES src/kernels/mv_r22.hip)
+ list(APPEND G9_SOURCES src/kernels/mv_qgrid.hip)
+ list(APPEND G9_SOURCES src/kernels/mv_tail4.hip)
+@@ -85,7 +86,8 @@ set_source_files_properties(src/kernels/mv_tail4.hip PROPERTIES COMPILE_OPTIONS
+ find_package(hip REQUIRED)
+ find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)
+ target_link_libraries(g9core PRIVATE vendor::hash)
+-target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX)
++find_library(G9_HSA_RUNTIME hsa-runtime64 HINTS ${hip_LIB_INSTALL_DIR} REQUIRED)
++target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX ${G9_HSA_RUNTIME} ${CMAKE_DL_LIBS})
+ 
+ # text side (tokenizer, templates, sampler) needs llama-common
+ add_library(g9text STATIC src/text/text.cpp src/text/vision.cpp src/text/video.cpp src/text/glimmer_chat.cpp src/text/glimmer_vision.cpp)
+diff --git a/src/core/device.hip b/src/core/device.hip
+index 2f98085..d806f76 100644
+--- a/src/core/device.hip
++++ b/src/core/device.hip
+@@ -2,7 +2,12 @@
+ 
+ namespace g9 {
+ 
++int launch_vram_on();   // launch_vram.cpp
++
+ size_t device_free_bytes() {
++    static const int on = launch_vram_on();   // every model asks for free memory first; this call also keeps launch_vram.cpp in the link
++    static const int logged = on ? fprintf(stderr, "launches: %s%s%s\n", on & 1 ? "arguments in VRAM (G9_R23_KARG=1)" : "", on == 3 ? ", " : "", on & 2 ? "code prefetch (G9_R23_CODE=1)" : "") : 0;
++    (void) logged;
+     size_t f = 0, t = 0;
+     G9_CK(hipMemGetInfo(&f, &t));
+     return f;
+diff --git a/src/core/launch_vram.cpp b/src/core/launch_vram.cpp
+new file mode 100644
+index 0000000..61216d6
+--- /dev/null
++++ b/src/core/launch_vram.cpp
+@@ -0,0 +1,194 @@
++// R23: make a launch cheaper on a card whose PCIe window covers only part of its VRAM (MI50: 16 of 32 GB).
++//
++// 1. Arguments. HIP keeps kernel arguments in host memory there (HIP_FORCE_DEV_KERNARG needs a full window), so the first scalar load of
++//    every launch crosses PCIe (~0.7 us). Here a CPU-visible, GPU-uncached VRAM buffer (amdgpu GEM) is mapped by both sides. Just before
++//    the doorbell each packet's argument block is copied into it, the host data path is flushed, and the packet points at the copy.
++// 2. Code. Instructions are fetched one 64-byte line at a time. The weights streamed by the previous launches push code out of L2, and
++//    each missing line then costs an HBM access. Every kernel gets a short stub that runs first: one wave loads the kernel's code as data,
++//    64 lines per instruction, then jumps to it.
++//
++// The HSA entry points below are found before libhsa-runtime64's own ones (they live in the executable, or in a preloaded library).
++// G9_R23_KARG=1 and G9_R23_CODE=1 turn the parts on. If anything fails during set-up, HIP is left as it is. x86-64, gfx906 only.
++#include <hsa/hsa.h>
++#include <hsa/hsa_ext_amd.h>
++#include <drm/amdgpu_drm.h>
++#include <drm/drm.h>
++#include <dlfcn.h>
++#include <fcntl.h>
++#include <emmintrin.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
++namespace {
++constexpr uint32_t SLOT = 512;                       // argument slot
++constexpr uint32_t STUB = 256, KD = 192, PAGE = 4096;   // stub slot: code, then its kernel descriptor
++int env(const char * n, int d) { const char * v = getenv(n); return v ? atoi(v) : d; }
++const bool want_karg = env("G9_R23_KARG", 0) == 1, want_code = env("G9_R23_CODE", 0) == 1, on = want_karg || want_code, stats = env("G9_R23_STATS", 0) == 1;
++struct Kernel { uint32_t args = 0, size = 0; uint64_t entry = 0, stub = 0, owner = 0; };
++struct Queue { hsa_queue_t * q; uint64_t bell, next, slots; char * cpu, * gpu; bool tried; uint64_t * filled; };   // q null: free; its window waits for the next queue of that size
++Queue queues[16]{}; std::atomic<int> n_queues{0}; std::mutex mu;
++std::unordered_map<uint64_t, Kernel> & kernels() { static auto * m = new std::unordered_map<uint64_t, Kernel>; return *m; }   // never destroyed: HIP still launches from late destructors
++hsa_agent_t gpu{}; hsa_amd_hdp_flush_t hdp{}; int render = -1;
++char * pool = nullptr; size_t pool_size = 0, pool_used = 0; long n_all = 0, n_vram = 0, n_stub = 0;
++
++template <class F> F real(const char * n) { return (F) dlsym(RTLD_NEXT, n); }
++void report() { if (stats) fprintf(stderr, "r23: %ld launches, %ld with arguments in VRAM, %ld with their code prefetched\n", n_all, n_vram, n_stub); }
++bool fail(const char * w) { fprintf(stderr, "r23: %s failed, launch arguments stay in host memory\n", w); return false; }
++
++bool window(Queue & q) {
++    if (q.cpu) return true;   // kept from a destroyed queue
++    q.tried = true; q.slots = 2ull * q.q->size; const size_t bytes = q.slots * SLOT;   // a slot is reused two queue lengths later: its launch is long done
++    if (!hdp.HDP_MEM_FLUSH_CNTL && (hsa_agent_get_info(gpu, (hsa_agent_info_t) HSA_AMD_AGENT_INFO_HDP_FLUSH, &hdp) || !hdp.HDP_MEM_FLUSH_CNTL)) return fail("HDP flush register");
++    if (render < 0) {
++        uint32_t bdf = 0, dom = 0; hsa_agent_get_info(gpu, (hsa_agent_info_t) HSA_AMD_AGENT_INFO_BDFID, &bdf); hsa_agent_get_info(gpu, (hsa_agent_info_t) HSA_AMD_AGENT_INFO_DOMAIN, &dom);
++        char want[32], p[64], l[256]; snprintf(want, sizeof want, "%04x:%02x:%02x.%u", dom, bdf >> 8 & 255, bdf >> 3 & 31, bdf & 7);
++        for (int i = 128; i < 192 && render < 0; ++i) {   // the render node of this very card
++            snprintf(p, sizeof p, "/sys/class/drm/renderD%d/device", i); const ssize_t n = readlink(p, l, sizeof l - 1); if (n <= 0) continue; l[n] = 0;
++            if (const char * b = strrchr(l, '/'); b && !strcmp(b + 1, want)) { snprintf(p, sizeof p, "/dev/dri/renderD%d", i); render = open(p, O_RDWR | O_CLOEXEC); break; }
++        }
++        if (render < 0) return fail("opening the render node");
++    }
++    drm_amdgpu_gem_create c{}; c.in.bo_size = bytes; c.in.alignment = 2 << 20; c.in.domains = AMDGPU_GEM_DOMAIN_VRAM; c.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED | AMDGPU_GEM_CREATE_COHERENT;
++    if (ioctl(render, DRM_IOCTL_AMDGPU_GEM_CREATE, &c)) return fail("allocating the window");
++    drm_amdgpu_gem_mmap m{}; m.in.handle = c.out.handle; drm_prime_handle ph{}; ph.handle = c.out.handle; ph.flags = DRM_CLOEXEC | DRM_RDWR; ph.fd = -1;
++    void * cpu = ioctl(render, DRM_IOCTL_AMDGPU_GEM_MMAP, &m) ? MAP_FAILED : mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, render, m.out.addr_ptr);
++    const bool shared = cpu != MAP_FAILED && !ioctl(render, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph);
++    drm_gem_close h{}; h.handle = c.out.handle; ioctl(render, DRM_IOCTL_GEM_CLOSE, &h);   // the two mappings keep the buffer
++    size_t sz = 0; void * g = nullptr; const bool mapped = shared && !hsa_amd_interop_map_buffer(1, &gpu, ph.fd, 0, &sz, &g, nullptr, nullptr) && g;
++    if (ph.fd >= 0) close(ph.fd);
++    if (!mapped || sz < bytes || (uintptr_t) g % SLOT) { if (mapped) hsa_amd_interop_unmap_buffer(g); if (cpu != MAP_FAILED) munmap(cpu, bytes); return fail("mapping the window"); }
++    q.gpu = (char *) g; q.cpu = (char *) cpu; return true;
++}
++
++// ---- stubs
++hsa_status_t vram_pool(hsa_amd_memory_pool_t p, void * d) {
++    hsa_amd_segment_t g; uint32_t f = 0; hsa_amd_memory_pool_get_info(p, HSA_AMD_MEMORY_POOL_INFO_SEGMENT, &g); hsa_amd_memory_pool_get_info(p, HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, &f);
++    if (g != HSA_AMD_SEGMENT_GLOBAL || !(f & HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED)) return HSA_STATUS_SUCCESS;
++    *(hsa_amd_memory_pool_t *) d = p; return HSA_STATUS_INFO_BREAK;
++}
++// kd: the kernel's descriptor. Fills one STUB-byte slot (code first, descriptor at KD). False: the kernel keeps its own entry.
++bool make_stub(const uint32_t * kd, const Kernel & k, uint32_t * w) {
++    const uint32_t rsrc1 = kd[12], rsrc2 = kd[13], size = k.size, n = ((rsrc1 & 63) + 1) * 4, sgprs = 16 * (1 + (rsrc1 >> 7 & 7)), user = rsrc2 >> 1 & 31;
++    const uint32_t ids = __builtin_popcount(rsrc2 >> 7 & 7), live = user + ids + (rsrc2 >> 10 & 1) + (rsrc2 & 1);
++    if (size < 256 || n < 8 || !ids || live + 2 > sgprs) return false;   // vcc is the last two scalar registers: they must not hold an input
++    const uint32_t a = n - 2, v = n - 1, chunks = std::min((size + PAGE - 1) / PAGE, 64u);   // v0..v2 are inputs, the last two registers are not
++    uint32_t p = 0; auto o = [&](uint32_t x) { w[p++] = x; }; auto inl = [](uint32_t x) { return 128 + x; };   // inline constant 0..64
++    constexpr uint32_t M0 = 124;
++    auto enter = [&] { o(0xBEEA00FF); o((uint32_t) k.entry); o(0xBEEB00FF); o((uint32_t) (k.entry >> 32)); o(0xBE801D6A); };   // vcc = entry; s_setpc vcc
++    o(0x7ED40500); o(0xBF07806A); o(0xBF840005);                                     // vcc_lo = first lane's v0; s_cmp_lg vcc_lo, 0; s_cbranch_scc0 +5: first wave of the group
++    const uint32_t out = p; enter();                                                 // every other wave leaves within the first 64 bytes
++    o(0xBEFC0000 | user);                                                            // m0 = x + y + z of the group
++    for (uint32_t i = 1; i < ids; ++i) o(0x80000000 | M0 << 16 | (user + i) << 8 | M0);
++    o(0xBF080000 | inl(chunks - 1) << 8 | M0); o(0xBF850000 | ((out - p - 1) & 0xffff));   // groups 0..chunks-1 fetch 4 KB each
++    const uint32_t start = size < PAGE ? 0 : size - PAGE;
++    o(0x8E7C8C7C); o(0x83FCFF7C); o(start); o(0x806AFF7C); o((uint32_t) k.entry); o(0x826BFF80); o((uint32_t) (k.entry >> 32));   // vcc = entry + min(m0 << 12, start)
++    o(0xD28C0000 | a); o(0x000100C1); o(0xD28D0000 | a); o(0x000200C1 | (256 + a) << 9); o(0x24000000 | a << 17 | a << 9 | inl(6));   // v[a] = lane * 64
++    if (size < PAGE) { o(0x1C0000FF | a << 17 | a << 9); o((size - 4) & ~63u); }     // stay inside a short kernel
++    o(0xDC508000); o(0x006A0000 | v << 24 | a); o(0xBF8C0F70);                       // global_load_dword v[v], v[a], vcc; s_waitcnt vmcnt(0)
++    enter();
++    if (p * 4 > KD) return false;
++    memcpy(w + KD / 4, kd, 64); const int64_t back = -(int64_t) KD; memcpy(w + KD / 4 + 4, &back, 8);
++    return true;
++}
++struct Found { std::vector<uint64_t> kd; };
++hsa_status_t collect(hsa_executable_t e, hsa_agent_t, hsa_executable_symbol_t y, void * d) {
++    hsa_symbol_kind_t kind; uint64_t kd = 0; if (hsa_executable_symbol_get_info(y, HSA_EXECUTABLE_SYMBOL_INFO_TYPE, &kind) || kind != HSA_SYMBOL_KIND_KERNEL) return HSA_STATUS_SUCCESS;
++    uint32_t n = 0; if (hsa_executable_symbol_get_info(y, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &kd) || hsa_executable_symbol_get_info(y, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_KERNARG_SEGMENT_SIZE, &n)) return HSA_STATUS_SUCCESS;
++    Kernel & k = kernels()[kd]; k = {}; k.owner = e.handle; k.args = n; ((Found *) d)->kd.push_back(kd); return HSA_STATUS_SUCCESS;
++}
++hsa_status_t first_gpu(hsa_agent_t a, void * d) {
++    hsa_device_type_t t; char nm[64] = {}; if (hsa_agent_get_info(a, HSA_AGENT_INFO_DEVICE, &t) || t != HSA_DEVICE_TYPE_GPU || hsa_agent_get_info(a, HSA_AGENT_INFO_NAME, nm) || strcmp(nm, "gfx906")) return HSA_STATUS_SUCCESS;
++    *(hsa_agent_t *) d = a; return HSA_STATUS_INFO_BREAK;
++}
++bool target() { if (!gpu.handle) hsa_iterate_agents(first_gpu, &gpu); return gpu.handle; }   // one card: the first gfx906
++void loaded(hsa_executable_t e) {
++    std::lock_guard<std::mutex> g(mu); if (!target()) return;
++    Found f; hsa_executable_iterate_agent_symbols(e, gpu, collect, &f); if (f.kd.size() < 2 || !want_code) return;
++    const uint64_t lo = *std::min_element(f.kd.begin(), f.kd.end()), hi = *std::max_element(f.kd.begin(), f.kd.end()) + 64;
++    hsa_amd_pointer_info_t pi{}; pi.size = sizeof pi; if (hsa_amd_pointer_info((void *) lo, &pi, nullptr, nullptr, nullptr)) return;
++    const uint64_t base = (uint64_t) pi.agentBaseAddress, end = base + pi.sizeInBytes; if (!base || base > lo || hi > end || hi - lo > (64u << 20)) return;   // one allocation
++    std::vector<uint32_t> kd((hi - lo) / 4); if (hsa_memory_copy(kd.data(), (void *) lo, hi - lo)) return;
++    std::vector<uint64_t> at; std::vector<uint64_t> entry;
++    for (uint64_t d : f.kd) { int64_t delta; memcpy(&delta, &kd[(d - lo) / 4 + 4], 8); const uint64_t x = d + delta; if (x < base || x >= end || x % 256) return; entry.push_back(x); }
++    at = entry; std::sort(at.begin(), at.end());
++    const size_t need = f.kd.size() * STUB; if (pool_used + need > pool_size) {
++        hsa_amd_memory_pool_t p{}; hsa_amd_agent_iterate_memory_pools(gpu, vram_pool, &p); pool_size = (std::max<size_t>(need, 2 << 20) + 0x1fffff) & ~0x1fffffull; pool_used = 0;
++        if (!p.handle || hsa_amd_memory_pool_allocate(p, pool_size, HSA_AMD_MEMORY_POOL_EXECUTABLE_FLAG, (void **) &pool)) { pool_size = 0; return; }
++    }
++    std::vector<uint32_t> w(need / 4); std::vector<std::pair<uint64_t, uint64_t>> made;
++    for (size_t i = 0; i < f.kd.size(); ++i) {
++        const auto nx = std::upper_bound(at.begin(), at.end(), entry[i]); if (nx == at.end() || *nx - entry[i] > (1u << 20)) continue;   // the last kernel's size is unknown
++        Kernel & k = kernels()[f.kd[i]]; k.entry = entry[i]; k.size = *nx - entry[i];   // up to the next kernel, at most 255 bytes of padding too many
++        if (make_stub(&kd[(f.kd[i] - lo) / 4], k, &w[made.size() * STUB / 4])) made.push_back({f.kd[i], (uint64_t) pool + pool_used + made.size() * STUB});
++    }
++    if (made.empty() || hsa_memory_copy(pool + pool_used, w.data(), made.size() * STUB)) return;
++    for (auto & m : made) kernels()[m.first].stub = m.second;
++    pool_used += made.size() * STUB;
++}
++
++const Kernel * known(const hsa_kernel_dispatch_packet_t * p) { auto it = kernels().find(p->kernel_object); return it == kernels().end() ? nullptr : &it->second; }
++void doorbell(hsa_signal_t s, int64_t v) {
++    for (int i = 0; i < n_queues; ++i) if (__atomic_load_n(&queues[i].bell, __ATOMIC_RELAXED) == s.handle) {
++        std::lock_guard<std::mutex> g(mu); Queue & q = queues[i]; if (!q.q) return; const uint64_t from = q.next; bool any = false;
++        auto each = [&](auto f) {
++            for (uint64_t at = from; (int64_t) at <= v; ++at) {
++                auto * p = (hsa_kernel_dispatch_packet_t *) q.q->base_address + (at & (q.q->size - 1));
++                if ((__atomic_load_n(&p->header, __ATOMIC_ACQUIRE) & 255) == HSA_PACKET_TYPE_KERNEL_DISPATCH) if (const Kernel * k = known(p)) f(p, *k, at);
++            }
++        };
++        auto fits = [&](const hsa_kernel_dispatch_packet_t * p, const Kernel & k) { return want_karg && p->kernarg_address && (uintptr_t) p->kernarg_address % 16 == 0 && k.args && k.args <= SLOT; };
++        if (want_karg && !q.tried) window(q);
++        // Two passes. Another thread can publish a packet between them, so only the packets copied by the first are redirected by the second.
++        if (q.cpu && !q.filled && !(q.filled = (uint64_t *) calloc(q.slots, 8))) q.cpu = nullptr;   // never freed: HIP still launches from late destructors
++        if (q.cpu) each([&](hsa_kernel_dispatch_packet_t * p, const Kernel & k, uint64_t at) {
++            if (!fits(p, k)) return;
++            q.filled[at % q.slots] = at + 1; __m128i * d = (__m128i *) (q.cpu + at % q.slots * SLOT); const __m128i * a = (const __m128i *) p->kernarg_address; any = true;
++            for (uint32_t n = 0; n < (k.args + 15) / 16; ++n) _mm_stream_si128(d + n, _mm_loadu_si128(a + n));
++        });
++        if (any) { _mm_sfence(); *(volatile uint32_t *) hdp.HDP_MEM_FLUSH_CNTL = 1; (void) *(volatile uint32_t *) hdp.HDP_MEM_FLUSH_CNTL; }   // read back: the copies are in VRAM from here on
++        each([&](hsa_kernel_dispatch_packet_t * p, const Kernel & k, uint64_t at) {
++            ++n_all; if (q.cpu && q.filled[at % q.slots] == at + 1) { p->kernarg_address = q.gpu + at % q.slots * SLOT; ++n_vram; }
++            if (k.stub) { p->kernel_object = k.stub + KD; ++n_stub; }
++        });
++        if ((int64_t) q.next <= v) q.next = v + 1;
++        return;
++    }
++}
++} // namespace
++namespace g9 { int launch_vram_on() { return want_karg | want_code << 1; } }   // called at start-up: keeps this file in the link
++
++#define G9_HSA extern "C" __attribute__((visibility("default")))
++G9_HSA hsa_status_t hsa_queue_create(hsa_agent_t a, uint32_t size, hsa_queue_type32_t t, void (*cb)(hsa_status_t, hsa_queue_t *, void *), void * d, uint32_t ps, uint32_t gs, hsa_queue_t ** q) {
++    static const auto f = real<decltype(&hsa_queue_create)>("hsa_queue_create"); const hsa_status_t r = f(a, size, t, cb, d, ps, gs, q);
++    if (on && r == HSA_STATUS_SUCCESS) {
++        std::lock_guard<std::mutex> g(mu); if (!target() || gpu.handle != a.handle) return r;
++        int at = -1; for (int i = 0; i < 16; ++i) if (!queues[i].q && (!queues[i].cpu || queues[i].slots == 2ull * (*q)->size)) { at = i; break; }
++        if (at < 0) return r;   // more than 16 queues: the others keep HIP's own path
++        Queue & x = queues[at]; x.q = *q; x.next = 0; if (x.filled) memset(x.filled, 0, x.slots * 8); __atomic_store_n(&x.bell, (*q)->doorbell_signal.handle, __ATOMIC_RELAXED); if (at >= n_queues) n_queues = at + 1;
++        static const int once = atexit(report); (void) once;
++    }
++    return r;
++}
++G9_HSA hsa_status_t hsa_queue_destroy(hsa_queue_t * q) {
++    static const auto f = real<decltype(&hsa_queue_destroy)>("hsa_queue_destroy");   // forget it first: a new queue may get the same address
++    if (on) { std::lock_guard<std::mutex> g(mu); for (Queue & x : queues) if (x.q == q) { x.q = nullptr; __atomic_store_n(&x.bell, 0, __ATOMIC_RELAXED); } }
++    return f(q);
++}
++G9_HSA hsa_status_t hsa_executable_destroy(hsa_executable_t e) {
++    static const auto f = real<decltype(&hsa_executable_destroy)>("hsa_executable_destroy");
++    if (on) { std::lock_guard<std::mutex> g(mu); for (auto i = kernels().begin(); i != kernels().end();) if (i->second.owner == e.handle) i = kernels().erase(i); else ++i; }
++    return f(e);
++}
++G9_HSA hsa_status_t hsa_executable_freeze(hsa_executable_t e, const char * o) {
++    static const auto f = real<decltype(&hsa_executable_freeze)>("hsa_executable_freeze"); const hsa_status_t r = f(e, o); if (on && r == HSA_STATUS_SUCCESS) loaded(e); return r;
++}
++G9_HSA void hsa_signal_store_screlease(hsa_signal_t s, hsa_signal_value_t v) { static const auto f = real<decltype(&hsa_signal_store_screlease)>("hsa_signal_store_screlease"); if (on) doorbell(s, v); f(s, v); }
++G9_HSA void hsa_signal_store_relaxed(hsa_signal_t s, hsa_signal_value_t v) { static const auto f = real<decltype(&hsa_signal_store_relaxed)>("hsa_signal_store_relaxed"); if (on) doorbell(s, v); f(s, v); }
+diff --git a/src/models/qwen4-35b-a3b/gen_r25.py b/src/models/qwen4-35b-a3b/gen_r25.py
+new file mode 100644
+index 0000000..3f63a78
+--- /dev/null
++++ b/src/models/qwen4-35b-a3b/gen_r25.py
+@@ -0,0 +1,254 @@
++#!/usr/bin/env python3
++"""Regenerate the gfx906 R11 readers. Run in the source tree, no HIP tools needed."""
++from pathlib import Path
++
++TARGET = Path("src/models/qwen4-35b-a3b/qwen4_r25.hip")
++
++
++def vr(i, n=4):
++    return f"v[{i}:{i+n-1}]"
++
++
++def off(n):
++    assert -4096 <= n <= 4095
++    return f" offset:{n}" if n else ""
++
++
++def inline(lines, inputs, nv, ns, outputs='[a]"=&v"(a)', vcc=False):
++    """Clang owns every operand, including early-clobber outputs. Never name s32/s33."""
++    clobber = ["memory", "scc"] + (["vcc"] if vcc else [])
++    clobber += [f"s{i}" for i in range(36, ns)]
++    clobber += [f"v{i}" for i in range(nv)]
++    return ("    asm volatile(\n" + "".join(f'        "{line}\\n"\n' for line in lines)
++            + f'        : {outputs}\n        : {inputs}\n        : '
++            + ", ".join(f'"{c}"' for c in clobber) + ");")
++
++
++def q8(count, step):
++    """Shared rank. Two Q8_0 banks, scalar activations, four ordered FMAs per block."""
++    assert count % 2 == 0
++    o = ["v_lshlrev_b32_e32 v36, 4, %[lane]", "v_lshlrev_b32_e32 v37, 2, %[lane]",
++         "v_add_u32_e32 v37, 4096, v37", "v_mov_b32_e32 %[a], 0",
++         "s_mov_b32 s54, 0", "s_mov_b32 s56, 0"]
++
++    def load(b):
++        o.extend(["v_add_u32_e32 v38, s56, v36", "v_add_u32_e32 v39, s56, v37"])
++        for j in range(4):
++            o.append(f"global_load_dwordx4 {vr(b+4*j)}, v38, %[p]{off(1024*j)}")
++        o.append(f"global_load_dword v{b+16}, v39, %[p]")
++
++    load(0)
++    o.append("1:")
++    for b in (0, 17):
++        o.extend(["s_add_u32 s55, s54, 64", "s_load_dwordx16 s[36:51], %[y], s54",
++                  "s_load_dwordx2 s[52:53], %[y], s55", f"s_add_u32 s54, s54, {72*step}",
++                  f"s_add_u32 s56, s56, {4352*step}"])
++        if b:
++            o.extend([f"s_cmp_lt_u32 s56, {count*step*4352}", "s_cbranch_scc0 2f"])
++        load(17-b)
++        if b:
++            o.extend(["s_branch 3f", "2:", "s_waitcnt vmcnt(0)", "3:"])
++        # Align in place, preserving the high fp16 scale in word 8.
++        o.extend(["s_waitcnt vmcnt(9)", f"v_cvt_f32_f16_e32 v34, v{b}"])
++        for j in range(8):
++            if j in (3, 7):
++                o.append(f"s_waitcnt vmcnt({8 if j == 3 else 7})")
++            o.append(f"v_alignbyte_b32 v{b+j}, v{b+j+1}, v{b+j}, 2")
++        o.append("s_waitcnt lgkmcnt(0)")
++        for h in range(2):
++            if h:
++                o.extend([f"v_lshrrev_b32_e32 v34, 16, v{b+8}", "v_cvt_f32_f16_e32 v34, v34"])
++            o.append(f"v_cvt_f32_f16_e32 v35, s{36+9*h}")
++            x, y = b+9*h, 37+9*h
++            for j in (0, 1):
++                for i in range(0, 8, 2):
++                    if h and i+j == 7:
++                        o.append("s_waitcnt vmcnt(5)")
++                    # B begins at word 9. Wait before the FIRST access to 12..15.
++                    if h and i == 4 and j == 0:
++                        o.append("s_waitcnt vmcnt(6)")
++                    add = f"v{x+i}" if j else "0"
++                    o.append(f"v_dot4_i32_i8 v{x+i}, v{x+i+j}, s{y+i+j}, {add}")
++                if not j:
++                    o.append("v_mul_f32_e32 v34, v34, v35")
++            for i in range(0, 8, 2):
++                o.append(f"v_cvt_f32_i32_e32 v{x+i}, v{x+i}")
++            for i in range(0, 8, 2):
++                o.append(f"v_fmac_f32_e32 %[a], v34, v{x+i}")
++    o.extend([f"s_cmp_lt_u32 s56, {count*step*4352}", "s_cbranch_scc1 1b"])
++    return inline(o, '[lane]"v"(lane), [p]"s"(p), [y]"s"(y)', 40, 57)
++
++
++class Window:
++    """Issue a quad as soon as its slot is free. Track outstanding GLOBALs in issue order."""
++    def __init__(self, lines, order, slots):
++        self.o, self.order = lines, list(order)
++        self.free = list(slots)
++        self.reg, self.pending = {}, []
++
++    def issue(self):
++        while self.order and (self.free or self.order[0] == 26):
++            q = self.order.pop(0)
++            assert q not in self.reg
++            self.pending.append(q)
++            if q == 26:  # single word 104 in its own 256-byte plane
++                self.reg[q] = 39
++                self.o += ["v_lshlrev_b32_e32 v37, 2, %[lane]", "v_add_u32_e32 v37, 26624, v37",
++                           "global_load_dword v39, v37, %[p]"]
++            else:
++                r = self.reg[q] = self.free.pop(0)
++                addr = 36
++                if q >= 4:
++                    self.o.append(f"v_add_u32_e32 v37, {4096*(q//4)}, v36")
++                    addr = 37
++                self.o.append(f"global_load_dwordx4 {vr(r)}, v{addr}, %[p]{off((q%4)*1024)}")
++
++    def get(self, *words):
++        qs = [w//4 for w in words]
++        n = max((self.pending.index(q)+1 for q in qs if q in self.pending), default=0)
++        if n:
++            del self.pending[:n]
++            self.o.append(f"s_waitcnt vmcnt({len(self.pending)})")
++        return [f"v{self.reg[q]+w%4}" for q, w in zip(qs, words)]
++
++    def release(self, q):
++        assert q not in self.pending
++        r = self.reg.pop(q)
++        if q != 26:
++            self.free.append(r)
++
++
++def q6():
++    # LDS within one wave: 32 x int4, 32 corrections, 32 duplicated ds words.
++    # A half starts at 16*lane + 4*(lane/2) + 4. Both GLOBALs precede all weights.
++    o = ["v_lshlrev_b32_e32 v36, 4, %[lane]", "v_lshrrev_b32_e32 v33, 1, %[lane]",
++         "v_lshl_add_u32 v34, v33, 2, v36", "v_mul_lo_u32 v33, v33, 36",
++         "v_cmp_gt_u32_e32 vcc, 32, %[lane]", "s_and_saveexec_b64 s[40:41], vcc",
++         "global_load_dwordx4 v[20:23], v34, %[y] offset:4", "global_load_dword v25, v33, %[y]",
++         "s_or_b64 exec, exec, s[40:41]"]
++    # q13 = d0|d1 and the first three codes of block 1. q25 also contains code 100.
++    win = Window(o, [0, 12, *range(1, 12), 13, 25, 26, *range(14, 25)], range(0, 20, 4))
++    win.issue()
++    o += ["s_mov_b32 s38, 0x0c0c0c0c", "s_mov_b32 s39, 0x30303030",
++          "s_mov_b32 s42, 0xe0e0e0e0", "v_mov_b32_e32 v35, 0",
++          "v_add_u32_e32 v32, %[lds], v36", "v_lshl_add_u32 v33, %[lane], 2, %[lds]",
++          "v_cmp_gt_u32_e32 vcc, 32, %[lane]", "s_and_saveexec_b64 s[40:41], vcc",
++          f"s_waitcnt vmcnt({len(win.pending)})",
++          "v_dot4_i32_i8 v24, s42, v20, 0", "ds_write_b64 v32, v[20:21]",
++          "v_dot4_i32_i8 v24, s42, v21, v24", "ds_write_b64 v32, v[22:23] offset:8",
++          "v_dot4_i32_i8 v24, s42, v22, v24", "v_dot4_i32_i8 v24, s42, v23, v24",
++          "ds_write2_b32 v33, v24, v25 offset0:128 offset1:160",
++          "s_or_b64 exec, exec, s[40:41]", "s_waitcnt lgkmcnt(0)"]
++
++    def read(i):
++        b = 20 + 6*(i%2)
++        o.extend([f"ds_read_b128 {vr(b)}, %[lds]{off(16*i)}",
++                  f"ds_read2_b32 {vr(b+4,2)}, %[lds] offset0:{128+i} offset1:{160+i}"])
++
++    read(0)
++    read(1)
++    for i in range(32):
++        h, j = divmod(i, 16)
++        b = 20 + 6*(i%2)
++        w = 53*h + j*3
++        x, y, z = win.get(w, w+1, w+2)
++        dot = f"v{b+4}"
++        o += [f"v_lshrrev_b32_e32 v32, 6, {x}", f"v_and_b32_e32 v33, 0x3f3f3f3f, {x}",
++              "v_and_b32_e32 v32, 0x03030303, v32", f"v_lshrrev_b32_e32 v34, 4, {y}",
++              f"s_waitcnt lgkmcnt({2 if i < 31 else 0})",
++              f"v_dot4_i32_i8 {dot}, v33, v{b}, {dot}", "v_and_or_b32 v32, v34, s38, v32",
++              f"v_and_b32_e32 v33, 0x3f3f3f3f, {y}", f"v_lshrrev_b32_e32 v34, 2, {z}",
++              f"v_dot4_i32_i8 {dot}, v33, v{b+1}, {dot}", "v_and_or_b32 v32, v34, s39, v32",
++              f"v_and_b32_e32 v33, 0x3f3f3f3f, {z}", f"v_dot4_i32_i8 {dot}, v33, v{b+2}, {dot}"]
++        sc, = win.get(53*h + 48 + j//4)
++        o.append(f"v_bfe_i32 v34, {sc}, {8*(j%4)}, 8" if j%4 != 3 else f"v_ashrrev_i32_e32 v34, 24, {sc}")
++        o.append(f"v_dot4_i32_i8 {dot}, v32, v{b+3}, {dot}")
++        if i == 15:
++            d, = win.get(52)
++            o.append(f"v_mov_b32_e32 v38, {d}")
++        # Free only fully consumed quad slots. The last quad spans codes AND scales.
++        for q in range(w//4, (w+2)//4+1):
++            if q*4+3 <= w+2 and q != 25:
++                win.release(q)
++        if i == 15:
++            win.release(12)
++        win.issue()
++        o += [f"v_mul_lo_u32 {dot}, {dot}, v34", f"v_cvt_f32_i32_e32 {dot}, {dot}",
++              f"v_fma_mix_f32 v35, v{b+5}, {dot}, v35 op_sel_hi:[1,0,0]"]
++        if i+2 < 32:
++            read(i+2)
++        if i == 15:
++            o += ["v_fma_mix_f32 %[a], v35, v38, 0 op_sel_hi:[0,1,0]", "v_mov_b32_e32 v35, 0"]
++    o.append("v_fma_mix_f32 %[a], v35, v38, %[a] op_sel:[0,1,0] op_sel_hi:[0,1,0]")
++    assert not win.pending and not win.order and set(win.reg) == {25, 26}
++    return inline(o, '[lane]"v"(lane), [lds]"v"(lds), [p]"s"(p), [y]"s"(y)', 40, 43, vcc=True)
++
++
++HEADER = '''// Generated by gen_r25.py. gfx906, wave64, R11 packed experts only.
++#include "r19.h"
++#include <hip/hip_fp16.h>
++#include <cmath>
++
++namespace g9 {
++struct block_q8_1 { __half2 ds; int8_t qs[32]; };
++static_assert(sizeof(block_q8_1) == 36 && Q8_BYTES == 36 && QK8 == 32);
++
++// On gfx906 the low 32 bits of an LDS pointer are its byte offset.
++// Each wave owns all 192 words until it publishes its partial sum.
++static __device__ __forceinline__ float r25_q6(const uint8_t * p, const block_q8_1 * y,
++        unsigned lane, unsigned lds) {
++    float a;
++@Q6@
++    return a;
++}
++'''
++
++DOWN = '''
++static __device__ __forceinline__ float r25_shared_down(const uint8_t * p, const block_q8_1 * y, unsigned lane) {
++    float a;
++@Q8@
++    return a;
++}
++
++__global__ void __launch_bounds__(576) __attribute__((amdgpu_num_vgpr(48)))
++k_q4_r25_down(const uint8_t * __restrict__ Wd, size_t mat_bytes, size_t rg_bytes,
++        const int * __restrict__ ids, const float * __restrict__ wts, const float * __restrict__ sg,
++        const block_q8_1 * __restrict__ hq, const uint8_t * __restrict__ Sd, size_t srg_bytes,
++        const block_q8_1 * __restrict__ shq, float * __restrict__ out) {
++    __shared__ __align__(16) float slab[9][192];
++    const unsigned t = blockIdx.x, r = blockIdx.y, lane = threadIdx.x % 64;
++    const unsigned k = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
++    float a;
++    if (k < 8) {
++        const unsigned z = 8*t + k;
++        const int e = __builtin_amdgcn_readfirstlane(ids[z]);
++        const uint8_t * p = Wd + (size_t)e * mat_bytes + r * rg_bytes;
++        a = r25_q6(p, hq + z*16, lane, (unsigned)(uintptr_t)slab[k]);
++    } else {
++        a = r25_shared_down(Sd + r * srg_bytes, shq + t*16, lane);
++    }
++    slab[k][lane] = a;
++    __syncthreads();
++    if (!k) {
++        float s = 0.0f;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) s = fmaf(wts[8*t+j], slab[j][lane], s);
++        out[t*2048 + r*64 + lane] = fmaf(slab[8][lane], sg[t], s);
++    }
++}
++
++void q4_r25_down(int nt, const DevMat & Wd, const DevMat & Sd, const int * ids, const float * wts,
++        const float * sg, const block_q8_1 * hq, const block_q8_1 * shq, float * out, hipStream_t st) {
++    k_q4_r25_down<<<dim3(nt, 32), 576, 0, st>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg, hq,
++                                                Sd.mat(0), Sd.L.rg_bytes, shq, out);
++}
++'''
++
++
++def generate():
++    src = HEADER.replace("@Q6@", q6()) + DOWN.replace("@Q8@", q8(8, 1))
++    return src + '\n} // namespace g9\n'
++
++
++if __name__ == "__main__":
++    TARGET.write_text(generate())
+diff --git a/src/models/qwen4-35b-a3b/gen_r27.py b/src/models/qwen4-35b-a3b/gen_r27.py
+new file mode 100644
+index 0000000..6892fd8
+--- /dev/null
++++ b/src/models/qwen4-35b-a3b/gen_r27.py
+@@ -0,0 +1,92 @@
++#!/usr/bin/env python3
++"""Regenerate the two column-dependent gfx906 schedules next to this file."""
++from pathlib import Path
++
++
++def emit(name, args, lines, outputs, inputs, scratch):
++    # All named inputs/outputs belong to LLVM. Early clobbers include the
++    # accumulators, which must not alias even the very last input.
++    def bindings(params, out):
++        return ',\n          '.join(f'[{k}]"{c}"({val})' for k, val, c in params)
++
++    clobber = ['"memory"'] + [f'"v{i}"' for i in range(scratch)]
++    return (f'static __device__ __forceinline__ void {name}({args}) {{\n'
++            '    asm volatile(\n' + ''.join(f'        "{s}\\n"\n' for s in lines)
++            + '        : ' + bindings(outputs, True) + '\n'
++            + '        : ' + bindings(inputs, False) + '\n'
++            + '        : ' + ', '.join(clobber) + ');\n}\n')
++
++
++def sums(nt):
++    # A *single* asm consumes every corrected R, so even the last column's
++    # global loads and FMAs must precede the first butterfly. Only lane 0
++    # publishes. Its DPP tree is exactly XOR 8/4/2/1 after XOR 32/16.
++    a = [f'%[s{t}]' for t in range(nt)]
++    ins = [(f'x{t}{k}', f'x[{t}][{k}]', 'v') for t in range(nt) for k in range(8)]
++    ins += [('peer', 'peer', 'v')]
++    out = [(f's{t}', f'ss[{t}]', '=&v') for t in range(nt)]
++    o = []
++    # Actual R6 ISA (e.g. isa_r20.s:73865), including which square rounds.
++    for k in [1, 0, *range(2, 8)]:
++        op = 'v_mul_f32_e32' if k == 1 else 'v_fmac_f32_e32'
++        for t, acc in enumerate(a):
++            o.append(f'{op} {acc}, %[x{t}{k}], %[x{t}{k}]')
++    for d in (32, 16):
++        for t, acc in enumerate(a):
++            o.append(f'ds_bpermute_b32 v{t}, %[peer], {acc}' if d == 32
++                     else f'ds_swizzle_b32 v{t}, {acc} offset:0x401f')
++        o.append('s_waitcnt lgkmcnt(0)')
++        for t, acc in enumerate(a):
++            o.append(f'v_add_f32_e32 {acc}, {acc}, v{t}')
++    for d in (8, 4, 2, 1):
++        # GFX9 VALU -> DPP needs two intervening instruction slots.
++        if nt < 3:
++            o.append(f's_nop {2-nt}')
++        for acc in a:
++            o.append(f'v_add_f32_dpp {acc}, {acc}, {acc} row_shl:{d} row_mask:0xf bank_mask:0xf bound_ctrl:1')
++    return emit('r27_sums', f'const float (&x)[{nt}][8], unsigned peer, float (&ss)[{nt}]', o, out, ins, nt)
++
++
++def partials(nt):
++    # Up to 24 partials in flight. One vmcnt per q, not per term.
++    # GLC GLOBAL is the gfx906 lowering of R6's relaxed agent reads. The
++    # caller has already done acquire, workgroup barrier and L1 invalidation.
++    slots = min(12, 24 // nt)
++    addr = slots * nt
++    a = [f'%[a{t}]' for t in range(nt)]
++    o = [f'v_lshlrev_b32_e32 v{addr}, 2, %[tid]']
++    o.extend(f'v_mov_b32_e32 {acc}, 0' for acc in a)
++    # Even if the compiler materializes the base with readfirstlane, leave
++    # five slots before the first VMEM reading it (Vega ISA table 8).
++    if len(o) < 5:
++        o.append(f's_nop {4-len(o)}')
++
++    def issue(q):
++        if q:
++            o.append(f'v_add_u32_e32 v{addr}, {1040*nt}, v{addr}')
++        for t in range(nt):
++            off = f' offset:{1040*t}' if t else ''
++            o.append(f'global_load_dword v{q%slots*nt+t}, v{addr}, %[p]{off} glc')
++
++    for q in range(slots):
++        issue(q)
++    for q in range(12):
++        o.append(f's_waitcnt vmcnt({min(slots-1, 11-q)*nt})')
++        for t, acc in enumerate(a):
++            o.append(f'v_add_f32_e32 {acc}, {acc}, v{q%slots*nt+t}')
++        if q + slots < 12:
++            issue(q + slots)
++    for acc in a:
++        o.append(f'v_mul_f32_e32 {acc}, 0x3e800000, {acc}')
++    out = [(f'a{t}', f'lo[{t}]', '=&v') for t in range(nt)]
++    return emit('r27_partials', f'const float * part, unsigned tid, float (&lo)[{nt}]',
++                o, out, [('p', 'part', 's'), ('tid', 'tid', 'v')], addr + 1)
++
++
++def generate():
++    return ('// Generated by gen_r27.py. gfx906, 64 lanes, 260 rows per column.\n\n'
++            + '\n'.join(f(n) for f in (sums, partials) for n in (1, 2, 3)))
++
++
++if __name__ == '__main__':
++    Path(__file__).with_name('qwen4_r27_asm.inc').write_text(generate())
+diff --git a/src/models/qwen4-35b-a3b/qwen4_dec.inc b/src/models/qwen4-35b-a3b/qwen4_dec.inc
+index d955722..3e19648 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_dec.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_dec.inc
+@@ -97,6 +97,7 @@ static __device__ __forceinline__ void q8_1_store_f(float v, block_q8_1 * __rest
+     if (k % 32 == 0) b->ds = make_half2(d, d * sum);
+ }
+ 
++#ifndef Q4_HC_Q8_ONLY   // qwen4_r27.hip shares the Q8 readers and the final quantizer above
+ // q8_1 of 8 consecutive values y = elements 8 g .. 8 g + 7 of row (g: the thread's group; the 4 lanes 4 b .. 4 b + 3 of a
+ // wave hold block b). q8_1_store's formula (d = amax / 127, q = round(y / d), ds = (d, d sum q)) with 2 + 2 lane
+ // shuffles a thread instead of 10 a value (q8_1_store's 5-step butterflies were 2 / 3 of k_q4_hcdown's time).
+@@ -857,3 +858,4 @@ __global__ void __launch_bounds__(256) k_q4_router(const float * __restrict__ W,
+         if (e < K) { ids[e] = myid; wts[e] = myw / fmaxf(s, 6.103515625e-5f) * scale; }
+     }
+ }
++#endif // Q4_HC_Q8_ONLY
+diff --git a/src/models/qwen4-35b-a3b/qwen4_host.inc b/src/models/qwen4-35b-a3b/qwen4_host.inc
+index 35c0f26..8cea7b6 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_host.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_host.inc
+@@ -22,6 +22,11 @@ static bool q4_hc_b() { static const bool on = !getenv("G9_HC_B") || atoi(getenv
+ static bool q4_cols() { static const bool v = !getenv("G9_VERIFY_B") || atoi(getenv("G9_VERIFY_B")) != 0; return v || g_q4_slots; }
+ static int q4_hc_dm() { static const int m = getenv("G9_HC_DM") ? std::max(1, std::min(4, atoi(getenv("G9_HC_DM")))) : 3; return m; }
+ 
++// Only where R6 already owns an inject launch.
++void q4_r27_hc(int nt, const uint8_t * Wd, size_t rg_bytes, const uint8_t * Wu, size_t rgu_bytes,
++        float * R, const float * bo, const float * inj, float * inj_new, const float * w, float * part,
++        float * scb, float eps, float * xo, block_q8_1 * qo, hipStream_t st);
++
+ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
+     const QwenConfig & c = c_;
+     const int E = c.n_embd, HW = c.hcw(), RK = c.hc_rank;
+@@ -52,10 +57,11 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
+         static const bool hf = !getenv("G9_HC_F") || atoi(getenv("G9_HC_F")) != 0;   // one column: k_q4_hcf (one launch); G9_HC_F=0 off
+         // Opt in on layer splits, keeping shared streams on the existing path.
+         static const bool layer_hc = getenv("G9_LAYER_HC") && atoi(getenv("G9_LAYER_HC")) != 0;
++        static const bool r27 = getenv("G9_R27_HC") && atoi(getenv("G9_R27_HC")) == 1;
+         static const bool r6 = getenv("G9_R6_HC") && atoi(getenv("G9_R6_HC")) == 1;   // one card only (G9_R6_HC)
+         if (hf && !card_shared && nt == 1 && m == 3 && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
+             if (r6 && split_ == 0 && !comm_ && !rs_ && !o_.reader && Wd.L.n_rg == (inject ? 5 : 4))
+-                q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
++                (r27 && inject ? q4_r27_hc : q4_r6_hc)(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
+             else if (!rs_ || !rs_hc_f(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg, R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo, st_))
+                 k_q4_hcf<3><<<dim3((unsigned) Wd.L.n_rg * 12), 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg,
+                     R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo);
+@@ -66,8 +72,8 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
+             if (nt <= fn && inject && !card_shared && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg == 5) {
+ #define Q4_FN(N_) case N_: k_hcfn<N_><<<60, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, \
+                     c.eps, (block_q8_1 *) q8b_.p, xo, qo); break;
+-                if (r6 && !comm_ && !rs_ && !o_.reader && nt <= 3)
+-                    q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
++                if (r6 && split_ == 0 && !comm_ && !rs_ && !o_.reader && nt <= 3)
++                    (r27 ? q4_r27_hc : q4_r6_hc)(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
+                 else if (!rs_ || !rs_hc_fn(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, c.eps,
+                                    (block_q8_1 *) q8b_.p, xo, qo, st_))
+                     switch (nt) { Q4_FN(2) Q4_FN(3) Q4_FN(4) Q4_FN(5) Q4_FN(6) Q4_FN(7) default: Q4_FN(8) }
+@@ -614,6 +620,10 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
+     return mtplog_.as<float>();
+ }
+ 
++// Compiled separately in qwen4_r25.hip. The packed layout checks stay in q4_moe.
++void q4_r25_down(int nt, const DevMat & Wd, const DevMat & Sd, const int * ids, const float * wts,
++        const float * sg, const block_q8_1 * hq, const block_q8_1 * shq, float * out, hipStream_t st);
++
+ // qwen4 MoE FFN for nt <= mv_cols_ (decode, forward_n) in 3 launches: router + route (k_q4_router), k_q4_gu (experts +
+ // shared gate / up / SwiGLU -> q8_1), k_q4_down (experts + shared down + weighted sum -> t_). G9_MOE_FUSE=0: layer_moe's
+ // 9-launch path. False when a tensor's type / layout is not the one the kernels take.
+@@ -712,6 +722,29 @@ bool Qwen35::q4_moe(int il, int nt) {
+     if (Wg.L.r11 || Wu.L.r11 || Wd.L.r11) {
+         if (!Wg.L.r11 || !Wu.L.r11 || !Wd.L.r11 || e8 || ts != GGML_TYPE_Q8_0)
+             throw std::runtime_error("qwen4: incompatible R11 expert layouts");
++        static const bool r25 = q4_opt("G9_R25_ASM");
++        if (r25 && nt == 1 && td == GGML_TYPE_Q6_K && (tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K) && r19_ic()) {
++            // One column: q4_r11_moe<false, true>'s gate/up, then the same down kernel.
++            auto * gu = tg == GGML_TYPE_Q4_K ? k_q4_r11_gu<GGML_TYPE_Q4_K, false, true> : k_q4_r11_gu<GGML_TYPE_Q5_K, false, true>;
++            gu<<<dim3(512 / 64, 9), 512, 0, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, hq, shq);
++            q4_r25_down(nt, Wd, Sd, ids, wts, sg, hq, shq, out, st_);
++            return true;
++        }
++        if (r25 && nt >= 2 && nt <= 6 && td == GGML_TYPE_Q6_K) {
++            // Same cached GU dispatch and occupancy caps as q4_r11_moe<true, false>.
++            auto * gu = tg == GGML_TYPE_Q4_K ? k_q4_r11_gu<GGML_TYPE_Q4_K, true, false> :
++                        tg == GGML_TYPE_Q5_K ? k_q4_r11_gu<GGML_TYPE_Q5_K, true, false> :
++                                               k_q4_r11_gu<GGML_TYPE_Q6_K, true, false>;
++            size_t lds = 0;
++            if (tg == GGML_TYPE_Q5_K) {
++                if (nt <= 3) lds = r19_lds(4, 512, 6656);
++            }
++            if (tg == GGML_TYPE_Q6_K && nt != 5) lds = r19_lds(24, 512, 6912);
++            gu<<<dim3(nt, 9, 512 / 64), 512, lds, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, y8,
++                                                        Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, hq, shq);
++            q4_r25_down(nt, Wd, Sd, ids, wts, sg, hq, shq, out, st_);
++            return true;
++        }
+         // G9_R19_IC: only the one-column gate/up gains from rolled loops (the cached kernels lose 7-10 %)
+         auto * run = nt > 1 ? q4_r11_moe<true, false> : r19_ic() ? q4_r11_moe<false, true> : q4_r11_moe<false, false>;
+         run(nt, Wg, Wu, Wd, Sg, Su, Sd, ids, wts, sg, y8, hq, shq, out, st_);
+diff --git a/src/models/qwen4-35b-a3b/qwen4_r25.hip b/src/models/qwen4-35b-a3b/qwen4_r25.hip
+new file mode 100644
+index 0000000..519f9a6
+--- /dev/null
++++ b/src/models/qwen4-35b-a3b/qwen4_r25.hip
+@@ -0,0 +1,964 @@
++// Generated by gen_r25.py. gfx906, wave64, R11 packed experts only.
++#include "r19.h"
++#include <hip/hip_fp16.h>
++#include <cmath>
++
++namespace g9 {
++struct block_q8_1 { __half2 ds; int8_t qs[32]; };
++static_assert(sizeof(block_q8_1) == 36 && Q8_BYTES == 36 && QK8 == 32);
++
++// On gfx906 the low 32 bits of an LDS pointer are its byte offset.
++// Each wave owns all 192 words until it publishes its partial sum.
++static __device__ __forceinline__ float r25_q6(const uint8_t * p, const block_q8_1 * y,
++        unsigned lane, unsigned lds) {
++    float a;
++    asm volatile(
++        "v_lshlrev_b32_e32 v36, 4, %[lane]\n"
++        "v_lshrrev_b32_e32 v33, 1, %[lane]\n"
++        "v_lshl_add_u32 v34, v33, 2, v36\n"
++        "v_mul_lo_u32 v33, v33, 36\n"
++        "v_cmp_gt_u32_e32 vcc, 32, %[lane]\n"
++        "s_and_saveexec_b64 s[40:41], vcc\n"
++        "global_load_dwordx4 v[20:23], v34, %[y] offset:4\n"
++        "global_load_dword v25, v33, %[y]\n"
++        "s_or_b64 exec, exec, s[40:41]\n"
++        "global_load_dwordx4 v[0:3], v36, %[p]\n"
++        "v_add_u32_e32 v37, 12288, v36\n"
++        "global_load_dwordx4 v[4:7], v37, %[p]\n"
++        "global_load_dwordx4 v[8:11], v36, %[p] offset:1024\n"
++        "global_load_dwordx4 v[12:15], v36, %[p] offset:2048\n"
++        "global_load_dwordx4 v[16:19], v36, %[p] offset:3072\n"
++        "s_mov_b32 s38, 0x0c0c0c0c\n"
++        "s_mov_b32 s39, 0x30303030\n"
++        "s_mov_b32 s42, 0xe0e0e0e0\n"
++        "v_mov_b32_e32 v35, 0\n"
++        "v_add_u32_e32 v32, %[lds], v36\n"
++        "v_lshl_add_u32 v33, %[lane], 2, %[lds]\n"
++        "v_cmp_gt_u32_e32 vcc, 32, %[lane]\n"
++        "s_and_saveexec_b64 s[40:41], vcc\n"
++        "s_waitcnt vmcnt(5)\n"
++        "v_dot4_i32_i8 v24, s42, v20, 0\n"
++        "ds_write_b64 v32, v[20:21]\n"
++        "v_dot4_i32_i8 v24, s42, v21, v24\n"
++        "ds_write_b64 v32, v[22:23] offset:8\n"
++        "v_dot4_i32_i8 v24, s42, v22, v24\n"
++        "v_dot4_i32_i8 v24, s42, v23, v24\n"
++        "ds_write2_b32 v33, v24, v25 offset0:128 offset1:160\n"
++        "s_or_b64 exec, exec, s[40:41]\n"
++        "s_waitcnt lgkmcnt(0)\n"
++        "ds_read_b128 v[20:23], %[lds]\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:128 offset1:160\n"
++        "ds_read_b128 v[26:29], %[lds] offset:16\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:129 offset1:161\n"
++        "s_waitcnt vmcnt(4)\n"
++        "v_lshrrev_b32_e32 v32, 6, v0\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v0\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v1\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v1\n"
++        "v_lshrrev_b32_e32 v34, 2, v2\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v2\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "s_waitcnt vmcnt(3)\n"
++        "v_bfe_i32 v34, v4, 0, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[20:23], %[lds] offset:32\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:130 offset1:162\n"
++        "s_waitcnt vmcnt(2)\n"
++        "v_lshrrev_b32_e32 v32, 6, v3\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v3\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v8\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v8\n"
++        "v_lshrrev_b32_e32 v34, 2, v9\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v9\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_bfe_i32 v34, v4, 8, 8\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "v_add_u32_e32 v37, 4096, v36\n"
++        "global_load_dwordx4 v[0:3], v37, %[p]\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[26:29], %[lds] offset:48\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:131 offset1:163\n"
++        "s_waitcnt vmcnt(2)\n"
++        "v_lshrrev_b32_e32 v32, 6, v10\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v10\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v11\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v11\n"
++        "v_lshrrev_b32_e32 v34, 2, v12\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v12\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "v_bfe_i32 v34, v4, 16, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_add_u32_e32 v37, 4096, v36\n"
++        "global_load_dwordx4 v[8:11], v37, %[p] offset:1024\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[20:23], %[lds] offset:64\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:132 offset1:164\n"
++        "v_lshrrev_b32_e32 v32, 6, v13\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v13\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v14\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v14\n"
++        "v_lshrrev_b32_e32 v34, 2, v15\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v15\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_ashrrev_i32_e32 v34, 24, v4\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "v_add_u32_e32 v37, 4096, v36\n"
++        "global_load_dwordx4 v[12:15], v37, %[p] offset:2048\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[26:29], %[lds] offset:80\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:133 offset1:165\n"
++        "s_waitcnt vmcnt(3)\n"
++        "v_lshrrev_b32_e32 v32, 6, v16\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v16\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v17\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v17\n"
++        "v_lshrrev_b32_e32 v34, 2, v18\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v18\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "v_bfe_i32 v34, v5, 0, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[20:23], %[lds] offset:96\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:134 offset1:166\n"
++        "s_waitcnt vmcnt(2)\n"
++        "v_lshrrev_b32_e32 v32, 6, v19\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v19\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v0\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v0\n"
++        "v_lshrrev_b32_e32 v34, 2, v1\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v1\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_bfe_i32 v34, v5, 8, 8\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "v_add_u32_e32 v37, 4096, v36\n"
++        "global_load_dwordx4 v[16:19], v37, %[p] offset:3072\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[26:29], %[lds] offset:112\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:135 offset1:167\n"
++        "s_waitcnt vmcnt(2)\n"
++        "v_lshrrev_b32_e32 v32, 6, v2\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v2\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v3\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v3\n"
++        "v_lshrrev_b32_e32 v34, 2, v8\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v8\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "v_bfe_i32 v34, v5, 16, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_add_u32_e32 v37, 8192, v36\n"
++        "global_load_dwordx4 v[0:3], v37, %[p]\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[20:23], %[lds] offset:128\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:136 offset1:168\n"
++        "v_lshrrev_b32_e32 v32, 6, v9\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v9\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v10\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v10\n"
++        "v_lshrrev_b32_e32 v34, 2, v11\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v11\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_ashrrev_i32_e32 v34, 24, v5\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "v_add_u32_e32 v37, 8192, v36\n"
++        "global_load_dwordx4 v[8:11], v37, %[p] offset:1024\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[26:29], %[lds] offset:144\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:137 offset1:169\n"
++        "s_waitcnt vmcnt(3)\n"
++        "v_lshrrev_b32_e32 v32, 6, v12\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v12\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v13\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v13\n"
++        "v_lshrrev_b32_e32 v34, 2, v14\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v14\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "v_bfe_i32 v34, v6, 0, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[20:23], %[lds] offset:160\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:138 offset1:170\n"
++        "s_waitcnt vmcnt(2)\n"
++        "v_lshrrev_b32_e32 v32, 6, v15\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v15\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v16\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v16\n"
++        "v_lshrrev_b32_e32 v34, 2, v17\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v17\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_bfe_i32 v34, v6, 8, 8\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "v_add_u32_e32 v37, 8192, v36\n"
++        "global_load_dwordx4 v[12:15], v37, %[p] offset:2048\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[26:29], %[lds] offset:176\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:139 offset1:171\n"
++        "s_waitcnt vmcnt(2)\n"
++        "v_lshrrev_b32_e32 v32, 6, v18\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v18\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v19\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v19\n"
++        "v_lshrrev_b32_e32 v34, 2, v0\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v0\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "v_bfe_i32 v34, v6, 16, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_add_u32_e32 v37, 8192, v36\n"
++        "global_load_dwordx4 v[16:19], v37, %[p] offset:3072\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[20:23], %[lds] offset:192\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:140 offset1:172\n"
++        "v_lshrrev_b32_e32 v32, 6, v1\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v1\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v2\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v2\n"
++        "v_lshrrev_b32_e32 v34, 2, v3\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v3\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_ashrrev_i32_e32 v34, 24, v6\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "v_add_u32_e32 v37, 12288, v36\n"
++        "global_load_dwordx4 v[0:3], v37, %[p] offset:1024\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[26:29], %[lds] offset:208\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:141 offset1:173\n"
++        "s_waitcnt vmcnt(3)\n"
++        "v_lshrrev_b32_e32 v32, 6, v8\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v8\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v9\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v9\n"
++        "v_lshrrev_b32_e32 v34, 2, v10\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v10\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "v_bfe_i32 v34, v7, 0, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[20:23], %[lds] offset:224\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:142 offset1:174\n"
++        "s_waitcnt vmcnt(2)\n"
++        "v_lshrrev_b32_e32 v32, 6, v11\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v11\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v12\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v12\n"
++        "v_lshrrev_b32_e32 v34, 2, v13\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v13\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_bfe_i32 v34, v7, 8, 8\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "v_add_u32_e32 v37, 24576, v36\n"
++        "global_load_dwordx4 v[8:11], v37, %[p] offset:1024\n"
++        "v_lshlrev_b32_e32 v37, 2, %[lane]\n"
++        "v_add_u32_e32 v37, 26624, v37\n"
++        "global_load_dword v39, v37, %[p]\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[26:29], %[lds] offset:240\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:143 offset1:175\n"
++        "s_waitcnt vmcnt(3)\n"
++        "v_lshrrev_b32_e32 v32, 6, v14\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v14\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v15\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v15\n"
++        "v_lshrrev_b32_e32 v34, 2, v16\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v16\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "v_bfe_i32 v34, v7, 16, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_add_u32_e32 v37, 12288, v36\n"
++        "global_load_dwordx4 v[12:15], v37, %[p] offset:2048\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[20:23], %[lds] offset:256\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:144 offset1:176\n"
++        "v_lshrrev_b32_e32 v32, 6, v17\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v17\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v18\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v18\n"
++        "v_lshrrev_b32_e32 v34, 2, v19\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v19\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_ashrrev_i32_e32 v34, 24, v7\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "s_waitcnt vmcnt(3)\n"
++        "v_mov_b32_e32 v38, v0\n"
++        "v_add_u32_e32 v37, 12288, v36\n"
++        "global_load_dwordx4 v[16:19], v37, %[p] offset:3072\n"
++        "v_add_u32_e32 v37, 16384, v36\n"
++        "global_load_dwordx4 v[4:7], v37, %[p]\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[26:29], %[lds] offset:272\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:145 offset1:177\n"
++        "v_fma_mix_f32 %[a], v35, v38, 0 op_sel_hi:[0,1,0]\n"
++        "v_mov_b32_e32 v35, 0\n"
++        "v_lshrrev_b32_e32 v32, 6, v1\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v1\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v2\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v2\n"
++        "v_lshrrev_b32_e32 v34, 2, v3\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v3\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "s_waitcnt vmcnt(4)\n"
++        "v_bfe_i32 v34, v9, 0, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_add_u32_e32 v37, 16384, v36\n"
++        "global_load_dwordx4 v[0:3], v37, %[p] offset:1024\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[20:23], %[lds] offset:288\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:146 offset1:178\n"
++        "s_waitcnt vmcnt(3)\n"
++        "v_lshrrev_b32_e32 v32, 6, v12\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v12\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v13\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v13\n"
++        "v_lshrrev_b32_e32 v34, 2, v14\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v14\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_bfe_i32 v34, v9, 8, 8\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[26:29], %[lds] offset:304\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:147 offset1:179\n"
++        "s_waitcnt vmcnt(2)\n"
++        "v_lshrrev_b32_e32 v32, 6, v15\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v15\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v16\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v16\n"
++        "v_lshrrev_b32_e32 v34, 2, v17\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v17\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "v_bfe_i32 v34, v9, 16, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_add_u32_e32 v37, 16384, v36\n"
++        "global_load_dwordx4 v[12:15], v37, %[p] offset:2048\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[20:23], %[lds] offset:320\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:148 offset1:180\n"
++        "s_waitcnt vmcnt(2)\n"
++        "v_lshrrev_b32_e32 v32, 6, v18\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v18\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v19\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v19\n"
++        "v_lshrrev_b32_e32 v34, 2, v4\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v4\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_ashrrev_i32_e32 v34, 24, v9\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "v_add_u32_e32 v37, 16384, v36\n"
++        "global_load_dwordx4 v[16:19], v37, %[p] offset:3072\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[26:29], %[lds] offset:336\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:149 offset1:181\n"
++        "v_lshrrev_b32_e32 v32, 6, v5\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v5\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v6\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v6\n"
++        "v_lshrrev_b32_e32 v34, 2, v7\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v7\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "v_bfe_i32 v34, v10, 0, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_add_u32_e32 v37, 20480, v36\n"
++        "global_load_dwordx4 v[4:7], v37, %[p]\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[20:23], %[lds] offset:352\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:150 offset1:182\n"
++        "s_waitcnt vmcnt(3)\n"
++        "v_lshrrev_b32_e32 v32, 6, v0\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v0\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v1\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v1\n"
++        "v_lshrrev_b32_e32 v34, 2, v2\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v2\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_bfe_i32 v34, v10, 8, 8\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[26:29], %[lds] offset:368\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:151 offset1:183\n"
++        "s_waitcnt vmcnt(2)\n"
++        "v_lshrrev_b32_e32 v32, 6, v3\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v3\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v12\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v12\n"
++        "v_lshrrev_b32_e32 v34, 2, v13\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v13\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "v_bfe_i32 v34, v10, 16, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_add_u32_e32 v37, 20480, v36\n"
++        "global_load_dwordx4 v[0:3], v37, %[p] offset:1024\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[20:23], %[lds] offset:384\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:152 offset1:184\n"
++        "s_waitcnt vmcnt(2)\n"
++        "v_lshrrev_b32_e32 v32, 6, v14\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v14\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v15\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v15\n"
++        "v_lshrrev_b32_e32 v34, 2, v16\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v16\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_ashrrev_i32_e32 v34, 24, v10\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "v_add_u32_e32 v37, 20480, v36\n"
++        "global_load_dwordx4 v[12:15], v37, %[p] offset:2048\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[26:29], %[lds] offset:400\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:153 offset1:185\n"
++        "v_lshrrev_b32_e32 v32, 6, v17\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v17\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v18\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v18\n"
++        "v_lshrrev_b32_e32 v34, 2, v19\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v19\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "v_bfe_i32 v34, v11, 0, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_add_u32_e32 v37, 20480, v36\n"
++        "global_load_dwordx4 v[16:19], v37, %[p] offset:3072\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[20:23], %[lds] offset:416\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:154 offset1:186\n"
++        "s_waitcnt vmcnt(3)\n"
++        "v_lshrrev_b32_e32 v32, 6, v4\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v4\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v5\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v5\n"
++        "v_lshrrev_b32_e32 v34, 2, v6\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v6\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_bfe_i32 v34, v11, 8, 8\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[26:29], %[lds] offset:432\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:155 offset1:187\n"
++        "s_waitcnt vmcnt(2)\n"
++        "v_lshrrev_b32_e32 v32, 6, v7\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v7\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v0\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v0\n"
++        "v_lshrrev_b32_e32 v34, 2, v1\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v1\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "v_bfe_i32 v34, v11, 16, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_add_u32_e32 v37, 24576, v36\n"
++        "global_load_dwordx4 v[4:7], v37, %[p]\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[20:23], %[lds] offset:448\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:156 offset1:188\n"
++        "s_waitcnt vmcnt(2)\n"
++        "v_lshrrev_b32_e32 v32, 6, v2\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v2\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v3\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v3\n"
++        "v_lshrrev_b32_e32 v34, 2, v12\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v12\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_ashrrev_i32_e32 v34, 24, v11\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[26:29], %[lds] offset:464\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:157 offset1:189\n"
++        "v_lshrrev_b32_e32 v32, 6, v13\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v13\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v14\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v14\n"
++        "v_lshrrev_b32_e32 v34, 2, v15\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v15\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "v_bfe_i32 v34, v39, 0, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[20:23], %[lds] offset:480\n"
++        "ds_read2_b32 v[24:25], %[lds] offset0:158 offset1:190\n"
++        "s_waitcnt vmcnt(1)\n"
++        "v_lshrrev_b32_e32 v32, 6, v16\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v16\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v17\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v17\n"
++        "v_lshrrev_b32_e32 v34, 2, v18\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v18\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_bfe_i32 v34, v39, 8, 8\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "ds_read_b128 v[26:29], %[lds] offset:496\n"
++        "ds_read2_b32 v[30:31], %[lds] offset0:159 offset1:191\n"
++        "s_waitcnt vmcnt(0)\n"
++        "v_lshrrev_b32_e32 v32, 6, v19\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v19\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v4\n"
++        "s_waitcnt lgkmcnt(2)\n"
++        "v_dot4_i32_i8 v24, v33, v20, v24\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v4\n"
++        "v_lshrrev_b32_e32 v34, 2, v5\n"
++        "v_dot4_i32_i8 v24, v33, v21, v24\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v5\n"
++        "v_dot4_i32_i8 v24, v33, v22, v24\n"
++        "v_bfe_i32 v34, v39, 16, 8\n"
++        "v_dot4_i32_i8 v24, v32, v23, v24\n"
++        "v_mul_lo_u32 v24, v24, v34\n"
++        "v_cvt_f32_i32_e32 v24, v24\n"
++        "v_fma_mix_f32 v35, v25, v24, v35 op_sel_hi:[1,0,0]\n"
++        "v_lshrrev_b32_e32 v32, 6, v6\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v6\n"
++        "v_and_b32_e32 v32, 0x03030303, v32\n"
++        "v_lshrrev_b32_e32 v34, 4, v7\n"
++        "s_waitcnt lgkmcnt(0)\n"
++        "v_dot4_i32_i8 v30, v33, v26, v30\n"
++        "v_and_or_b32 v32, v34, s38, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v7\n"
++        "v_lshrrev_b32_e32 v34, 2, v8\n"
++        "v_dot4_i32_i8 v30, v33, v27, v30\n"
++        "v_and_or_b32 v32, v34, s39, v32\n"
++        "v_and_b32_e32 v33, 0x3f3f3f3f, v8\n"
++        "v_dot4_i32_i8 v30, v33, v28, v30\n"
++        "v_ashrrev_i32_e32 v34, 24, v39\n"
++        "v_dot4_i32_i8 v30, v32, v29, v30\n"
++        "v_mul_lo_u32 v30, v30, v34\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_fma_mix_f32 v35, v31, v30, v35 op_sel_hi:[1,0,0]\n"
++        "v_fma_mix_f32 %[a], v35, v38, %[a] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n"
++        : [a]"=&v"(a)
++        : [lane]"v"(lane), [lds]"v"(lds), [p]"s"(p), [y]"s"(y)
++        : "memory", "scc", "vcc", "s36", "s37", "s38", "s39", "s40", "s41", "s42", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "v32", "v33", "v34", "v35", "v36", "v37", "v38", "v39");
++    return a;
++}
++
++static __device__ __forceinline__ float r25_shared_down(const uint8_t * p, const block_q8_1 * y, unsigned lane) {
++    float a;
++    asm volatile(
++        "v_lshlrev_b32_e32 v36, 4, %[lane]\n"
++        "v_lshlrev_b32_e32 v37, 2, %[lane]\n"
++        "v_add_u32_e32 v37, 4096, v37\n"
++        "v_mov_b32_e32 %[a], 0\n"
++        "s_mov_b32 s54, 0\n"
++        "s_mov_b32 s56, 0\n"
++        "v_add_u32_e32 v38, s56, v36\n"
++        "v_add_u32_e32 v39, s56, v37\n"
++        "global_load_dwordx4 v[0:3], v38, %[p]\n"
++        "global_load_dwordx4 v[4:7], v38, %[p] offset:1024\n"
++        "global_load_dwordx4 v[8:11], v38, %[p] offset:2048\n"
++        "global_load_dwordx4 v[12:15], v38, %[p] offset:3072\n"
++        "global_load_dword v16, v39, %[p]\n"
++        "1:\n"
++        "s_add_u32 s55, s54, 64\n"
++        "s_load_dwordx16 s[36:51], %[y], s54\n"
++        "s_load_dwordx2 s[52:53], %[y], s55\n"
++        "s_add_u32 s54, s54, 72\n"
++        "s_add_u32 s56, s56, 4352\n"
++        "v_add_u32_e32 v38, s56, v36\n"
++        "v_add_u32_e32 v39, s56, v37\n"
++        "global_load_dwordx4 v[17:20], v38, %[p]\n"
++        "global_load_dwordx4 v[21:24], v38, %[p] offset:1024\n"
++        "global_load_dwordx4 v[25:28], v38, %[p] offset:2048\n"
++        "global_load_dwordx4 v[29:32], v38, %[p] offset:3072\n"
++        "global_load_dword v33, v39, %[p]\n"
++        "s_waitcnt vmcnt(9)\n"
++        "v_cvt_f32_f16_e32 v34, v0\n"
++        "v_alignbyte_b32 v0, v1, v0, 2\n"
++        "v_alignbyte_b32 v1, v2, v1, 2\n"
++        "v_alignbyte_b32 v2, v3, v2, 2\n"
++        "s_waitcnt vmcnt(8)\n"
++        "v_alignbyte_b32 v3, v4, v3, 2\n"
++        "v_alignbyte_b32 v4, v5, v4, 2\n"
++        "v_alignbyte_b32 v5, v6, v5, 2\n"
++        "v_alignbyte_b32 v6, v7, v6, 2\n"
++        "s_waitcnt vmcnt(7)\n"
++        "v_alignbyte_b32 v7, v8, v7, 2\n"
++        "s_waitcnt lgkmcnt(0)\n"
++        "v_cvt_f32_f16_e32 v35, s36\n"
++        "v_dot4_i32_i8 v0, v0, s37, 0\n"
++        "v_dot4_i32_i8 v2, v2, s39, 0\n"
++        "v_dot4_i32_i8 v4, v4, s41, 0\n"
++        "v_dot4_i32_i8 v6, v6, s43, 0\n"
++        "v_mul_f32_e32 v34, v34, v35\n"
++        "v_dot4_i32_i8 v0, v1, s38, v0\n"
++        "v_dot4_i32_i8 v2, v3, s40, v2\n"
++        "v_dot4_i32_i8 v4, v5, s42, v4\n"
++        "v_dot4_i32_i8 v6, v7, s44, v6\n"
++        "v_cvt_f32_i32_e32 v0, v0\n"
++        "v_cvt_f32_i32_e32 v2, v2\n"
++        "v_cvt_f32_i32_e32 v4, v4\n"
++        "v_cvt_f32_i32_e32 v6, v6\n"
++        "v_fmac_f32_e32 %[a], v34, v0\n"
++        "v_fmac_f32_e32 %[a], v34, v2\n"
++        "v_fmac_f32_e32 %[a], v34, v4\n"
++        "v_fmac_f32_e32 %[a], v34, v6\n"
++        "v_lshrrev_b32_e32 v34, 16, v8\n"
++        "v_cvt_f32_f16_e32 v34, v34\n"
++        "v_cvt_f32_f16_e32 v35, s45\n"
++        "v_dot4_i32_i8 v9, v9, s46, 0\n"
++        "v_dot4_i32_i8 v11, v11, s48, 0\n"
++        "s_waitcnt vmcnt(6)\n"
++        "v_dot4_i32_i8 v13, v13, s50, 0\n"
++        "v_dot4_i32_i8 v15, v15, s52, 0\n"
++        "v_mul_f32_e32 v34, v34, v35\n"
++        "v_dot4_i32_i8 v9, v10, s47, v9\n"
++        "v_dot4_i32_i8 v11, v12, s49, v11\n"
++        "v_dot4_i32_i8 v13, v14, s51, v13\n"
++        "s_waitcnt vmcnt(5)\n"
++        "v_dot4_i32_i8 v15, v16, s53, v15\n"
++        "v_cvt_f32_i32_e32 v9, v9\n"
++        "v_cvt_f32_i32_e32 v11, v11\n"
++        "v_cvt_f32_i32_e32 v13, v13\n"
++        "v_cvt_f32_i32_e32 v15, v15\n"
++        "v_fmac_f32_e32 %[a], v34, v9\n"
++        "v_fmac_f32_e32 %[a], v34, v11\n"
++        "v_fmac_f32_e32 %[a], v34, v13\n"
++        "v_fmac_f32_e32 %[a], v34, v15\n"
++        "s_add_u32 s55, s54, 64\n"
++        "s_load_dwordx16 s[36:51], %[y], s54\n"
++        "s_load_dwordx2 s[52:53], %[y], s55\n"
++        "s_add_u32 s54, s54, 72\n"
++        "s_add_u32 s56, s56, 4352\n"
++        "s_cmp_lt_u32 s56, 34816\n"
++        "s_cbranch_scc0 2f\n"
++        "v_add_u32_e32 v38, s56, v36\n"
++        "v_add_u32_e32 v39, s56, v37\n"
++        "global_load_dwordx4 v[0:3], v38, %[p]\n"
++        "global_load_dwordx4 v[4:7], v38, %[p] offset:1024\n"
++        "global_load_dwordx4 v[8:11], v38, %[p] offset:2048\n"
++        "global_load_dwordx4 v[12:15], v38, %[p] offset:3072\n"
++        "global_load_dword v16, v39, %[p]\n"
++        "s_branch 3f\n"
++        "2:\n"
++        "s_waitcnt vmcnt(0)\n"
++        "3:\n"
++        "s_waitcnt vmcnt(9)\n"
++        "v_cvt_f32_f16_e32 v34, v17\n"
++        "v_alignbyte_b32 v17, v18, v17, 2\n"
++        "v_alignbyte_b32 v18, v19, v18, 2\n"
++        "v_alignbyte_b32 v19, v20, v19, 2\n"
++        "s_waitcnt vmcnt(8)\n"
++        "v_alignbyte_b32 v20, v21, v20, 2\n"
++        "v_alignbyte_b32 v21, v22, v21, 2\n"
++        "v_alignbyte_b32 v22, v23, v22, 2\n"
++        "v_alignbyte_b32 v23, v24, v23, 2\n"
++        "s_waitcnt vmcnt(7)\n"
++        "v_alignbyte_b32 v24, v25, v24, 2\n"
++        "s_waitcnt lgkmcnt(0)\n"
++        "v_cvt_f32_f16_e32 v35, s36\n"
++        "v_dot4_i32_i8 v17, v17, s37, 0\n"
++        "v_dot4_i32_i8 v19, v19, s39, 0\n"
++        "v_dot4_i32_i8 v21, v21, s41, 0\n"
++        "v_dot4_i32_i8 v23, v23, s43, 0\n"
++        "v_mul_f32_e32 v34, v34, v35\n"
++        "v_dot4_i32_i8 v17, v18, s38, v17\n"
++        "v_dot4_i32_i8 v19, v20, s40, v19\n"
++        "v_dot4_i32_i8 v21, v22, s42, v21\n"
++        "v_dot4_i32_i8 v23, v24, s44, v23\n"
++        "v_cvt_f32_i32_e32 v17, v17\n"
++        "v_cvt_f32_i32_e32 v19, v19\n"
++        "v_cvt_f32_i32_e32 v21, v21\n"
++        "v_cvt_f32_i32_e32 v23, v23\n"
++        "v_fmac_f32_e32 %[a], v34, v17\n"
++        "v_fmac_f32_e32 %[a], v34, v19\n"
++        "v_fmac_f32_e32 %[a], v34, v21\n"
++        "v_fmac_f32_e32 %[a], v34, v23\n"
++        "v_lshrrev_b32_e32 v34, 16, v25\n"
++        "v_cvt_f32_f16_e32 v34, v34\n"
++        "v_cvt_f32_f16_e32 v35, s45\n"
++        "v_dot4_i32_i8 v26, v26, s46, 0\n"
++        "v_dot4_i32_i8 v28, v28, s48, 0\n"
++        "s_waitcnt vmcnt(6)\n"
++        "v_dot4_i32_i8 v30, v30, s50, 0\n"
++        "v_dot4_i32_i8 v32, v32, s52, 0\n"
++        "v_mul_f32_e32 v34, v34, v35\n"
++        "v_dot4_i32_i8 v26, v27, s47, v26\n"
++        "v_dot4_i32_i8 v28, v29, s49, v28\n"
++        "v_dot4_i32_i8 v30, v31, s51, v30\n"
++        "s_waitcnt vmcnt(5)\n"
++        "v_dot4_i32_i8 v32, v33, s53, v32\n"
++        "v_cvt_f32_i32_e32 v26, v26\n"
++        "v_cvt_f32_i32_e32 v28, v28\n"
++        "v_cvt_f32_i32_e32 v30, v30\n"
++        "v_cvt_f32_i32_e32 v32, v32\n"
++        "v_fmac_f32_e32 %[a], v34, v26\n"
++        "v_fmac_f32_e32 %[a], v34, v28\n"
++        "v_fmac_f32_e32 %[a], v34, v30\n"
++        "v_fmac_f32_e32 %[a], v34, v32\n"
++        "s_cmp_lt_u32 s56, 34816\n"
++        "s_cbranch_scc1 1b\n"
++        : [a]"=&v"(a)
++        : [lane]"v"(lane), [p]"s"(p), [y]"s"(y)
++        : "memory", "scc", "s36", "s37", "s38", "s39", "s40", "s41", "s42", "s43", "s44", "s45", "s46", "s47", "s48", "s49", "s50", "s51", "s52", "s53", "s54", "s55", "s56", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "v32", "v33", "v34", "v35", "v36", "v37", "v38", "v39");
++    return a;
++}
++
++__global__ void __launch_bounds__(576) __attribute__((amdgpu_num_vgpr(48)))
++k_q4_r25_down(const uint8_t * __restrict__ Wd, size_t mat_bytes, size_t rg_bytes,
++        const int * __restrict__ ids, const float * __restrict__ wts, const float * __restrict__ sg,
++        const block_q8_1 * __restrict__ hq, const uint8_t * __restrict__ Sd, size_t srg_bytes,
++        const block_q8_1 * __restrict__ shq, float * __restrict__ out) {
++    __shared__ __align__(16) float slab[9][192];
++    const unsigned t = blockIdx.x, r = blockIdx.y, lane = threadIdx.x % 64;
++    const unsigned k = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
++    float a;
++    if (k < 8) {
++        const unsigned z = 8*t + k;
++        const int e = __builtin_amdgcn_readfirstlane(ids[z]);
++        const uint8_t * p = Wd + (size_t)e * mat_bytes + r * rg_bytes;
++        a = r25_q6(p, hq + z*16, lane, (unsigned)(uintptr_t)slab[k]);
++    } else {
++        a = r25_shared_down(Sd + r * srg_bytes, shq + t*16, lane);
++    }
++    slab[k][lane] = a;
++    __syncthreads();
++    if (!k) {
++        float s = 0.0f;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) s = fmaf(wts[8*t+j], slab[j][lane], s);
++        out[t*2048 + r*64 + lane] = fmaf(slab[8][lane], sg[t], s);
++    }
++}
++
++void q4_r25_down(int nt, const DevMat & Wd, const DevMat & Sd, const int * ids, const float * wts,
++        const float * sg, const block_q8_1 * hq, const block_q8_1 * shq, float * out, hipStream_t st) {
++    k_q4_r25_down<<<dim3(nt, 32), 576, 0, st>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg, hq,
++                                                Sd.mat(0), Sd.L.rg_bytes, shq, out);
++}
++
++} // namespace g9
+diff --git a/src/models/qwen4-35b-a3b/qwen4_r27.hip b/src/models/qwen4-35b-a3b/qwen4_r27.hip
+new file mode 100644
+index 0000000..1e880b0
+--- /dev/null
++++ b/src/models/qwen4-35b-a3b/qwen4_r27.hip
+@@ -0,0 +1,268 @@
++// G9_R27_HC: R6's 52 producers and 32 consumers, one unshared gfx906.
++// Only inject launches come here. No cross-TU device references or RDC.
++#include "device.h"
++#include "mv.h"
++#include <hip/hip_fp16.h>
++#include <cmath>
++
++namespace g9 {
++struct block_q8_1 { __half2 ds; int8_t qs[32]; };
++static_assert(sizeof(block_q8_1) == 36 && Q8_BYTES == 36 && QK8 == 32);
++#define Q4_HC_Q8_ONLY
++#include "qwen4_dec.inc"
++#undef Q4_HC_Q8_ONLY
++#include "qwen4_r27_asm.inc"
++
++struct Q4R27Epoch { unsigned long long tickets, done; };
++__device__ Q4R27Epoch q4_r27_epoch;  // ordered launches including graph replays
++
++// Scheduling boundary only. The compiler tracks the C++ loads and drains
++// them at actual workgroup barriers, as required on gfx906.
++static __device__ __forceinline__ void r27_issue() {
++    __asm__ volatile("" ::: "memory");
++    __builtin_amdgcn_sched_barrier(0);
++}
++
++static __device__ __forceinline__ void r27_read8(const float * p, float (&v)[8]) {
++    const float4 * f = (const float4 *) p;
++    const float4 a = f[0], b = f[1];
++    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
++    v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
++}
++
++// Match roundf(y/d), including negative ties. z is the original binary32
++// quotient. Doubling is exact in this range. Odd trunc(2*z) rounds away
++// from zero. The zero block uses divisor 1, avoiding eight EXEC toggles.
++static __device__ __forceinline__ int r27_q(float y, float divisor) {
++    const float z = y / divisor;
++    const int n = (int) (z + z);
++    return (n + 1 + (n >> 31)) >> 1;
++}
++
++// These two LDS rows only feed q8v4_dot. It reads d and qs, never d*sum.
++// The external qo still gets both halfwords from the original q8_1_store_f.
++static __device__ __forceinline__ void r27_store8(const float (&y)[8], block_q8_1 * row, unsigned tid) {
++    float m = 0.0f;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) m = fmaxf(m, fabsf(y[k]));
++    m = fmaxf(m, __int_as_float(q4_dppi<0xB1>(__float_as_int(m))));
++    m = fmaxf(m, __int_as_float(q4_dppi<0x4E>(__float_as_int(m))));
++    const float d = m / 127.0f, divisor = m == 0.0f ? 1.0f : d;
++    block_q8_1 & q = row[tid / 4];
++    uint32_t * dst = (uint32_t *) q.qs + 2 * (tid % 4);
++#pragma unroll
++    for (int j = 0; j < 2; ++j) {
++        uint32_t pk = 0;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) pk |= (uint32_t)(uint8_t)r27_q(y[4*j+k], divisor) << (8*k);
++        dst[j] = pk;
++    }
++    if (tid % 4 == 0) q.ds = make_half2(d, 0.0f);
++}
++
++static __device__ __forceinline__ void r27_store1(float y, block_q8_1 * row, unsigned tid) {
++    const float m = q4_max32(fabsf(y)), d = m / 127.0f;
++    block_q8_1 & q = row[tid / 32];
++    q.qs[tid % 32] = (int8_t) r27_q(y, m == 0.0f ? 1.0f : d);
++    if (tid % 32 == 0) q.ds = make_half2(d, 0.0f);
++}
++
++// Retire a superblock across all columns before reusing its weight registers.
++// Keep each column's two dot4s per FMA and its exact original j,h order.
++template <int NT, int NB>
++static __device__ __forceinline__ void r27_dot(const uint32_t (&words)[17], const block_q8_1 (&y)[NT][NB],
++        unsigned js, float (&acc)[NT]) {
++#pragma unroll
++    for (int t = 0; t < NT; ++t) {
++        q8v4_dot(words, (const int *) (y[t] + 2 * js), acc[t]);
++        __asm__ volatile("" : "+v"(acc[t]) :: "memory");
++    }
++}
++
++template <int NT>
++__global__ void __launch_bounds__(256, 3) k_q4_r27_hc(const uint8_t * __restrict__ Wd, size_t rg_bytes,
++        const uint8_t * __restrict__ Wu, size_t rgu_bytes, float * __restrict__ R, const float * __restrict__ bo,
++        const float * __restrict__ inj, float * __restrict__ inj_new, const float * __restrict__ w,
++        float * __restrict__ part, float * __restrict__ scb, float eps, float * __restrict__ xo, block_q8_1 * __restrict__ qo) {
++    static_assert(NT >= 1 && NT <= 3 && Q4_E == 2048 && Q4_HC == 4 && Q4_RK == 256);
++    constexpr unsigned D = 52, NL = 260, PS = NT * NL;
++    const unsigned tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid / 64), lane = tid % 64, b = blockIdx.x;
++    Q4R27Epoch & epoch = q4_r27_epoch;
++    if (b < D) {
++        const bool tail = b >= 48, live = !tail || lane < 12;
++        const unsigned s = tail ? b - 48 : b / 12, rg = tail ? 4 : b % 4;
++        const unsigned split = b / 4 % 3, p = tail ? lane / 4 : split, r = tail ? lane % 4 : lane;
++        const unsigned js = p * 4 + wave;
++        __shared__ float sh[NT][4], red[NT][4][64];
++        __shared__ block_q8_1 yq[NT][Q4_E / 32];
++
++        float x[NT][8], wv[8], bias[NT][8], z[NT], ss[NT];
++        r27_read8(w + s * Q4_E + 8 * tid, wv);
++#pragma unroll
++        for (int t = 0; t < NT; ++t) r27_read8(R + (4*t+s)*Q4_E + 8*tid, x[t]);
++        if (bo) {
++#pragma unroll
++            for (int t = 0; t < NT; ++t) {
++                z[t] = inj[4*t+s];
++                r27_read8(bo + t*Q4_E + 8*tid, bias[t]);
++            }
++            r27_issue();
++#pragma unroll
++            for (int t = 0; t < NT; ++t) {
++                const float wi = 2.0f * (1.0f / (1.0f + expf(-z[t])));
++#pragma unroll
++                for (int k = 0; k < 8; ++k) x[t][k] = fmaf(wi, bias[t][k], x[t][k]);
++            }
++        }
++        r27_sums(x, (lane ^ 32u) * 4, ss);
++        if (!lane) {
++#pragma unroll
++            for (int t = 0; t < NT; ++t) sh[t][wave] = ss[t];
++        }
++        __syncthreads();
++
++        // No more than 34 weight words across the expensive divides. At
++        // width 3 wait until x[0] dies before introducing the second bank.
++        const uint8_t * base = Wd + (size_t) rg * rg_bytes;
++        uint32_t wd[3][17];
++        if (live) {
++            q8v4_load(base + (s*32 + js)*4352, r, wd[0]);
++            if constexpr (NT < 3) q8v4_load(base + (s*32 + js + 12)*4352, r, wd[1]);
++        }
++        r27_issue();
++        // One wave covers 8 superblocks, i.e. two consecutive sets of
++        // four. Their split IDs are (2*wave + {0,1}) % 3. Tail needs all.
++        const bool needed = tail || split != (2*wave + 2) % 3;
++#pragma unroll
++        for (int t = 0; t < NT; ++t) {
++            float sum = 0.0f;
++#pragma unroll
++            for (int k = 0; k < 4; ++k) sum += sh[t][k];
++            const float sc = rsqrtf(fmaf(sum, 1.0f / Q4_E, eps));
++            if (!tail && b % 12 == 0 && !tid) scb[t * 4 + s] = sc;
++            if (needed) {
++                float y[8];
++#pragma unroll
++                for (int k = 0; k < 8; ++k) y[k] = sc * x[t][k] * wv[k];
++                r27_store8(y, yq[t], tid);
++            }
++            if constexpr (NT == 3) {
++                if (t == 0) {
++                    r27_issue();
++                    if (live) q8v4_load(base + (s*32 + js + 12)*4352, r, wd[1]);
++                    r27_issue();
++                }
++            }
++        }
++        __syncthreads();
++        if (live) {
++            if (p < 2) q8v4_load(base + (s*32 + js + 24)*4352, r, wd[2]);
++            r27_issue();
++            float acc[NT] = {};
++            r27_dot(wd[0], yq, js, acc);
++            r27_dot(wd[1], yq, js+12, acc);
++            if (p < 2) r27_dot(wd[2], yq, js+24, acc);
++#pragma unroll
++            for (int t = 0; t < NT; ++t) red[t][wave][lane] = acc[t];
++        }
++        __syncthreads();
++        // All old R reads are finished. Wave 0 is the sole writer of both
++        // scb and part. Reconverge the whole wave (also for the tail),
++        // fence its stores, then release exactly once as in R6.
++        if (wave == 0) {
++            if (live) {
++                const unsigned row = rg * 64 + r;
++#pragma unroll
++                for (int t = 0; t < NT; ++t)
++                    part[(3*s+p)*PS + t*NL + row] =
++                        ((red[t][0][lane] + red[t][1][lane]) + red[t][2][lane]) + red[t][3][lane];
++            }
++            __threadfence();
++            __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "wavefront");
++            __builtin_amdgcn_wave_barrier();
++            if (tid == 0) __hip_atomic_fetch_add(&epoch.done, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
++        }
++        return;
++    }
++
++    const unsigned tile = b - D, c = tile * 64 + lane, off = wave * Q4_E + c;
++    unsigned long long target = 0;
++    if (tid == 0) target = (atomicAdd(&epoch.tickets, 1ull) / 32ull + 1ull) * D;
++    const uint8_t * base = Wu + (size_t) (wave * 32 + tile) * rgu_bytes;
++    uint32_t wu[4][17];
++    q8v4_load(base, lane, wu[0]);
++    q8v4_load(base + 4352, lane, wu[1]);
++    const float wc = w[off];
++    float x[NT], bias[NT], z[NT];
++#pragma unroll
++    for (int t = 0; t < NT; ++t) x[t] = R[t * 4 * Q4_E + off];
++    if (bo) {
++#pragma unroll
++        for (int t = 0; t < NT; ++t) {
++            bias[t] = bo[t * Q4_E + c];
++            z[t] = inj[t * 4 + wave];
++        }
++        r27_issue();
++#pragma unroll
++        for (int t = 0; t < NT; ++t) x[t] = fmaf(2.0f * (1.0f / (1.0f + expf(-z[t]))), bias[t], x[t]);
++    }
++    r27_issue();
++    if (tid == 0) {
++        while (__hip_atomic_load(&epoch.done, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target)
++            __builtin_amdgcn_s_sleep(1);
++        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
++    }
++    __syncthreads();
++    __builtin_amdgcn_buffer_wbinvl1();
++    __shared__ block_q8_1 yl[NT][Q4_RK / 32];
++    __shared__ float gs[NT][Q4_HC][64];
++    float xn[NT], lo[NT];
++#pragma unroll
++    for (int t = 0; t < NT; ++t) {
++        if (bo) R[t * 4 * Q4_E + off] = x[t];
++        xn[t] = __hip_atomic_load(scb + t * 4 + wave, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) * x[t] * wc;
++    }
++    r27_partials(part, tid, lo);
++    q8v4_load(base + 2*4352, lane, wu[2]);
++    r27_issue();
++#pragma unroll
++    for (int t = 0; t < NT; ++t) r27_store1(lo[t] / (1.0f + expf(-lo[t])), yl[t], tid);
++    __syncthreads();
++
++    float g[NT] = {};
++    r27_dot(wu[0], yl, 0, g);
++    r27_issue();
++    q8v4_load(base + 3*4352, lane, wu[3]);
++    r27_issue();
++#pragma unroll
++    for (int j = 1; j < 4; ++j) r27_dot(wu[j], yl, j, g);
++#pragma unroll
++    for (int t = 0; t < NT; ++t) gs[t][wave][lane] = xn[t] * (1.0f / (1.0f + expf(-g[t])));
++    __syncthreads();
++    if (wave < NT) {
++        float a = 0.0f;
++#pragma unroll
++        for (int k = 0; k < Q4_HC; ++k) a += gs[wave][k][lane];
++        a *= 1.0f / (float) Q4_HC;
++        xo[wave * Q4_E + c] = a;
++        q8_1_store_f(a, qo + wave * (Q4_E / 32), c);
++    } else if (wave == 3 && tile < NT && lane < Q4_HC) {
++        float pv[12], a = 0.0f;
++#pragma unroll
++        for (int q = 0; q < 12; ++q)
++            pv[q] = __hip_atomic_load(part + q*PS + tile*NL + Q4_RK + lane, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++#pragma unroll
++        for (int q = 0; q < 12; ++q) a += pv[q];
++        inj_new[tile * Q4_HC + lane] = a * 0.25f;
++    }
++}
++
++void q4_r27_hc(int nt, const uint8_t * Wd, size_t rg_bytes, const uint8_t * Wu, size_t rgu_bytes,
++        float * R, const float * bo, const float * inj, float * inj_new, const float * w, float * part,
++        float * scb, float eps, float * xo, block_q8_1 * qo, hipStream_t st) {
++    static const int logged = fprintf(stderr, "qwen4: G9_R27_HC=1 R6 inject mixer, first nt=%d\n", nt);
++    (void) logged;
++    auto * hc = nt == 1 ? k_q4_r27_hc<1> : nt == 2 ? k_q4_r27_hc<2> : k_q4_r27_hc<3>;
++    hc<<<52 + 32, 256, 0, st>>>(Wd, rg_bytes, Wu, rgu_bytes, R, bo, inj, inj_new, w, part, scb, eps, xo, qo);
++}
++} // namespace g9
+diff --git a/src/models/qwen4-35b-a3b/qwen4_r27_asm.inc b/src/models/qwen4-35b-a3b/qwen4_r27_asm.inc
+new file mode 100644
+index 0000000..d925afd
+--- /dev/null
++++ b/src/models/qwen4-35b-a3b/qwen4_r27_asm.inc
+@@ -0,0 +1,441 @@
++// Generated by gen_r27.py. gfx906, 64 lanes, 260 rows per column.
++
++static __device__ __forceinline__ void r27_sums(const float (&x)[1][8], unsigned peer, float (&ss)[1]) {
++    asm volatile(
++        "v_mul_f32_e32 %[s0], %[x01], %[x01]\n"
++        "v_fmac_f32_e32 %[s0], %[x00], %[x00]\n"
++        "v_fmac_f32_e32 %[s0], %[x02], %[x02]\n"
++        "v_fmac_f32_e32 %[s0], %[x03], %[x03]\n"
++        "v_fmac_f32_e32 %[s0], %[x04], %[x04]\n"
++        "v_fmac_f32_e32 %[s0], %[x05], %[x05]\n"
++        "v_fmac_f32_e32 %[s0], %[x06], %[x06]\n"
++        "v_fmac_f32_e32 %[s0], %[x07], %[x07]\n"
++        "ds_bpermute_b32 v0, %[peer], %[s0]\n"
++        "s_waitcnt lgkmcnt(0)\n"
++        "v_add_f32_e32 %[s0], %[s0], v0\n"
++        "ds_swizzle_b32 v0, %[s0] offset:0x401f\n"
++        "s_waitcnt lgkmcnt(0)\n"
++        "v_add_f32_e32 %[s0], %[s0], v0\n"
++        "s_nop 1\n"
++        "v_add_f32_dpp %[s0], %[s0], %[s0] row_shl:8 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "s_nop 1\n"
++        "v_add_f32_dpp %[s0], %[s0], %[s0] row_shl:4 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "s_nop 1\n"
++        "v_add_f32_dpp %[s0], %[s0], %[s0] row_shl:2 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "s_nop 1\n"
++        "v_add_f32_dpp %[s0], %[s0], %[s0] row_shl:1 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        : [s0]"=&v"(ss[0])
++        : [x00]"v"(x[0][0]),
++          [x01]"v"(x[0][1]),
++          [x02]"v"(x[0][2]),
++          [x03]"v"(x[0][3]),
++          [x04]"v"(x[0][4]),
++          [x05]"v"(x[0][5]),
++          [x06]"v"(x[0][6]),
++          [x07]"v"(x[0][7]),
++          [peer]"v"(peer)
++        : "memory", "v0");
++}
++
++static __device__ __forceinline__ void r27_sums(const float (&x)[2][8], unsigned peer, float (&ss)[2]) {
++    asm volatile(
++        "v_mul_f32_e32 %[s0], %[x01], %[x01]\n"
++        "v_mul_f32_e32 %[s1], %[x11], %[x11]\n"
++        "v_fmac_f32_e32 %[s0], %[x00], %[x00]\n"
++        "v_fmac_f32_e32 %[s1], %[x10], %[x10]\n"
++        "v_fmac_f32_e32 %[s0], %[x02], %[x02]\n"
++        "v_fmac_f32_e32 %[s1], %[x12], %[x12]\n"
++        "v_fmac_f32_e32 %[s0], %[x03], %[x03]\n"
++        "v_fmac_f32_e32 %[s1], %[x13], %[x13]\n"
++        "v_fmac_f32_e32 %[s0], %[x04], %[x04]\n"
++        "v_fmac_f32_e32 %[s1], %[x14], %[x14]\n"
++        "v_fmac_f32_e32 %[s0], %[x05], %[x05]\n"
++        "v_fmac_f32_e32 %[s1], %[x15], %[x15]\n"
++        "v_fmac_f32_e32 %[s0], %[x06], %[x06]\n"
++        "v_fmac_f32_e32 %[s1], %[x16], %[x16]\n"
++        "v_fmac_f32_e32 %[s0], %[x07], %[x07]\n"
++        "v_fmac_f32_e32 %[s1], %[x17], %[x17]\n"
++        "ds_bpermute_b32 v0, %[peer], %[s0]\n"
++        "ds_bpermute_b32 v1, %[peer], %[s1]\n"
++        "s_waitcnt lgkmcnt(0)\n"
++        "v_add_f32_e32 %[s0], %[s0], v0\n"
++        "v_add_f32_e32 %[s1], %[s1], v1\n"
++        "ds_swizzle_b32 v0, %[s0] offset:0x401f\n"
++        "ds_swizzle_b32 v1, %[s1] offset:0x401f\n"
++        "s_waitcnt lgkmcnt(0)\n"
++        "v_add_f32_e32 %[s0], %[s0], v0\n"
++        "v_add_f32_e32 %[s1], %[s1], v1\n"
++        "s_nop 0\n"
++        "v_add_f32_dpp %[s0], %[s0], %[s0] row_shl:8 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "v_add_f32_dpp %[s1], %[s1], %[s1] row_shl:8 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "s_nop 0\n"
++        "v_add_f32_dpp %[s0], %[s0], %[s0] row_shl:4 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "v_add_f32_dpp %[s1], %[s1], %[s1] row_shl:4 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "s_nop 0\n"
++        "v_add_f32_dpp %[s0], %[s0], %[s0] row_shl:2 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "v_add_f32_dpp %[s1], %[s1], %[s1] row_shl:2 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "s_nop 0\n"
++        "v_add_f32_dpp %[s0], %[s0], %[s0] row_shl:1 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "v_add_f32_dpp %[s1], %[s1], %[s1] row_shl:1 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        : [s0]"=&v"(ss[0]),
++          [s1]"=&v"(ss[1])
++        : [x00]"v"(x[0][0]),
++          [x01]"v"(x[0][1]),
++          [x02]"v"(x[0][2]),
++          [x03]"v"(x[0][3]),
++          [x04]"v"(x[0][4]),
++          [x05]"v"(x[0][5]),
++          [x06]"v"(x[0][6]),
++          [x07]"v"(x[0][7]),
++          [x10]"v"(x[1][0]),
++          [x11]"v"(x[1][1]),
++          [x12]"v"(x[1][2]),
++          [x13]"v"(x[1][3]),
++          [x14]"v"(x[1][4]),
++          [x15]"v"(x[1][5]),
++          [x16]"v"(x[1][6]),
++          [x17]"v"(x[1][7]),
++          [peer]"v"(peer)
++        : "memory", "v0", "v1");
++}
++
++static __device__ __forceinline__ void r27_sums(const float (&x)[3][8], unsigned peer, float (&ss)[3]) {
++    asm volatile(
++        "v_mul_f32_e32 %[s0], %[x01], %[x01]\n"
++        "v_mul_f32_e32 %[s1], %[x11], %[x11]\n"
++        "v_mul_f32_e32 %[s2], %[x21], %[x21]\n"
++        "v_fmac_f32_e32 %[s0], %[x00], %[x00]\n"
++        "v_fmac_f32_e32 %[s1], %[x10], %[x10]\n"
++        "v_fmac_f32_e32 %[s2], %[x20], %[x20]\n"
++        "v_fmac_f32_e32 %[s0], %[x02], %[x02]\n"
++        "v_fmac_f32_e32 %[s1], %[x12], %[x12]\n"
++        "v_fmac_f32_e32 %[s2], %[x22], %[x22]\n"
++        "v_fmac_f32_e32 %[s0], %[x03], %[x03]\n"
++        "v_fmac_f32_e32 %[s1], %[x13], %[x13]\n"
++        "v_fmac_f32_e32 %[s2], %[x23], %[x23]\n"
++        "v_fmac_f32_e32 %[s0], %[x04], %[x04]\n"
++        "v_fmac_f32_e32 %[s1], %[x14], %[x14]\n"
++        "v_fmac_f32_e32 %[s2], %[x24], %[x24]\n"
++        "v_fmac_f32_e32 %[s0], %[x05], %[x05]\n"
++        "v_fmac_f32_e32 %[s1], %[x15], %[x15]\n"
++        "v_fmac_f32_e32 %[s2], %[x25], %[x25]\n"
++        "v_fmac_f32_e32 %[s0], %[x06], %[x06]\n"
++        "v_fmac_f32_e32 %[s1], %[x16], %[x16]\n"
++        "v_fmac_f32_e32 %[s2], %[x26], %[x26]\n"
++        "v_fmac_f32_e32 %[s0], %[x07], %[x07]\n"
++        "v_fmac_f32_e32 %[s1], %[x17], %[x17]\n"
++        "v_fmac_f32_e32 %[s2], %[x27], %[x27]\n"
++        "ds_bpermute_b32 v0, %[peer], %[s0]\n"
++        "ds_bpermute_b32 v1, %[peer], %[s1]\n"
++        "ds_bpermute_b32 v2, %[peer], %[s2]\n"
++        "s_waitcnt lgkmcnt(0)\n"
++        "v_add_f32_e32 %[s0], %[s0], v0\n"
++        "v_add_f32_e32 %[s1], %[s1], v1\n"
++        "v_add_f32_e32 %[s2], %[s2], v2\n"
++        "ds_swizzle_b32 v0, %[s0] offset:0x401f\n"
++        "ds_swizzle_b32 v1, %[s1] offset:0x401f\n"
++        "ds_swizzle_b32 v2, %[s2] offset:0x401f\n"
++        "s_waitcnt lgkmcnt(0)\n"
++        "v_add_f32_e32 %[s0], %[s0], v0\n"
++        "v_add_f32_e32 %[s1], %[s1], v1\n"
++        "v_add_f32_e32 %[s2], %[s2], v2\n"
++        "v_add_f32_dpp %[s0], %[s0], %[s0] row_shl:8 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "v_add_f32_dpp %[s1], %[s1], %[s1] row_shl:8 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "v_add_f32_dpp %[s2], %[s2], %[s2] row_shl:8 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "v_add_f32_dpp %[s0], %[s0], %[s0] row_shl:4 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "v_add_f32_dpp %[s1], %[s1], %[s1] row_shl:4 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "v_add_f32_dpp %[s2], %[s2], %[s2] row_shl:4 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "v_add_f32_dpp %[s0], %[s0], %[s0] row_shl:2 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "v_add_f32_dpp %[s1], %[s1], %[s1] row_shl:2 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "v_add_f32_dpp %[s2], %[s2], %[s2] row_shl:2 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "v_add_f32_dpp %[s0], %[s0], %[s0] row_shl:1 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "v_add_f32_dpp %[s1], %[s1], %[s1] row_shl:1 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        "v_add_f32_dpp %[s2], %[s2], %[s2] row_shl:1 row_mask:0xf bank_mask:0xf bound_ctrl:1\n"
++        : [s0]"=&v"(ss[0]),
++          [s1]"=&v"(ss[1]),
++          [s2]"=&v"(ss[2])
++        : [x00]"v"(x[0][0]),
++          [x01]"v"(x[0][1]),
++          [x02]"v"(x[0][2]),
++          [x03]"v"(x[0][3]),
++          [x04]"v"(x[0][4]),
++          [x05]"v"(x[0][5]),
++          [x06]"v"(x[0][6]),
++          [x07]"v"(x[0][7]),
++          [x10]"v"(x[1][0]),
++          [x11]"v"(x[1][1]),
++          [x12]"v"(x[1][2]),
++          [x13]"v"(x[1][3]),
++          [x14]"v"(x[1][4]),
++          [x15]"v"(x[1][5]),
++          [x16]"v"(x[1][6]),
++          [x17]"v"(x[1][7]),
++          [x20]"v"(x[2][0]),
++          [x21]"v"(x[2][1]),
++          [x22]"v"(x[2][2]),
++          [x23]"v"(x[2][3]),
++          [x24]"v"(x[2][4]),
++          [x25]"v"(x[2][5]),
++          [x26]"v"(x[2][6]),
++          [x27]"v"(x[2][7]),
++          [peer]"v"(peer)
++        : "memory", "v0", "v1", "v2");
++}
++
++static __device__ __forceinline__ void r27_partials(const float * part, unsigned tid, float (&lo)[1]) {
++    asm volatile(
++        "v_lshlrev_b32_e32 v12, 2, %[tid]\n"
++        "v_mov_b32_e32 %[a0], 0\n"
++        "s_nop 2\n"
++        "global_load_dword v0, v12, %[p] glc\n"
++        "v_add_u32_e32 v12, 1040, v12\n"
++        "global_load_dword v1, v12, %[p] glc\n"
++        "v_add_u32_e32 v12, 1040, v12\n"
++        "global_load_dword v2, v12, %[p] glc\n"
++        "v_add_u32_e32 v12, 1040, v12\n"
++        "global_load_dword v3, v12, %[p] glc\n"
++        "v_add_u32_e32 v12, 1040, v12\n"
++        "global_load_dword v4, v12, %[p] glc\n"
++        "v_add_u32_e32 v12, 1040, v12\n"
++        "global_load_dword v5, v12, %[p] glc\n"
++        "v_add_u32_e32 v12, 1040, v12\n"
++        "global_load_dword v6, v12, %[p] glc\n"
++        "v_add_u32_e32 v12, 1040, v12\n"
++        "global_load_dword v7, v12, %[p] glc\n"
++        "v_add_u32_e32 v12, 1040, v12\n"
++        "global_load_dword v8, v12, %[p] glc\n"
++        "v_add_u32_e32 v12, 1040, v12\n"
++        "global_load_dword v9, v12, %[p] glc\n"
++        "v_add_u32_e32 v12, 1040, v12\n"
++        "global_load_dword v10, v12, %[p] glc\n"
++        "v_add_u32_e32 v12, 1040, v12\n"
++        "global_load_dword v11, v12, %[p] glc\n"
++        "s_waitcnt vmcnt(11)\n"
++        "v_add_f32_e32 %[a0], %[a0], v0\n"
++        "s_waitcnt vmcnt(10)\n"
++        "v_add_f32_e32 %[a0], %[a0], v1\n"
++        "s_waitcnt vmcnt(9)\n"
++        "v_add_f32_e32 %[a0], %[a0], v2\n"
++        "s_waitcnt vmcnt(8)\n"
++        "v_add_f32_e32 %[a0], %[a0], v3\n"
++        "s_waitcnt vmcnt(7)\n"
++        "v_add_f32_e32 %[a0], %[a0], v4\n"
++        "s_waitcnt vmcnt(6)\n"
++        "v_add_f32_e32 %[a0], %[a0], v5\n"
++        "s_waitcnt vmcnt(5)\n"
++        "v_add_f32_e32 %[a0], %[a0], v6\n"
++        "s_waitcnt vmcnt(4)\n"
++        "v_add_f32_e32 %[a0], %[a0], v7\n"
++        "s_waitcnt vmcnt(3)\n"
++        "v_add_f32_e32 %[a0], %[a0], v8\n"
++        "s_waitcnt vmcnt(2)\n"
++        "v_add_f32_e32 %[a0], %[a0], v9\n"
++        "s_waitcnt vmcnt(1)\n"
++        "v_add_f32_e32 %[a0], %[a0], v10\n"
++        "s_waitcnt vmcnt(0)\n"
++        "v_add_f32_e32 %[a0], %[a0], v11\n"
++        "v_mul_f32_e32 %[a0], 0x3e800000, %[a0]\n"
++        : [a0]"=&v"(lo[0])
++        : [p]"s"(part),
++          [tid]"v"(tid)
++        : "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12");
++}
++
++static __device__ __forceinline__ void r27_partials(const float * part, unsigned tid, float (&lo)[2]) {
++    asm volatile(
++        "v_lshlrev_b32_e32 v24, 2, %[tid]\n"
++        "v_mov_b32_e32 %[a0], 0\n"
++        "v_mov_b32_e32 %[a1], 0\n"
++        "s_nop 1\n"
++        "global_load_dword v0, v24, %[p] glc\n"
++        "global_load_dword v1, v24, %[p] offset:1040 glc\n"
++        "v_add_u32_e32 v24, 2080, v24\n"
++        "global_load_dword v2, v24, %[p] glc\n"
++        "global_load_dword v3, v24, %[p] offset:1040 glc\n"
++        "v_add_u32_e32 v24, 2080, v24\n"
++        "global_load_dword v4, v24, %[p] glc\n"
++        "global_load_dword v5, v24, %[p] offset:1040 glc\n"
++        "v_add_u32_e32 v24, 2080, v24\n"
++        "global_load_dword v6, v24, %[p] glc\n"
++        "global_load_dword v7, v24, %[p] offset:1040 glc\n"
++        "v_add_u32_e32 v24, 2080, v24\n"
++        "global_load_dword v8, v24, %[p] glc\n"
++        "global_load_dword v9, v24, %[p] offset:1040 glc\n"
++        "v_add_u32_e32 v24, 2080, v24\n"
++        "global_load_dword v10, v24, %[p] glc\n"
++        "global_load_dword v11, v24, %[p] offset:1040 glc\n"
++        "v_add_u32_e32 v24, 2080, v24\n"
++        "global_load_dword v12, v24, %[p] glc\n"
++        "global_load_dword v13, v24, %[p] offset:1040 glc\n"
++        "v_add_u32_e32 v24, 2080, v24\n"
++        "global_load_dword v14, v24, %[p] glc\n"
++        "global_load_dword v15, v24, %[p] offset:1040 glc\n"
++        "v_add_u32_e32 v24, 2080, v24\n"
++        "global_load_dword v16, v24, %[p] glc\n"
++        "global_load_dword v17, v24, %[p] offset:1040 glc\n"
++        "v_add_u32_e32 v24, 2080, v24\n"
++        "global_load_dword v18, v24, %[p] glc\n"
++        "global_load_dword v19, v24, %[p] offset:1040 glc\n"
++        "v_add_u32_e32 v24, 2080, v24\n"
++        "global_load_dword v20, v24, %[p] glc\n"
++        "global_load_dword v21, v24, %[p] offset:1040 glc\n"
++        "v_add_u32_e32 v24, 2080, v24\n"
++        "global_load_dword v22, v24, %[p] glc\n"
++        "global_load_dword v23, v24, %[p] offset:1040 glc\n"
++        "s_waitcnt vmcnt(22)\n"
++        "v_add_f32_e32 %[a0], %[a0], v0\n"
++        "v_add_f32_e32 %[a1], %[a1], v1\n"
++        "s_waitcnt vmcnt(20)\n"
++        "v_add_f32_e32 %[a0], %[a0], v2\n"
++        "v_add_f32_e32 %[a1], %[a1], v3\n"
++        "s_waitcnt vmcnt(18)\n"
++        "v_add_f32_e32 %[a0], %[a0], v4\n"
++        "v_add_f32_e32 %[a1], %[a1], v5\n"
++        "s_waitcnt vmcnt(16)\n"
++        "v_add_f32_e32 %[a0], %[a0], v6\n"
++        "v_add_f32_e32 %[a1], %[a1], v7\n"
++        "s_waitcnt vmcnt(14)\n"
++        "v_add_f32_e32 %[a0], %[a0], v8\n"
++        "v_add_f32_e32 %[a1], %[a1], v9\n"
++        "s_waitcnt vmcnt(12)\n"
++        "v_add_f32_e32 %[a0], %[a0], v10\n"
++        "v_add_f32_e32 %[a1], %[a1], v11\n"
++        "s_waitcnt vmcnt(10)\n"
++        "v_add_f32_e32 %[a0], %[a0], v12\n"
++        "v_add_f32_e32 %[a1], %[a1], v13\n"
++        "s_waitcnt vmcnt(8)\n"
++        "v_add_f32_e32 %[a0], %[a0], v14\n"
++        "v_add_f32_e32 %[a1], %[a1], v15\n"
++        "s_waitcnt vmcnt(6)\n"
++        "v_add_f32_e32 %[a0], %[a0], v16\n"
++        "v_add_f32_e32 %[a1], %[a1], v17\n"
++        "s_waitcnt vmcnt(4)\n"
++        "v_add_f32_e32 %[a0], %[a0], v18\n"
++        "v_add_f32_e32 %[a1], %[a1], v19\n"
++        "s_waitcnt vmcnt(2)\n"
++        "v_add_f32_e32 %[a0], %[a0], v20\n"
++        "v_add_f32_e32 %[a1], %[a1], v21\n"
++        "s_waitcnt vmcnt(0)\n"
++        "v_add_f32_e32 %[a0], %[a0], v22\n"
++        "v_add_f32_e32 %[a1], %[a1], v23\n"
++        "v_mul_f32_e32 %[a0], 0x3e800000, %[a0]\n"
++        "v_mul_f32_e32 %[a1], 0x3e800000, %[a1]\n"
++        : [a0]"=&v"(lo[0]),
++          [a1]"=&v"(lo[1])
++        : [p]"s"(part),
++          [tid]"v"(tid)
++        : "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24");
++}
++
++static __device__ __forceinline__ void r27_partials(const float * part, unsigned tid, float (&lo)[3]) {
++    asm volatile(
++        "v_lshlrev_b32_e32 v24, 2, %[tid]\n"
++        "v_mov_b32_e32 %[a0], 0\n"
++        "v_mov_b32_e32 %[a1], 0\n"
++        "v_mov_b32_e32 %[a2], 0\n"
++        "s_nop 0\n"
++        "global_load_dword v0, v24, %[p] glc\n"
++        "global_load_dword v1, v24, %[p] offset:1040 glc\n"
++        "global_load_dword v2, v24, %[p] offset:2080 glc\n"
++        "v_add_u32_e32 v24, 3120, v24\n"
++        "global_load_dword v3, v24, %[p] glc\n"
++        "global_load_dword v4, v24, %[p] offset:1040 glc\n"
++        "global_load_dword v5, v24, %[p] offset:2080 glc\n"
++        "v_add_u32_e32 v24, 3120, v24\n"
++        "global_load_dword v6, v24, %[p] glc\n"
++        "global_load_dword v7, v24, %[p] offset:1040 glc\n"
++        "global_load_dword v8, v24, %[p] offset:2080 glc\n"
++        "v_add_u32_e32 v24, 3120, v24\n"
++        "global_load_dword v9, v24, %[p] glc\n"
++        "global_load_dword v10, v24, %[p] offset:1040 glc\n"
++        "global_load_dword v11, v24, %[p] offset:2080 glc\n"
++        "v_add_u32_e32 v24, 3120, v24\n"
++        "global_load_dword v12, v24, %[p] glc\n"
++        "global_load_dword v13, v24, %[p] offset:1040 glc\n"
++        "global_load_dword v14, v24, %[p] offset:2080 glc\n"
++        "v_add_u32_e32 v24, 3120, v24\n"
++        "global_load_dword v15, v24, %[p] glc\n"
++        "global_load_dword v16, v24, %[p] offset:1040 glc\n"
++        "global_load_dword v17, v24, %[p] offset:2080 glc\n"
++        "v_add_u32_e32 v24, 3120, v24\n"
++        "global_load_dword v18, v24, %[p] glc\n"
++        "global_load_dword v19, v24, %[p] offset:1040 glc\n"
++        "global_load_dword v20, v24, %[p] offset:2080 glc\n"
++        "v_add_u32_e32 v24, 3120, v24\n"
++        "global_load_dword v21, v24, %[p] glc\n"
++        "global_load_dword v22, v24, %[p] offset:1040 glc\n"
++        "global_load_dword v23, v24, %[p] offset:2080 glc\n"
++        "s_waitcnt vmcnt(21)\n"
++        "v_add_f32_e32 %[a0], %[a0], v0\n"
++        "v_add_f32_e32 %[a1], %[a1], v1\n"
++        "v_add_f32_e32 %[a2], %[a2], v2\n"
++        "v_add_u32_e32 v24, 3120, v24\n"
++        "global_load_dword v0, v24, %[p] glc\n"
++        "global_load_dword v1, v24, %[p] offset:1040 glc\n"
++        "global_load_dword v2, v24, %[p] offset:2080 glc\n"
++        "s_waitcnt vmcnt(21)\n"
++        "v_add_f32_e32 %[a0], %[a0], v3\n"
++        "v_add_f32_e32 %[a1], %[a1], v4\n"
++        "v_add_f32_e32 %[a2], %[a2], v5\n"
++        "v_add_u32_e32 v24, 3120, v24\n"
++        "global_load_dword v3, v24, %[p] glc\n"
++        "global_load_dword v4, v24, %[p] offset:1040 glc\n"
++        "global_load_dword v5, v24, %[p] offset:2080 glc\n"
++        "s_waitcnt vmcnt(21)\n"
++        "v_add_f32_e32 %[a0], %[a0], v6\n"
++        "v_add_f32_e32 %[a1], %[a1], v7\n"
++        "v_add_f32_e32 %[a2], %[a2], v8\n"
++        "v_add_u32_e32 v24, 3120, v24\n"
++        "global_load_dword v6, v24, %[p] glc\n"
++        "global_load_dword v7, v24, %[p] offset:1040 glc\n"
++        "global_load_dword v8, v24, %[p] offset:2080 glc\n"
++        "s_waitcnt vmcnt(21)\n"
++        "v_add_f32_e32 %[a0], %[a0], v9\n"
++        "v_add_f32_e32 %[a1], %[a1], v10\n"
++        "v_add_f32_e32 %[a2], %[a2], v11\n"
++        "v_add_u32_e32 v24, 3120, v24\n"
++        "global_load_dword v9, v24, %[p] glc\n"
++        "global_load_dword v10, v24, %[p] offset:1040 glc\n"
++        "global_load_dword v11, v24, %[p] offset:2080 glc\n"
++        "s_waitcnt vmcnt(21)\n"
++        "v_add_f32_e32 %[a0], %[a0], v12\n"
++        "v_add_f32_e32 %[a1], %[a1], v13\n"
++        "v_add_f32_e32 %[a2], %[a2], v14\n"
++        "s_waitcnt vmcnt(18)\n"
++        "v_add_f32_e32 %[a0], %[a0], v15\n"
++        "v_add_f32_e32 %[a1], %[a1], v16\n"
++        "v_add_f32_e32 %[a2], %[a2], v17\n"
++        "s_waitcnt vmcnt(15)\n"
++        "v_add_f32_e32 %[a0], %[a0], v18\n"
++        "v_add_f32_e32 %[a1], %[a1], v19\n"
++        "v_add_f32_e32 %[a2], %[a2], v20\n"
++        "s_waitcnt vmcnt(12)\n"
++        "v_add_f32_e32 %[a0], %[a0], v21\n"
++        "v_add_f32_e32 %[a1], %[a1], v22\n"
++        "v_add_f32_e32 %[a2], %[a2], v23\n"
++        "s_waitcnt vmcnt(9)\n"
++        "v_add_f32_e32 %[a0], %[a0], v0\n"
++        "v_add_f32_e32 %[a1], %[a1], v1\n"
++        "v_add_f32_e32 %[a2], %[a2], v2\n"
++        "s_waitcnt vmcnt(6)\n"
++        "v_add_f32_e32 %[a0], %[a0], v3\n"
++        "v_add_f32_e32 %[a1], %[a1], v4\n"
++        "v_add_f32_e32 %[a2], %[a2], v5\n"
++        "s_waitcnt vmcnt(3)\n"
++        "v_add_f32_e32 %[a0], %[a0], v6\n"
++        "v_add_f32_e32 %[a1], %[a1], v7\n"
++        "v_add_f32_e32 %[a2], %[a2], v8\n"
++        "s_waitcnt vmcnt(0)\n"
++        "v_add_f32_e32 %[a0], %[a0], v9\n"
++        "v_add_f32_e32 %[a1], %[a1], v10\n"
++        "v_add_f32_e32 %[a2], %[a2], v11\n"
++        "v_mul_f32_e32 %[a0], 0x3e800000, %[a0]\n"
++        "v_mul_f32_e32 %[a1], 0x3e800000, %[a1]\n"
++        "v_mul_f32_e32 %[a2], 0x3e800000, %[a2]\n"
++        : [a0]"=&v"(lo[0]),
++          [a1]"=&v"(lo[1]),
++          [a2]"=&v"(lo[2])
++        : [p]"s"(part),
++          [tid]"v"(tid)
++        : "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24");
++}
