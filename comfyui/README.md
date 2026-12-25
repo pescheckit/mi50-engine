@@ -99,8 +99,15 @@ Our own custom nodes, one file each in [nodes/](nodes/):
 - `fused_silu_gate.py`: Qwen-Image's SwiGLU and Z-Image's `nan_to_num(silu(w1 x) * w3 x)` in one Triton kernel with
   the same roundings (equal to `F.silu` for all 65536 fp16 inputs). Qwen-Image 106.9 -> 104.5 s with the cast node.
   `FUSED_SILU_GATE=0` disables.
-- `ltx_text_projection_gpu.py`: LTX-2.5's text projection (`DualLinearProjection`, ~8 s a new prompt on the CPU) on
-  the card in Triton with the CPU's exact summation order, with a self-check against the CPU result at the first call; on a mismatch it logs
+- `pinned_offload.py`: ComfyUI's partial unload copies weights off the card into fresh pageable memory and pins them
+  afterwards; its load unpins and copies from pageable memory (3-5 GB/s, against 28.6 GB/s pinned). This keeps one
+  pinned buffer per offloaded weight, so both copies run pinned, same bytes. Qwen-Image moves 6.9 GB of its text
+  encoder off and back for every new prompt: unload 3.05 -> 0.13 s. The buffers stay for the life of the model, capped
+  by `PINNED_OFFLOAD_MAX_GB` (48). `PINNED_OFFLOAD=0` disables.
+- `text_encoder_deterministic.py` no longer NaN-fills new tensors during the encode (deterministic mode does that,
+  including the encoder's load buffers): -1.1 s a new prompt. `TE_DETERMINISTIC_FILL=1` keeps the fill.
+- `ltx_text_projection_gpu.py`: LTX-2.5's text projection (`DualLinearProjection`, 6-7 s a new prompt on the CPU) on
+  the card in Triton with the CPU's exact summation order: 0.3 s, a new prompt's text encode ~9 -> 2.6 s, with a self-check against the CPU result at the first call; on a mismatch it logs
   `SELF-CHECK FAILED` and falls back to the CPU path (threaded by `ltx_text_projection_threads`). Pinned to the
   source it replaces. `LTX_TE_GPU=0` disables.
 - `ltx_audio_decode_async.py`: when the audio VAE sits on another card than the video VAE, the audio decode runs on
@@ -210,6 +217,10 @@ by eye and by pixels.
 | Attention with 2 waves per SIMD (512 threads, same 128x64 tile and 64 KB LDS, 125 VGPR), written to keep the old kernel's exact FMA contraction (2026-12-25) | bit-identical on 16 shapes (LTX, Qwen-Image, Z-Image, batch 2, ragged) and end to end (Z-Image, Qwen-Image pixel diff 0). Kernel +2.5-4.6 %; Z-Image 32.25 -> 32.2 s, Qwen-Image 106.8 -> 106.2 s | not used: under 1 % a picture, and exactness depends on copying where the compiler fused the old kernel's multiply-adds, to recheck on every hipcc change. Attention here is bound by LDS reads (one b128 read costs 8 clocks a wave), not by waves |
 | Software-pipelined fp16 GEMM: next tile's LDS store and global loads moved into the k-loop, ping-pong LDS, LDS-only barrier (2026-12-25) | all variants bit-identical, all 1.5-5 % slower: ping-pong needs 145-256 VGPR (1 block per CU or spills), the mid-tile variant fits at 125 VGPR but the compiler schedules the inner loop worse. A pure dot2 loop issues at 12.3-12.7 TMAC/s at 8 waves per CU; GPU-Tuning's GEMM reaches 8.75-9.05 (72 %). Ablation: ~12 % of its time is global loads and the barrier | not used. The rest would need hand-written ISA or a 3-stage pipeline with BK=16: days, uncertain |
 | LTX-2.5 round 3 (2026-12-25), cards 6+7, 225 W: `ltx_text_projection_gpu`, `ltx_audio_decode_async`, `ltx_split2` | small clip 108.0 -> 79.4 s, new prompt 113.9 -> 82.2 s (-28 %); full 1024x768 123.1 s, new prompt 124.9 s against 175.9 / 183.5 s (-30 %). Stock now runs out of memory in the full-size video decode on cuda:0 (3.75 GiB, fragmented); with the split it does not. Peak host RAM the same (~113 GB). Video and audio identical | used |
+| Qwen-Image new prompt (2026-12-25): ~116 s against ~107 s for the same prompt with a new seed | ~7.5 s of the gap is the text encoder (6.86 GB) moved off the card and back at 3-4 GB/s, plus a NaN fill of its load buffers | `pinned_offload` and the fill fix |
+| `pinned_offload` + no NaN fill, cards 4/5 swapped, 3 new prompts per arm | Qwen-Image new prompt 114.3 -> 109.4 s (-4.2 %); LTX small, new prompts 138.1/129.4 -> 131.8/126.5 s; SeedVR2 after LTX unchanged. Identical (12 comparisons) | used |
+| HBM clock forced to 800 MHz at 225 W, to give the core clock headroom; `HSA_ENABLE_INTERRUPT=0`; Qwen's negative at cfg 1 from `ConditioningZeroOut` | +10 MHz core, Qwen 0.6-1 % slower; no change; identical but -0.3-0.5 s | not used |
+| LTX round 3, tried: PR18581 tile feathering, `HSA_ENABLE_INTERRUPT=0`, GPU-side event waits in the split's K/V exchange | the PR's `addcmul_` fuses the multiply-add (~20 % of blended values differ by up to 1.8e-7); an exact per-tile-shape mask cache blends 281 -> 50 ms a tile but `ltx_vae_pipeline` already hides the blend (79.4 vs 81.2 s). The other two: no change | not used. The split gives 1.3-1.7x, not 2x: stage 1 is bound by host memory bandwidth (~63 GB of streamed blocks a step at 22-26 GiB/s, no peer access between the cards), stage 2 by the K/V syncs |
 | Image round 3 (2026-12-25), profile per step at 768x768 | Z-Image: GEMM 83.5 %, attention 13.1 %, everything else 3.4 %, no CPU gaps. Qwen-Image: GEMM 82.7 %, attention 10.8 %, bf16 -> fp16 weight casts 4.6 % | the casts were the only sizeable non-kernel item: `fast_weight_cast` |
 | fp16 GEMM: tail wave on smaller tiles, hipcc scheduler options, XOR-swizzled LDS rows | all bit-identical, none faster than -1.1 % on one shape, most slower | not used: bank conflicts and scheduling are not what limits it |
 | SeedVR2 DiT fully resident (`MEM_ESTIMATES=1 MEM_EST_VAE=0`) | sampling 22.5 -> 22.1 s, decode on the same card 23-26 s | not used |
