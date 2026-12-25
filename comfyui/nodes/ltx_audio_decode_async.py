@@ -10,7 +10,8 @@ video decode. Same model, same card, same kernels, so the waveform is bit-identi
 While the worker runs, its model is added to `keep_loaded` of every `free_memory` call, so the video side can never
 unload it mid-decode, and the worker's own `load_models_gpu` call is skipped (the model was loaded just before).
 Only when the audio VAE sits on another card than ComfyUI's main device (the LTX workflows put it on cuda:1);
-LTX_AUDIO_ASYNC=0 disables, =force overlaps on one card too.
+Off by default (LTX_AUDIO_ASYNC=1 enables, =force overlaps on one card too): the worker thread and the video decode
+race over current_loaded_models, which crashed cleanup_models_gc together with ltx_split2.
 """
 import asyncio
 import logging
@@ -24,7 +25,7 @@ import comfy.model_management as mm
 import comfy.model_prefetch
 
 NODE_CLASS_MAPPINGS = {}
-_MODE = os.environ.get("LTX_AUDIO_ASYNC", "1")
+_MODE = os.environ.get("LTX_AUDIO_ASYNC", "0")
 _local = threading.local()
 _inflight = []
 

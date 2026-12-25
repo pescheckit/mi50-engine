@@ -110,8 +110,10 @@ Our own custom nodes, one file each in [nodes/](nodes/):
   the card in Triton with the CPU's exact summation order: 0.3 s, a new prompt's text encode ~9 -> 2.6 s, with a self-check against the CPU result at the first call; on a mismatch it logs
   `SELF-CHECK FAILED` and falls back to the CPU path (threaded by `ltx_text_projection_threads`). Pinned to the
   source it replaces. `LTX_TE_GPU=0` disables.
-- `ltx_audio_decode_async.py`: when the audio VAE sits on another card than the video VAE, the audio decode runs on
-  its own thread during the video decode. `LTX_AUDIO_ASYNC=0` disables.
+- `ltx_audio_decode_async.py` (off unless `LTX_AUDIO_ASYNC=1`): when the audio VAE sits on another card than the video
+  VAE, the audio decode runs on its own thread during the video decode, -2.4 s a clip. Off because the two threads
+  race over ComfyUI's loaded-model list: with `ltx_split2` the video decode's `cleanup_models_gc` hit a half-unloaded
+  model (`'NoneType' object is not callable`) and the prompt worker thread died.
 - `ltx_split2.py` (off unless `LTX_SPLIT_DEVICE=cuda:1`): every LTX-2.5 model call computed on two cards at once, split
   by video frames; the second card (which holds Gemma and the VAEs and idles during sampling) takes the second half
   and streams its own block weights. Only K and V cross over, at the self- and video->audio attention, through pinned
@@ -324,6 +326,11 @@ it (Z-Image does, Qwen-Image 2.1 and LTX do not).
 ## Still open
 
 - Fused Z-Image kernels: built and measured (above), off because the output differs slightly.
+- LTX-2.5 full size (1024x768, `ltx-i2v-fast.json`, DisTorch2 16 GB, video VAE on cuda:0): the first clip after a
+  start runs (191-195 s cold), every next one runs out of memory in the first video decode tile on cuda:0 (3.75 GiB
+  asked, 2.6 GiB free, 7.65 GiB reserved but unallocated), with or without `ltx_split2`. `torch.cuda.empty_cache()`
+  and a retry of the tile do not free it, so the reserved blocks are in use by something that outlives the run.
+  ComfyUI then unloads everything and the next clip fails the same way. The small clip is not affected.
 - SeedVR2 7B on a whole 121-frame clip with the chunk and VAE nodes over two cards, and 4K.
 - Some LTX-2.5 runs in test containers took 280-291 s warm (stage 2 43 s a step, cards at ~60 W) where the same
   workflow normally takes 117-126 s. It happened with the MultiGPU loaders putting the text encoder and VAE on cuda:1
