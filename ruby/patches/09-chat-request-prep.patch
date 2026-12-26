@@ -1,0 +1,138 @@
+A chat request's host work before the first token: 264-290 -> 82 ms at 98K tokens, the same prompt tokens.
+
+Each /v1/chat/completions request renders and tokenizes the whole conversation before the engine sees it; in an agent's
+follow-up turn on a long conversation that was more than half of the time to first token (98K tokens, 300 new: 0.50 s
+wall, 0.225 s of it reading on the GPU). Measured in prepare(): template 10 ms, prompt_tokens 127 ms, sys_boundary
+130 ms. Two causes:
+- prompt_runs tokenized every user/tool part twice (special tokens parsed and not) to see whether it holds a literal
+  special token, then a third time as part of the run. Only control (and unknown) tokens differ between the two
+  (user-defined ones are split out either way, llama_vocab tokenizer_st_partition), so a part without the text of
+  one is now added to the run directly (G9_INPUT_QUICK=0: as before).
+- sys_boundary (the system-prompt checkpoint) renders and tokenizes the whole conversation once more, every turn, to
+  find a boundary that depends only on the system messages, the tools, the first other message and the request's
+  template settings. Its answer is now kept under exactly those (and the day, for templates that print a date), 16
+  entries, and reused only when the prompt's tokens up to just past the boundary are also the same as when it was
+  found (G9_SYS_CACHE=0: as before).
+Wall time to first token, 300-token follow-ups at 98K: 0.50 / 0.54 -> 0.32 / 0.33 s (GPU read unchanged); the saving
+is ~2.7 ms per 1K tokens of conversation on every turn. Same prompt token counts and reply hashes in seeds.py,
+code.py, answers.py, the 90K agent turns and a tools/system-prompt probe that changes the system prompt, a tool, the
+first message, thinking and a literal <|im_start|> in the input; the same sys checkpoint positions as computed.
+diff --git a/src/text/prompt_runs.h b/src/text/prompt_runs.h
+index 362a9fd..3756bb8 100644
+--- a/src/text/prompt_runs.h
++++ b/src/text/prompt_runs.h
+@@ -4,6 +4,9 @@
+ #include "chat.h"
+ #include "common.h"
+ #include <cstdlib>
++#include <mutex>
++#include <string>
++#include <vector>
+ 
+ namespace g9 {
+ inline bool whole_prompt() {
+@@ -11,6 +14,30 @@ inline bool whole_prompt() {
+     return whole;
+ }
+ 
++// p6: whether s holds the text of a control (or unknown) token, the only tokens that parse_special adds to the
++// pre-split (user-defined ones are split out either way, llama_vocab::impl::tokenizer_st_partition). Without one the
++// two tokenizations are the same, and input of 100K tokens is not tokenized twice more to find that out.
++inline bool has_control_text(const llama_vocab * vocab, const std::string & s) {
++    static std::mutex mu;
++    static const llama_vocab * seen = nullptr;
++    static std::vector<std::string> texts;
++    {
++        std::lock_guard<std::mutex> lk(mu);
++        if (seen != vocab) {
++            texts.clear();
++            const int n = llama_vocab_n_tokens(vocab);
++            for (llama_token id = 0; id < n; ++id) {
++                if (!(llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) continue;
++                const char * t = llama_vocab_get_text(vocab, id);
++                if (t && *t) texts.emplace_back(t);
++            }
++            seen = vocab;
++        }
++    }
++    for (const auto & t : texts) if (s.find(t) != std::string::npos) return true;
++    return false;
++}
++
+ // When supplied, plain holds the already computed literal tokens, without BOS.
+ // The callback consumes them immediately. A null marker denotes a text-only request.
+ template<class TextFn, class MediaFn>
+@@ -27,6 +54,8 @@ void prompt_runs(const llama_vocab * vocab, const common_chat_params & p, const
+         if (!whole_prompt()) { text(s, !input, nullptr); return; }
+         if (!input) { run += s; return; }
+         // A literal special token in user input must not be interpreted as template syntax.
++        static const bool quick = !getenv("G9_INPUT_QUICK") || atoi(getenv("G9_INPUT_QUICK")) != 0;
++        if (quick && !has_control_text(vocab, s)) { run += s; return; }
+         const auto plain = common_tokenize(vocab, s, false, false);
+         if (plain == common_tokenize(vocab, s, false, true)) { run += s; return; }
+         flush();
+diff --git a/tools/g9-server.cpp b/tools/g9-server.cpp
+index f039063..3f07008 100644
+--- a/tools/g9-server.cpp
++++ b/tools/g9-server.cpp
+@@ -61,6 +61,7 @@
+ #include <chrono>
+ #include <cstdio>
+ #include <ctime>
++#include <list>
+ #include <functional>
+ #include <memory>
+ #include <mutex>
+@@ -3598,10 +3599,40 @@ int main(int argc, char ** argv) {
+     // first other message's text changed; the boundary is where the two token lists part (inside that message's header,
+     // the same for every conversation with this system prompt and tools). 0 when there is nothing before that message,
+     // or under 256 tokens.
++    // p6: sys_boundary renders the whole conversation again and tokenizes it (130 ms at 100K tokens) to find one
++    // boundary that depends only on the system messages, the tools, the first other message and the settings. The
++    // answer is kept under exactly those (G9_SYS_CACHE=0: off) and reused when the prompt's tokens up to just past the
++    // boundary are also the same as when it was found, so it is the boundary the render would give.
++    struct SysHit { std::string key; std::vector<int32_t> head; int b; };
++    static std::mutex sys_mu;
++    static std::list<SysHit> sys_lru;
++    static const bool sys_cache = !getenv("G9_SYS_CACHE") || atoi(getenv("G9_SYS_CACHE")) != 0;
+     auto sys_boundary = [&](common_chat_templates_inputs in, const std::vector<int32_t> & toks) -> int {
+         size_t i = 0;
+         while (i < in.messages.size() && (in.messages[i].role == "system" || in.messages[i].role == "developer")) ++i;
+         if (i >= in.messages.size() || (i == 0 && in.tools.empty())) return 0;
++        std::string key;
++        if (sys_cache) {
++            for (size_t k = 0; k <= i; ++k) { key += in.messages[k].to_json_oaicompat().dump(); key += '\x1e'; }
++            for (const auto & t : in.tools) { key += t.name; key += '\x1f'; key += t.description; key += '\x1f'; key += t.parameters; key += t.defer_loading ? "1" : "0"; key += '\x1e'; }
++            char fl[64];
++            snprintf(fl, sizeof fl, "%d%d%d%d%d%d%d", (int) in.add_generation_prompt, (int) in.continue_final_message, (int) in.tool_choice,
++                     (int) in.parallel_tool_calls, (int) in.reasoning_format, (int) in.enable_thinking, (int) in.force_pure_content);
++            key += fl;
++            for (const auto & kv : in.chat_template_kwargs) { key += kv.first; key += '='; key += kv.second; key += '\x1e'; }
++            const std::time_t tt = std::chrono::system_clock::to_time_t(in.now);
++            std::tm tm{}; localtime_r(&tt, &tm);
++            char day[16]; strftime(day, sizeof day, "%Y-%m-%d", &tm);
++            key += day; key += in.grammar; key += in.json_schema;
++            std::lock_guard<std::mutex> lk(sys_mu);
++            for (auto it = sys_lru.begin(); it != sys_lru.end(); ++it) {
++                if (it->key != key || toks.size() < it->head.size() || !std::equal(it->head.begin(), it->head.end(), toks.begin())) continue;
++                sys_lru.splice(sys_lru.begin(), sys_lru, it);
++                const int b = sys_lru.front().b;
++                if (getenv("G9_SYS_CHECKPOINT_LOG")) fprintf(stderr, "g9-server: sys checkpoint at %d of %zu tokens (kept)\n", b, toks.size());
++                return b >= 256 && b < (int) toks.size() - 1 ? b : 0;
++            }
++        }
+         common_chat_msg & mm = in.messages[i];
+         if (!mm.content.empty()) mm.content.insert(0, "~#");
+         else if (!mm.content_parts.empty()) mm.content_parts[0].text.insert(0, "~#");
+@@ -3613,6 +3644,11 @@ int main(int argc, char ** argv) {
+         if (getenv("G9_SYS_CHECKPOINT_LOG"))
+             fprintf(stderr, "g9-server: sys checkpoint at %d of %zu tokens (%.1f ms)\n", b, toks.size(),
+                     std::chrono::duration<double, std::milli>(clk::now() - t0).count());
++        if (sys_cache && (size_t) b < toks.size()) {   // kept with the prompt's tokens through the first one that differs
++            std::lock_guard<std::mutex> lk(sys_mu);
++            sys_lru.push_front(SysHit{key, std::vector<int32_t>(toks.begin(), toks.begin() + b + 1), b});
++            if (sys_lru.size() > 16) sys_lru.pop_back();
++        }
+         return b >= 256 && b < (int) toks.size() - 1 ? b : 0;
+     };
+     auto prepare = [&](json body) {
