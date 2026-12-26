@@ -1,0 +1,215 @@
+Prompt chunks: the routed experts on a second stream with a hardware queue of its own, next to the shared expert
+(G9_MOE_SIDE, default 1; 0: one stream).
+
+In a prompt chunk's MoE layer everything ran on st_, one kernel after another, and the routed part leaves the card mostly
+idle for stretches: k_moe_group is one block, k_moe_route and k_moe_rows are short, and the item GEMMs end in partial
+rounds. The routed part (router GEMM, route, k_moe_group, k_moe_rows, gate/up items, SwiGLU, down items) now runs on
+moe_st_ (stream_own_queue(0): a CU-masked stream gets a hardware queue of its own, so its kernels really run beside
+st_'s). The shared expert stays on st_ with gemm_, so G9_HC_PQ's pre-quantised rows still feed it. An event forks
+moe_st_ off st_ once x and its q8_1 rows are written, and st_ waits for moe_st_ before k_moe_out. The two sides share
+no buffer they write (shared expert: gemm_'s own, fg_ fu_ fh_ msh_; routed: mlog_ msel_ mrow_ myq_ mg_ mu_ mhq_ mdn_)
+and both only read x and q8_. Every kernel gets the same inputs, so every value is the same. Used for nt > mv_cols_
+on one card (no row split, layer split or tensor split).
+In the model against 02-22 + 23 (card 6, alternating order): cold reads 2-20K 2202 -> 2228.5 tok/s (+1.2 %, all
+reply hashes the same). ab.py: agent first prompt +1.0 %, follow-ups +0.4 %, decode the same. All reply hashes the
+same, answers.py passes, drafts identical on 29/29 requests (G9_LOOKUP=0).
+
+diff --git a/src/models/qwen3.8-27b/qwen35.h b/src/models/qwen3.8-27b/qwen35.h
+index 70044e8..683feff 100644
+--- a/src/models/qwen3.8-27b/qwen35.h
++++ b/src/models/qwen3.8-27b/qwen35.h
+@@ -384,6 +384,8 @@ private:
+     Weights wf_;                           // the far card's layers
+     std::vector<DevBuf *> reg_;
+     std::vector<DevBuf> alt_;              // the other card's copies of reg_
++    hipStream_t moe_st_ = nullptr;                  // G9_MOE_SIDE: a prompt chunk's routed experts (layer_moe)
++    hipEvent_t moe_ev_[2] = {nullptr, nullptr};     // fork, join
+     hipStream_t alt_st_ = nullptr;
+     std::unique_ptr<Gemm> alt_gemm_;
+     DevBuf alt_cl_;                        // the far card's commit table
+diff --git a/src/models/qwen3.8-27b/qwen35.hip b/src/models/qwen3.8-27b/qwen35.hip
+index fab605e..69cfedf 100644
+--- a/src/models/qwen3.8-27b/qwen35.hip
++++ b/src/models/qwen3.8-27b/qwen35.hip
+@@ -3427,6 +3427,8 @@ const float * Qwen35::Vv(const std::string & n) const {
+ }
+ 
+ Qwen35::~Qwen35() {
++    if (moe_st_) { (void) hipStreamSynchronize(moe_st_); (void) hipStreamDestroy(moe_st_); }
++    for (auto & e : moe_ev_) if (e) (void) hipEventDestroy(e);
+     if (ts_) {
+         ts_->worker.reset();
+         G9_CK(hipSetDevice(ts_->comm.dev[1]));
+@@ -3895,6 +3897,22 @@ void Qwen35::layer_moe(int il, int nt) {
+     float * gp = mg_.as<float>(), * up = mrg ? gp + F : mu_.as<float>();
+     const float * x = xn_.as<float>();
+     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, E, nt, st_); q8_src_ = x; }
++    // G9_MOE_SIDE (default 1; 0: one stream): a prompt chunk's routed experts (router, route, rows, expert GEMMs) on a second
++    // stream with a hardware queue of its own, next to the shared expert on st_: k_moe_group is one block and the item
++    // GEMMs' last rounds leave most CUs idle. Separate buffers (the shared expert: gemm_'s, fg_ fu_ fh_ msh_; the routed
++    // part: mlog_ msel_ mrow_ myq_ mg_ mu_ mhq_ mdn_), both read x / q8_; k_moe_out waits for both. Results unchanged.
++    static const bool side_on = !getenv("G9_MOE_SIDE") || atoi(getenv("G9_MOE_SIDE")) != 0;
++    const bool side = side_on && nt > mv_cols_ && !rs && !split_ && !comm_ && !ts_;
++    hipStream_t ms = st_;
++    if (side) {
++        if (!moe_st_) {
++            moe_st_ = stream_own_queue(0);
++            for (auto & e : moe_ev_) G9_CK(hipEventCreateWithFlags(&e, hipEventDisableTiming));
++        }
++        G9_CK(hipEventRecord(moe_ev_[0], st_));
++        G9_CK(hipStreamWaitEvent(moe_st_, moe_ev_[0], 0));
++        ms = moe_st_;
++    }
+     // 1. router logits in fp32 (the file's fp32 / bf16 weights; an fp16 GEMM could reorder near ties), softmax top K
+     static const bool rgemm = !getenv("G9_ROUTER_GEMM") || atoi(getenv("G9_ROUTER_GEMM")) != 0;   // prefill: tiled GEMM router (0: the matvec, A/B)
+     if (Wr32 && rgemm && nt > mv_cols_ && E % 32 == 0)
+@@ -3904,19 +3922,19 @@ void Qwen35::layer_moe(int il, int nt) {
+         const dim3 g64((NE + 63) / 64, (nt + 63) / 64), g32((NE + 31) / 32, (nt + 31) / 32);
+         float * lg = mlog_.as<float>();
+         if (moe_glue() && NE % 4 == 0 && !(((uintptr_t) Wr32 | (uintptr_t) x | (uintptr_t) lg) & 15))
+-            k_router_gemm_s7<<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
+-        else if (rt == 64) { if (rpf) k_router_gemm<64, 64, true><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); else k_router_gemm<64, 64, false><<<g64, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg); }
+-        else if (rpf) k_router_gemm<32, 32, true><<<g32, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
+-        else k_router_gemm<32, 32, false><<<g32, 256, 0, st_>>>(Wr32, x, E, NE, nt, lg);
++            k_router_gemm_s7<<<g64, 256, 0, ms>>>(Wr32, x, E, NE, nt, lg);
++        else if (rt == 64) { if (rpf) k_router_gemm<64, 64, true><<<g64, 256, 0, ms>>>(Wr32, x, E, NE, nt, lg); else k_router_gemm<64, 64, false><<<g64, 256, 0, ms>>>(Wr32, x, E, NE, nt, lg); }
++        else if (rpf) k_router_gemm<32, 32, true><<<g32, 256, 0, ms>>>(Wr32, x, E, NE, nt, lg);
++        else k_router_gemm<32, 32, false><<<g32, 256, 0, ms>>>(Wr32, x, E, NE, nt, lg);
+     }
+-    else if (Wr32) k_router_f32<<<dim3((NE + 3) / 4, nt), 256, 0, st_>>>(Wr32, x, E, NE, mlog_.as<float>());
+-    else mv_f32(*Wrp, 0, x, E, mlog_.as<float>(), NE, nt, st_);
++    else if (Wr32) k_router_f32<<<dim3((NE + 3) / 4, nt), 256, 0, ms>>>(Wr32, x, E, NE, mlog_.as<float>());
++    else mv_f32(*Wrp, 0, x, E, mlog_.as<float>(), NE, nt, ms);
+     int * ids = msel_.as<int>();
+     float * wts = (float *) (ids + (size_t) mnb_ * K), * sg = wts + (size_t) mnb_ * K;
+     if (c.qwen4 && moe_glue() && NE <= 256 && K <= 64)
+-        k_moe_route_s7<<<(nt + 3) / 4, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg, nt);
+-    else if (c.qwen4) k_moe_route2<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
+-    else k_moe_route<<<nt, 256, 0, st_>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
++        k_moe_route_s7<<<(nt + 3) / 4, 256, 0, ms>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg, nt);
++    else if (c.qwen4) k_moe_route2<<<nt, 256, 0, ms>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
++    else k_moe_route<<<nt, 256, 0, ms>>>(mlog_.as<float>(), NE, K, c.expert_weights_scale, Vv(L(il, "ffn_gate_inp_shexp.weight")), x, E, ids, wts, sg);
+     const int nwe = (int) (q8_bytes(E) / 4);
+     const int * srow = nullptr;
+     auto nogk = [&](const DevMat & W) {
+@@ -3926,7 +3944,7 @@ void Qwen35::layer_moe(int il, int nt) {
+         // 2a. row z = t K + k: x's q8_1 row of token t (one token: q8_ itself), expert ids[z]
+         const void * y = q8_.p;
+         int64_t yz = 0;
+-        if (nt > 1) { k_moe_rows<<<nz, 256, 0, st_>>>((const uint32_t *) q8_.p, nullptr, K, nwe, (uint32_t *) myq_.p); y = myq_.p; yz = E / QK8; }
++        if (nt > 1) { k_moe_rows<<<nz, 256, 0, ms>>>((const uint32_t *) q8_.p, nullptr, K, nwe, (uint32_t *) myq_.p); y = myq_.p; yz = E / QK8; }
+         static const bool static_pair = [] {
+             const char * flag = getenv("G9_Q6_STATIC_PAIR"), * tune = getenv("G9_TUNE");
+             return flag && std::string(flag) == "1" && tune && !*tune;
+@@ -3934,28 +3952,28 @@ void Qwen35::layer_moe(int il, int nt) {
+         const bool launched = static_pair && c.qwen4 && !mrg && !packed && !rs_ && !split_ && !ts_ && !comm_ &&
+             !o_.share && !o_.reader && o_.n_slots == 1 && o_.dflash_path.empty() && il >= 32 && il < 40 && il < c.n_layer &&
+             E == 2048 && F == 512 && NE == 256 && K == 8 && nt >= 1 && nt <= 8 &&
+-            mv_q6_static_pair(Wg, Wu, ids, nz, y, yz, gp, up, GS, st_);
+-        if (mrg || (!launched && !mv_q8_ids2(Wg, Wu, ids, nz, y, yz, gp, up, GS, st_))) {   // gate + up: one launch when they match
+-            if (!mv_q8_ids(Wg, ids, nz, y, yz, gp, GS, st_)) throw nogk(Wg);
+-            if (!mrg && !mv_q8_ids(Wu, ids, nz, y, yz, up, GS, st_)) throw nogk(Wu);
++            mv_q6_static_pair(Wg, Wu, ids, nz, y, yz, gp, up, GS, ms);
++        if (mrg || (!launched && !mv_q8_ids2(Wg, Wu, ids, nz, y, yz, gp, up, GS, ms))) {   // gate + up: one launch when they match
++            if (!mv_q8_ids(Wg, ids, nz, y, yz, gp, GS, ms)) throw nogk(Wg);
++            if (!mrg && !mv_q8_ids(Wu, ids, nz, y, yz, up, GS, ms)) throw nogk(Wu);
+         }
+-        k_swiglu_q8<<<dim3((F + 255) / 256, nz), 256, 0, st_>>>(gp, up, F, GS, (block_q8_1 *) mhq_.p);
+-        if (!mv_q8_ids(Wd, ids, nz, mhq_.p, F / QK8, mdn_.as<float>(), E, st_)) throw nogk(Wd);
++        k_swiglu_q8<<<dim3((F + 255) / 256, nz), 256, 0, ms>>>(gp, up, F, GS, (block_q8_1 *) mhq_.p);
++        if (!mv_q8_ids(Wd, ids, nz, mhq_.p, F / QK8, mdn_.as<float>(), E, ms)) throw nogk(Wd);
+         // debug: each slot against one mv_q8 of its expert, same inputs; the first one-token step of each layer (a prompt
+         // runs through prefill / forward_n, so n_past_ is never 0 here in practice)
+         if (moe_check_ && nt == 1 && moe_checked_.insert(il).second) {
+             std::vector<int> hid(K);
+-            G9_CK(hipMemcpyAsync(hid.data(), ids, (size_t) K * 4, hipMemcpyDeviceToHost, st_));
+-            G9_CK(hipStreamSynchronize(st_));
++            G9_CK(hipMemcpyAsync(hid.data(), ids, (size_t) K * 4, hipMemcpyDeviceToHost, ms));
++            G9_CK(hipStreamSynchronize(ms));
+             auto chk = [&](const DevMat & W, const char * name, const void * y0, int64_t ys, const float * got, int64_t os) {
+                 const int64_t N = W.L.N;
+                 DevBuf ref((size_t) N * 4);
+                 std::vector<float> a((size_t) N), b((size_t) N);
+                 for (int z = 0; z < K; ++z) {
+-                    mv_q8(W, hid[z], (const block_q8_1 *) y0 + z * ys, W.L.K / QK8, ref.as<float>(), N, 1, st_);
+-                    G9_CK(hipMemcpyAsync(b.data(), ref.p, (size_t) N * 4, hipMemcpyDeviceToHost, st_));
+-                    G9_CK(hipMemcpyAsync(a.data(), got + (size_t) z * os, (size_t) N * 4, hipMemcpyDeviceToHost, st_));
+-                    G9_CK(hipStreamSynchronize(st_));
++                    mv_q8(W, hid[z], (const block_q8_1 *) y0 + z * ys, W.L.K / QK8, ref.as<float>(), N, 1, ms);
++                    G9_CK(hipMemcpyAsync(b.data(), ref.p, (size_t) N * 4, hipMemcpyDeviceToHost, ms));
++                    G9_CK(hipMemcpyAsync(a.data(), got + (size_t) z * os, (size_t) N * 4, hipMemcpyDeviceToHost, ms));
++                    G9_CK(hipStreamSynchronize(ms));
+                     float md = 0, mr = 0;
+                     for (int64_t i = 0; i < N; ++i) { md = fmaxf(md, fabsf(a[i] - b[i])); mr = fmaxf(mr, fabsf(b[i])); }
+                     fprintf(stderr, "moe check blk %d %s slot %d expert %d (%s): max diff %g (max %g)\n", il, name, z, hid[z], ggml_type_name(W.L.type), md, mr);
+@@ -4005,23 +4023,23 @@ void Qwen35::layer_moe(int il, int nt) {
+                 mi.m[j] = (j == 1 && mrg) ? 0 : step[j];
+                 mi.imax[j] = mi.m[j] ? std::min(nrmax / 8, (nrmax + step[j] - 1) / step[j] + ne) : 0;
+             }
+-            if (moe_glue() && NE <= 512) k_moe_group_s7<<<1, 1024, 0, st_>>>(ids, nz, K, NE, mi, rtok, srw, cn);
+-            else k_moe_group<<<1, 1024, 0, st_>>>(ids, nz, K, NE, mi, rtok, srw, cn);
+-            k_moe_rows<<<row_limit, 256, 0, st_>>>((const uint32_t *) q8_.p, rtok, K, nwe, (uint32_t *) myq_.p, cn);
++            if (moe_glue() && NE <= 512) k_moe_group_s7<<<1, 1024, 0, ms>>>(ids, nz, K, NE, mi, rtok, srw, cn);
++            else k_moe_group<<<1, 1024, 0, ms>>>(ids, nz, K, NE, mi, rtok, srw, cn);
++            k_moe_rows<<<row_limit, 256, 0, ms>>>((const uint32_t *) q8_.p, rtok, K, nwe, (uint32_t *) myq_.p, cn);
+             auto run = [&](int j, const void * y, int64_t ys, float * out, int64_t os) {
+-                if (tail4) readers[j](Wm[j]->d, mi.it[j], mi.imax[j], y, out, st_);
+-                else mv_mmq_items(*Wm[j], mi.it[j], mi.imax[j], y, ys, out, os, st_);
++                if (tail4) readers[j](Wm[j]->d, mi.it[j], mi.imax[j], y, out, ms);
++                else mv_mmq_items(*Wm[j], mi.it[j], mi.imax[j], y, ys, out, os, ms);
+             };
+             run(0, myq_.p, E / QK8, gp, GS);
+             if (!mrg) run(1, myq_.p, E / QK8, up, GS);
+-            k_swiglu_q8<<<dim3((Fr + 255) / 256, row_limit), 256, 0, st_>>>(gp, up, Fr, GS, hql, cn);
++            k_swiglu_q8<<<dim3((Fr + 255) / 256, row_limit), 256, 0, ms>>>(gp, up, Fr, GS, hql, cn);
+             hjoin(row_limit);
+             run(2, mhq_.p, F / QK8, mdn_.as<float>(), Er);
+             srow = srw;
+         } else {
+         mids_h_.resize(nz);
+-        G9_CK(hipMemcpyAsync(mids_h_.data(), ids, (size_t) nz * 4, hipMemcpyDeviceToHost, st_));
+-        G9_CK(hipStreamSynchronize(st_));
++        G9_CK(hipMemcpyAsync(mids_h_.data(), ids, (size_t) nz * 4, hipMemcpyDeviceToHost, ms));
++        G9_CK(hipStreamSynchronize(ms));
+         const int PAD = items ? 8 : 1;
+         std::vector<int> cnt(NE, 0), off(NE + 1, 0);
+         for (int i = 0; i < nz; ++i) {
+@@ -4048,21 +4066,21 @@ void Qwen35::layer_moe(int il, int nt) {
+                     }
+             }
+         int * d = mrow_.as<int>();
+-        G9_CK(hipMemcpyAsync(d, mrow_h_.data(), mrow_h_.size() * 4, hipMemcpyHostToDevice, st_));
++        G9_CK(hipMemcpyAsync(d, mrow_h_.data(), mrow_h_.size() * 4, hipMemcpyHostToDevice, ms));
+         const int * rtok = d, * srw = d + mrows_max_, * dit = srw + nz;
+-        k_moe_rows<<<nr, 256, 0, st_>>>((const uint32_t *) q8_.p, rtok, K, nwe, (uint32_t *) myq_.p);
++        k_moe_rows<<<nr, 256, 0, ms>>>((const uint32_t *) q8_.p, rtok, K, nwe, (uint32_t *) myq_.p);
+         auto run = [&](int j, const void * y, int64_t ys, float * out, int64_t os) {
+             const DevMat & W = *Wm[j];
+             const int * it = dit + (size_t) j * 2 * mrows_max_;
+-            if (items && mm[j]) mv_mmq_items(W, it, n_it[j], y, ys, out, os, st_);
+-            else if (items) mv_q8_items(W, it, n_it[j], y, ys, out, os, st_);
++            if (items && mm[j]) mv_mmq_items(W, it, n_it[j], y, ys, out, os, ms);
++            else if (items) mv_q8_items(W, it, n_it[j], y, ys, out, os, ms);
+             else
+                 for (int e = 0; e < NE; ++e)
+-                    if (cnt[e]) mv_q8(W, e, (const char *) y + (size_t) off[e] * ys * Q8_BYTES, ys, out + (size_t) off[e] * os, os, cnt[e], st_);
++                    if (cnt[e]) mv_q8(W, e, (const char *) y + (size_t) off[e] * ys * Q8_BYTES, ys, out + (size_t) off[e] * os, os, cnt[e], ms);
+         };
+         run(0, myq_.p, E / QK8, gp, GS);
+         if (!mrg) run(1, myq_.p, E / QK8, up, GS);
+-        k_swiglu_q8<<<dim3((Fr + 255) / 256, nr), 256, 0, st_>>>(gp, up, Fr, GS, hql);
++        k_swiglu_q8<<<dim3((Fr + 255) / 256, nr), 256, 0, ms>>>(gp, up, Fr, GS, hql);
+         hjoin(nr);
+         run(2, mhq_.p, F / QK8, mdn_.as<float>(), Er);
+         srow = srw;
+@@ -4087,6 +4105,10 @@ void Qwen35::layer_moe(int il, int nt) {
+         }
+     }
+     if (!shx) ffn_dense(il, nt, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", msh_.as<float>());
++    if (side) {   // the routed part's outputs (mdn_, msel_'s weights and gate, mrow_'s rows) before k_moe_out
++        G9_CK(hipEventRecord(moe_ev_[1], ms));
++        G9_CK(hipStreamWaitEvent(st_, moe_ev_[1], 0));
++    }
+     const int eo = rs ? ts_rank_ * Er : 0;
+     if (moe_glue() && Er % 4 == 0 && E % 4 == 0 && K <= 8)
+         k_moe_out_s7<<<dim3((Er + 1023) / 1024, nt), 256, 0, st_>>>(mdn_.as<float>(), K, Er, wts, srow, msh_.as<float>() + eo, sg, t_.as<float>() + eo, E);

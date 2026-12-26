@@ -21,7 +21,7 @@ diff --color -ruN a/src/models/qwen4-35b-a3b/qwen4_host.inc b/src/models/qwen4-3
          const bool xi8 = E % 128 == 0;
          if (xi8) gemm_->qx_for(nt, E, &xq, &xd, &xs);
 -        k_hc_mix_pq<<<dim3(E / 2048, nt), 256, 0, st_>>>(R, scs, Vv(p + "norm.weight"), hgate_.as<float>(), E, c.hc, xn_.as<float>(),
-+        static const bool mix4 = !getenv("G9_HC_MIX4") || atoi(getenv("G9_HC_MIX4")) != 0;   // patch 23: k_hc_mix_pq4, same bits
++        static const bool mix4 = !getenv("G9_HC_MIX4") || atoi(getenv("G9_HC_MIX4")) != 0;   // patch 25: k_hc_mix_pq4, same bits
 +        if (mix4 && c.hc == 4)
 +            k_hc_mix_pq4<4><<<dim3(E / 2048, nt), 512, 0, st_>>>(R, scs, Vv(p + "norm.weight"), hgate_.as<float>(), E, xn_.as<float>(),
 +                (block_q8_1 *) q8_.p, xi8 ? xq : nullptr, xd, xs);
@@ -36,7 +36,7 @@ diff --color -ruN a/src/models/qwen4-35b-a3b/qwen4.inc b/src/models/qwen4-35b-a3
  // k_hc_post_norm (no q8_1) for E = NJ BS: the norms go out as the down GEMM's int8 rows (row t: K = hc E, stream s at
  // s E; through LDS, 8 consecutive values a thread) and sc of (t, s) to scs[t hc + s], in place of y. The loops are
  // unrolled (all loads first): the products and sums are k_hc_post_norm's, written out (fma where it contracts them).
-+// Patch 23: the norm weights, bo and inj load with x, before the block sum (they were loaded after it); same bits.
++// Patch 25: the norm weights, bo and inj load with x, before the block sum (they were loaded after it); same bits.
  template <int BS, int NJ>
  __global__ void __launch_bounds__(BS) k_hc_post_norm_pq(float * __restrict__ R, const float * __restrict__ bo, const float * __restrict__ inj,
          const float * __restrict__ w, float * __restrict__ scs, int8_t * __restrict__ xq, float * __restrict__ xd, float * __restrict__ xs,
@@ -76,7 +76,7 @@ diff --color -ruN a/src/models/qwen4-35b-a3b/qwen4.inc b/src/models/qwen4-35b-a3
      q8_1_store8(a, q + (int64_t) t * (E / 32), i0 / 8);
      if (xq) qx_store8(a, xq, xd, xs, (int64_t) t * E + i0);
  }
-+// Patch 23: k_hc_mix_pq for HC streams known at compile time, 4 consecutive elements a thread (512 threads a 2048-slice,
++// Patch 25: k_hc_mix_pq for HC streams known at compile time, 4 consecutive elements a thread (512 threads a 2048-slice,
 +// grid (E / 2048, nt) as before): every stream's g, R and w load first (k_hc_mix_pq's loop over s loaded each stream's
 +// after the previous one's sums), then the same sums in the same order. A 32-block is on 8 lanes, so the quantizers
 +// take amax and the integer sums over 8 lanes (DPP xor 1 / xor 2, then xor 4); their formulas are q8_1_store8's and
