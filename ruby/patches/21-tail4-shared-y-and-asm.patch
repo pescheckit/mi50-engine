@@ -1,0 +1,1137 @@
+Expert prompt GEMMs (tail4): an item's row groups share one CU's scalar cache, and the Q4_K/Q5_K token loop loads the
+next tokens' y words while the current ones compute (G9_TAIL4_WB, default 4; G9_TAIL4_ASM, default 1).
+
+tail4 stalled on its y (q8_1 column) loads, not on compute: every one-wave block missed the scalar cache and waited on L2,
+and the compiled loop waited lgkmcnt(0) after each 4-token load. Blocks are now 4 waves, so an item's 4 row groups read
+y from L2 once instead of 4 times. For Q4_K and Q5_K each chunk's token loop is a generated inline-asm block
+(tail4_asm.py -> tail4_asm.inc) that double-buffers the next 2 tokens' y words in SGPRs while 2 tokens compute. Each
+lane's ops and their order are unchanged (8 v_dot4, cvt, mul, fma_mix d8, fma_mix -min s8), so outputs keep their bits.
+Q6_K stays on the C++ loop (its asm form gained nothing). G9_TAIL4_WB=1 G9_TAIL4_ASM=0 is the old code.
+Harness (card 3, both run orders, 2048 tokens x 8 of 256 experts, diff 0 every run): Q4_K/Q5_K K=2048 -13.5/-13 %,
+Q6_K/Q5_K K=512 -8/-7 %.
+In the model against 02-20 (same card): prompts pp4k-32k +2.3-2.4 %, cold reads 32-98K +2.4-2.5 %, follow-ups
++2.1-2.5 %; all reply hashes the same, answers.py passes, drafts identical on 23/23 requests (G9_LOOKUP=0).
+
+diff --git a/src/kernels/mv_tail4.hip b/src/kernels/mv_tail4.hip
+index 03d1a98..59db91e 100644
+--- a/src/kernels/mv_tail4.hip
++++ b/src/kernels/mv_tail4.hip
+@@ -3,6 +3,7 @@
+ #include "common.cuh"
+ #include "vecdotq.cuh"
+ #include "r23_tail4.h"
++#include "tail4_asm.inc"
+ #include <algorithm>
+ #include <cstdlib>
+ #include <cstring>
+@@ -27,7 +28,9 @@ static_assert(QK8_1 == 32 && sizeof(block_q8_1) == 36);
+ 
+ // Same register windows as mmqk_block, including the shared Q6 scale word
+ // at 52. Each test is wave-uniform and covers a complete TB4 load and dot.
+-template <ggml_type T, int K, int b>
++// ASM (Q4_K, Q5_K): each chunk's token loop as tail4_asm.py's asm block (y words of the next 2 tokens loading while 2
++// compute), same arithmetic and order
++template <ggml_type T, int K, int b, bool ASM>
+ static __device__ __forceinline__ void block(const uint8_t * sb, int lane, const CAS int * y, int nr, float (&acc)[16]) {
+     constexpr int W = words<T>, A = (b * BS<T> / 16) * 4, end = ((b + 1) * BS<T> + 3) / 4;
+     constexpr int NW = (end <= W / 4 * 4 ? (end + 3) / 4 * 4 : end) - A;
+@@ -39,6 +42,13 @@ static __device__ __forceinline__ void block(const uint8_t * sb, int lane, const
+         float s[4];
+         q4_r11_mmq_decode<T, b>(wv, c, q, s);
+         const CAS int * yj = y + (b * 8 + 2 * c) * 9;
++        if constexpr (ASM) {
++            static_assert(T != GGML_TYPE_Q6_K, "tail4 asm: Q4_K / Q5_K");
++            const uint64_t yb = (uint64_t) (uintptr_t) yj;
++            if constexpr (K == 2048) G9_T4_Q45_2048(acc, q, s, yb, nr);
++            else G9_T4_Q45_512(acc, q, s, yb, nr);
++            continue;
++        }
+ #pragma unroll
+         for (int t = 0; t < 16; t += 4) {
+             if (t >= nr) continue;
+@@ -54,26 +64,30 @@ static __device__ __forceinline__ void block(const uint8_t * sb, int lane, const
+ }
+ 
+ template <int K> constexpr int rows = K == 2048 ? 512 : 2048;
+-template <ggml_type T, int K>
+-__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK_WPE)))
++// WB waves a block, wave w on row group blockIdx.x * WB + w. With WB = 4 an item's row groups run as one block on one
++// CU: its waves read the same y words, so the scalar cache fetches them from L2 once instead of once a row group.
++// Waves a SIMD: 3 with the asm chunks (<= 84 VGPRs), else 4 (<= 64). Each lane's arithmetic is unchanged.
++template <ggml_type T, int K, int WB, bool ASM>
++__global__ void __launch_bounds__(64 * WB) __attribute__((amdgpu_waves_per_eu(WB == 1 ? G9_MMQK_WPE : ASM ? 3 : 4)))
+ k_r23_tail4(const uint8_t * __restrict__ W, const int2 * __restrict__ items,
+             const int * __restrict__ y, float * __restrict__ out) {
+     constexpr int N = rows<K>, G = g_of(BS<T>), nsb = K / (256 * G), stride = words<T> * 256;
+     const int2 it = items[blockIdx.y];
+     const int nr = it.x >> 16;
+     if (!nr) return; // (0,0) filler
+-    const int e = it.x & 0xffff, lane = threadIdx.x;
+-    const uint8_t * base = W + ((size_t) e * (N / 64) + blockIdx.x) * (nsb * stride);
++    const int e = it.x & 0xffff, lane = threadIdx.x % 64;
++    const int rg = blockIdx.x * WB + (WB == 1 ? 0 : __builtin_amdgcn_readfirstlane(threadIdx.x / 64));
++    const uint8_t * base = W + ((size_t) e * (N / 64) + rg) * (nsb * stride);
+     const CAS int * y0 = (const CAS int *) y + (size_t) it.y * (K / 32 * 9);
+     float acc[16] = {};
+ #pragma unroll 1
+     for (int j = 0; j < nsb; ++j) {
+         const uint8_t * sb = base + j * stride;
+         const CAS int * yj = y0 + j * G * 8 * 9;
+-        block<T, K, 0>(sb, lane, yj, nr, acc);
+-        if constexpr (G == 2) block<T, K, 1>(sb, lane, yj, nr, acc);
++        block<T, K, 0, ASM>(sb, lane, yj, nr, acc);
++        if constexpr (G == 2) block<T, K, 1, ASM>(sb, lane, yj, nr, acc);
+     }
+-    float * o = out + (size_t) it.y * N + blockIdx.x * 64 + lane;
++    float * o = out + (size_t) it.y * N + rg * 64 + lane;
+ #pragma unroll
+     for (int t = 0; t < 16; t += 4)
+         if (t < nr)
+@@ -81,11 +95,19 @@ k_r23_tail4(const uint8_t * __restrict__ W, const int2 * __restrict__ items,
+             for (int u = 0; u < 4; ++u) o[(t + u) * N] = acc[t + u];
+ }
+ 
++// G9_TAIL4_WB (default 4; 1: a wave a block as before), G9_TAIL4_ASM (default 1; 0: the C++ token loop). Both off: as before.
+ template <ggml_type T, int K>
+ static void launch(const uint8_t * W, const int * items, int n, const void * y, float * out, hipStream_t stream) {
++    static const int wb = getenv("G9_TAIL4_WB") && atoi(getenv("G9_TAIL4_WB")) == 1 ? 1 : 4;
++    static const bool asm_ = T != GGML_TYPE_Q6_K && !(getenv("G9_TAIL4_ASM") && !strcmp(getenv("G9_TAIL4_ASM"), "0"));
+     for (int i = 0; i < n; i += 65535) {
+-        const dim3 grid(rows<K> / 64, (unsigned) std::min(65535, n - i));
+-        k_r23_tail4<T, K><<<grid, 64, 0, stream>>>(W, (const int2 *) items + i, (const int *) y, out);
++        const dim3 grid(rows<K> / 64 / wb, (unsigned) std::min(65535, n - i));
++        const int2 * it = (const int2 *) items + i;
++        if (wb == 1 && !asm_) k_r23_tail4<T, K, 1, false><<<grid, 64, 0, stream>>>(W, it, (const int *) y, out);
++        else if (wb == 1) {
++            if constexpr (T != GGML_TYPE_Q6_K) k_r23_tail4<T, K, 1, true><<<grid, 64, 0, stream>>>(W, it, (const int *) y, out);
++        } else if (!asm_) k_r23_tail4<T, K, 4, false><<<grid, 256, 0, stream>>>(W, it, (const int *) y, out);
++        else if constexpr (T != GGML_TYPE_Q6_K) k_r23_tail4<T, K, 4, true><<<grid, 256, 0, stream>>>(W, it, (const int *) y, out);
+     }
+ }
+ 
+diff --git a/src/kernels/tail4_asm.inc b/src/kernels/tail4_asm.inc
+new file mode 100644
+index 0000000..3fddce9
+--- /dev/null
++++ b/src/kernels/tail4_asm.inc
+@@ -0,0 +1,903 @@
++// generated by tail4_asm.py
++// q45, K 2048 (token stride 2304 bytes): 441 instructions
++#define G9_T4_Q45_2048(acc, q, s, yb, nr) do { \
++    float t_[2]; \
++    asm volatile( \
++        "s_load_dwordx16 s[20:35], %[yb], 0x0\n" \
++        "s_load_dwordx2 s[36:37], %[yb], 0x40\n" \
++        "s_load_dwordx2 s[38:39], %[yb], 0x900\n" \
++        "s_load_dwordx16 s[40:55], %[yb], 0x908\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "s_load_dwordx16 s[56:71], %[yb], 0x1200\n" \
++        "s_load_dwordx2 s[72:73], %[yb], 0x1240\n" \
++        "s_load_dwordx2 s[74:75], %[yb], 0x1b00\n" \
++        "s_load_dwordx16 s[76:91], %[yb], 0x1b08\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s21, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s22, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s23, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s24, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s25, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s26, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s27, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s28, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s30, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s31, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s32, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s33, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s34, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s35, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s36, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s37, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a0], %[t0], s20, %[a0] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a0], -%[s2], s20, %[a0] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a0], %[t1], s29, %[a0] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a0], -%[s3], s29, %[a0] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s39, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s40, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s41, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s42, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s43, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s44, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s45, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s46, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s48, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s49, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s50, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s51, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s52, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s53, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s54, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s55, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a1], %[t0], s38, %[a1] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a1], -%[s2], s38, %[a1] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a1], %[t1], s47, %[a1] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a1], -%[s3], s47, %[a1] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "s_cmp_le_u32 %[nr], 4\n" \
++        "s_cbranch_scc1 8f\n" \
++        "s_load_dwordx16 s[20:35], %[yb], 0x2400\n" \
++        "s_load_dwordx2 s[36:37], %[yb], 0x2440\n" \
++        "s_load_dwordx2 s[38:39], %[yb], 0x2d00\n" \
++        "s_load_dwordx16 s[40:55], %[yb], 0x2d08\n" \
++        "8:\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s57, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s58, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s59, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s60, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s61, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s62, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s63, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s64, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s66, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s67, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s68, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s69, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s70, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s71, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s72, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s73, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a2], %[t0], s56, %[a2] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a2], -%[s2], s56, %[a2] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a2], %[t1], s65, %[a2] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a2], -%[s3], s65, %[a2] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s75, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s76, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s77, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s78, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s79, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s80, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s81, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s82, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s84, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s85, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s86, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s87, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s88, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s89, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s90, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s91, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a3], %[t0], s74, %[a3] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a3], -%[s2], s74, %[a3] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a3], %[t1], s83, %[a3] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a3], -%[s3], s83, %[a3] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "s_cmp_le_u32 %[nr], 4\n" \
++        "s_cbranch_scc1 9f\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "s_load_dwordx16 s[56:71], %[yb], 0x3600\n" \
++        "s_load_dwordx2 s[72:73], %[yb], 0x3640\n" \
++        "s_load_dwordx2 s[74:75], %[yb], 0x3f00\n" \
++        "s_load_dwordx16 s[76:91], %[yb], 0x3f08\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s21, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s22, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s23, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s24, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s25, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s26, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s27, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s28, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s30, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s31, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s32, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s33, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s34, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s35, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s36, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s37, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a4], %[t0], s20, %[a4] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a4], -%[s2], s20, %[a4] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a4], %[t1], s29, %[a4] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a4], -%[s3], s29, %[a4] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s39, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s40, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s41, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s42, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s43, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s44, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s45, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s46, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s48, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s49, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s50, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s51, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s52, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s53, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s54, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s55, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a5], %[t0], s38, %[a5] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a5], -%[s2], s38, %[a5] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a5], %[t1], s47, %[a5] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a5], -%[s3], s47, %[a5] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "s_cmp_le_u32 %[nr], 8\n" \
++        "s_cbranch_scc1 8f\n" \
++        "s_load_dwordx16 s[20:35], %[yb], 0x4800\n" \
++        "s_load_dwordx2 s[36:37], %[yb], 0x4840\n" \
++        "s_load_dwordx2 s[38:39], %[yb], 0x5100\n" \
++        "s_load_dwordx16 s[40:55], %[yb], 0x5108\n" \
++        "8:\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s57, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s58, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s59, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s60, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s61, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s62, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s63, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s64, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s66, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s67, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s68, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s69, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s70, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s71, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s72, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s73, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a6], %[t0], s56, %[a6] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a6], -%[s2], s56, %[a6] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a6], %[t1], s65, %[a6] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a6], -%[s3], s65, %[a6] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s75, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s76, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s77, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s78, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s79, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s80, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s81, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s82, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s84, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s85, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s86, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s87, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s88, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s89, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s90, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s91, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a7], %[t0], s74, %[a7] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a7], -%[s2], s74, %[a7] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a7], %[t1], s83, %[a7] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a7], -%[s3], s83, %[a7] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "s_cmp_le_u32 %[nr], 8\n" \
++        "s_cbranch_scc1 9f\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "s_load_dwordx16 s[56:71], %[yb], 0x5a00\n" \
++        "s_load_dwordx2 s[72:73], %[yb], 0x5a40\n" \
++        "s_load_dwordx2 s[74:75], %[yb], 0x6300\n" \
++        "s_load_dwordx16 s[76:91], %[yb], 0x6308\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s21, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s22, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s23, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s24, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s25, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s26, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s27, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s28, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s30, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s31, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s32, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s33, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s34, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s35, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s36, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s37, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a8], %[t0], s20, %[a8] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a8], -%[s2], s20, %[a8] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a8], %[t1], s29, %[a8] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a8], -%[s3], s29, %[a8] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s39, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s40, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s41, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s42, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s43, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s44, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s45, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s46, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s48, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s49, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s50, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s51, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s52, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s53, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s54, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s55, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a9], %[t0], s38, %[a9] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a9], -%[s2], s38, %[a9] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a9], %[t1], s47, %[a9] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a9], -%[s3], s47, %[a9] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "s_cmp_le_u32 %[nr], 12\n" \
++        "s_cbranch_scc1 8f\n" \
++        "s_load_dwordx16 s[20:35], %[yb], 0x6c00\n" \
++        "s_load_dwordx2 s[36:37], %[yb], 0x6c40\n" \
++        "s_load_dwordx2 s[38:39], %[yb], 0x7500\n" \
++        "s_load_dwordx16 s[40:55], %[yb], 0x7508\n" \
++        "8:\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s57, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s58, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s59, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s60, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s61, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s62, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s63, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s64, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s66, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s67, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s68, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s69, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s70, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s71, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s72, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s73, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a10], %[t0], s56, %[a10] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a10], -%[s2], s56, %[a10] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a10], %[t1], s65, %[a10] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a10], -%[s3], s65, %[a10] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s75, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s76, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s77, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s78, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s79, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s80, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s81, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s82, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s84, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s85, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s86, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s87, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s88, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s89, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s90, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s91, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a11], %[t0], s74, %[a11] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a11], -%[s2], s74, %[a11] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a11], %[t1], s83, %[a11] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a11], -%[s3], s83, %[a11] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "s_cmp_le_u32 %[nr], 12\n" \
++        "s_cbranch_scc1 9f\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "s_load_dwordx16 s[56:71], %[yb], 0x7e00\n" \
++        "s_load_dwordx2 s[72:73], %[yb], 0x7e40\n" \
++        "s_load_dwordx2 s[74:75], %[yb], 0x8700\n" \
++        "s_load_dwordx16 s[76:91], %[yb], 0x8708\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s21, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s22, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s23, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s24, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s25, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s26, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s27, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s28, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s30, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s31, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s32, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s33, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s34, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s35, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s36, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s37, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a12], %[t0], s20, %[a12] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a12], -%[s2], s20, %[a12] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a12], %[t1], s29, %[a12] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a12], -%[s3], s29, %[a12] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s39, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s40, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s41, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s42, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s43, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s44, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s45, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s46, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s48, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s49, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s50, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s51, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s52, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s53, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s54, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s55, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a13], %[t0], s38, %[a13] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a13], -%[s2], s38, %[a13] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a13], %[t1], s47, %[a13] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a13], -%[s3], s47, %[a13] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s57, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s58, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s59, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s60, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s61, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s62, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s63, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s64, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s66, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s67, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s68, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s69, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s70, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s71, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s72, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s73, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a14], %[t0], s56, %[a14] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a14], -%[s2], s56, %[a14] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a14], %[t1], s65, %[a14] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a14], -%[s3], s65, %[a14] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s75, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s76, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s77, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s78, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s79, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s80, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s81, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s82, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s84, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s85, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s86, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s87, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s88, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s89, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s90, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s91, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a15], %[t0], s74, %[a15] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a15], -%[s2], s74, %[a15] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a15], %[t1], s83, %[a15] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a15], -%[s3], s83, %[a15] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "9:\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        : [a0] "+v"(acc[0]), [a1] "+v"(acc[1]), [a2] "+v"(acc[2]), [a3] "+v"(acc[3]), [a4] "+v"(acc[4]), [a5] "+v"(acc[5]), [a6] "+v"(acc[6]), [a7] "+v"(acc[7]), [a8] "+v"(acc[8]), [a9] "+v"(acc[9]), [a10] "+v"(acc[10]), [a11] "+v"(acc[11]), [a12] "+v"(acc[12]), [a13] "+v"(acc[13]), [a14] "+v"(acc[14]), [a15] "+v"(acc[15]), \
++          [t0] "=&v"(t_[0]), [t1] "=&v"(t_[1]) \
++        : [q0] "v"(q[0]), [q1] "v"(q[1]), [q2] "v"(q[2]), [q3] "v"(q[3]), [q4] "v"(q[4]), [q5] "v"(q[5]), [q6] "v"(q[6]), [q7] "v"(q[7]), [q8] "v"(q[8]), [q9] "v"(q[9]), [q10] "v"(q[10]), [q11] "v"(q[11]), [q12] "v"(q[12]), [q13] "v"(q[13]), [q14] "v"(q[14]), [q15] "v"(q[15]), \
++          [s0] "v"(s[0]), [s1] "v"(s[1]), [s2] "v"(s[2]), [s3] "v"(s[3]), [yb] "s"(yb), [nr] "s"(nr) \
++        : "s20", "s21", "s22", "s23", "s24", "s25", "s26", "s27", "s28", "s29", "s30", "s31", "s32", "s33", "s34", "s35", "s36", "s37", "s38", "s39", "s40", "s41", "s42", "s43", "s44", "s45", "s46", "s47", "s48", "s49", "s50", "s51", "s52", "s53", "s54", "s55", "s56", "s57", "s58", "s59", "s60", "s61", "s62", "s63", "s64", "s65", "s66", "s67", "s68", "s69", "s70", "s71", "s72", "s73", "s74", "s75", "s76", "s77", "s78", "s79", "s80", "s81", "s82", "s83", "s84", "s85", "s86", "s87", "s88", "s89", "s90", "s91", "scc", "memory"); \
++    } while (0)
++// q45, K 512 (token stride 576 bytes): 441 instructions
++#define G9_T4_Q45_512(acc, q, s, yb, nr) do { \
++    float t_[2]; \
++    asm volatile( \
++        "s_load_dwordx16 s[20:35], %[yb], 0x0\n" \
++        "s_load_dwordx2 s[36:37], %[yb], 0x40\n" \
++        "s_load_dwordx2 s[38:39], %[yb], 0x240\n" \
++        "s_load_dwordx16 s[40:55], %[yb], 0x248\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "s_load_dwordx16 s[56:71], %[yb], 0x480\n" \
++        "s_load_dwordx2 s[72:73], %[yb], 0x4c0\n" \
++        "s_load_dwordx2 s[74:75], %[yb], 0x6c0\n" \
++        "s_load_dwordx16 s[76:91], %[yb], 0x6c8\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s21, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s22, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s23, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s24, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s25, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s26, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s27, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s28, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s30, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s31, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s32, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s33, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s34, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s35, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s36, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s37, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a0], %[t0], s20, %[a0] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a0], -%[s2], s20, %[a0] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a0], %[t1], s29, %[a0] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a0], -%[s3], s29, %[a0] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s39, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s40, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s41, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s42, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s43, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s44, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s45, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s46, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s48, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s49, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s50, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s51, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s52, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s53, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s54, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s55, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a1], %[t0], s38, %[a1] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a1], -%[s2], s38, %[a1] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a1], %[t1], s47, %[a1] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a1], -%[s3], s47, %[a1] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "s_cmp_le_u32 %[nr], 4\n" \
++        "s_cbranch_scc1 8f\n" \
++        "s_load_dwordx16 s[20:35], %[yb], 0x900\n" \
++        "s_load_dwordx2 s[36:37], %[yb], 0x940\n" \
++        "s_load_dwordx2 s[38:39], %[yb], 0xb40\n" \
++        "s_load_dwordx16 s[40:55], %[yb], 0xb48\n" \
++        "8:\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s57, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s58, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s59, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s60, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s61, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s62, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s63, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s64, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s66, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s67, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s68, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s69, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s70, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s71, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s72, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s73, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a2], %[t0], s56, %[a2] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a2], -%[s2], s56, %[a2] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a2], %[t1], s65, %[a2] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a2], -%[s3], s65, %[a2] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s75, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s76, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s77, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s78, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s79, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s80, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s81, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s82, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s84, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s85, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s86, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s87, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s88, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s89, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s90, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s91, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a3], %[t0], s74, %[a3] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a3], -%[s2], s74, %[a3] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a3], %[t1], s83, %[a3] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a3], -%[s3], s83, %[a3] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "s_cmp_le_u32 %[nr], 4\n" \
++        "s_cbranch_scc1 9f\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "s_load_dwordx16 s[56:71], %[yb], 0xd80\n" \
++        "s_load_dwordx2 s[72:73], %[yb], 0xdc0\n" \
++        "s_load_dwordx2 s[74:75], %[yb], 0xfc0\n" \
++        "s_load_dwordx16 s[76:91], %[yb], 0xfc8\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s21, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s22, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s23, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s24, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s25, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s26, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s27, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s28, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s30, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s31, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s32, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s33, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s34, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s35, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s36, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s37, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a4], %[t0], s20, %[a4] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a4], -%[s2], s20, %[a4] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a4], %[t1], s29, %[a4] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a4], -%[s3], s29, %[a4] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s39, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s40, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s41, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s42, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s43, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s44, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s45, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s46, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s48, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s49, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s50, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s51, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s52, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s53, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s54, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s55, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a5], %[t0], s38, %[a5] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a5], -%[s2], s38, %[a5] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a5], %[t1], s47, %[a5] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a5], -%[s3], s47, %[a5] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "s_cmp_le_u32 %[nr], 8\n" \
++        "s_cbranch_scc1 8f\n" \
++        "s_load_dwordx16 s[20:35], %[yb], 0x1200\n" \
++        "s_load_dwordx2 s[36:37], %[yb], 0x1240\n" \
++        "s_load_dwordx2 s[38:39], %[yb], 0x1440\n" \
++        "s_load_dwordx16 s[40:55], %[yb], 0x1448\n" \
++        "8:\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s57, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s58, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s59, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s60, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s61, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s62, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s63, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s64, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s66, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s67, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s68, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s69, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s70, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s71, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s72, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s73, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a6], %[t0], s56, %[a6] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a6], -%[s2], s56, %[a6] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a6], %[t1], s65, %[a6] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a6], -%[s3], s65, %[a6] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s75, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s76, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s77, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s78, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s79, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s80, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s81, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s82, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s84, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s85, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s86, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s87, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s88, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s89, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s90, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s91, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a7], %[t0], s74, %[a7] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a7], -%[s2], s74, %[a7] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a7], %[t1], s83, %[a7] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a7], -%[s3], s83, %[a7] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "s_cmp_le_u32 %[nr], 8\n" \
++        "s_cbranch_scc1 9f\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "s_load_dwordx16 s[56:71], %[yb], 0x1680\n" \
++        "s_load_dwordx2 s[72:73], %[yb], 0x16c0\n" \
++        "s_load_dwordx2 s[74:75], %[yb], 0x18c0\n" \
++        "s_load_dwordx16 s[76:91], %[yb], 0x18c8\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s21, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s22, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s23, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s24, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s25, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s26, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s27, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s28, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s30, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s31, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s32, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s33, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s34, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s35, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s36, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s37, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a8], %[t0], s20, %[a8] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a8], -%[s2], s20, %[a8] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a8], %[t1], s29, %[a8] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a8], -%[s3], s29, %[a8] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s39, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s40, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s41, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s42, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s43, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s44, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s45, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s46, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s48, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s49, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s50, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s51, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s52, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s53, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s54, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s55, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a9], %[t0], s38, %[a9] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a9], -%[s2], s38, %[a9] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a9], %[t1], s47, %[a9] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a9], -%[s3], s47, %[a9] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "s_cmp_le_u32 %[nr], 12\n" \
++        "s_cbranch_scc1 8f\n" \
++        "s_load_dwordx16 s[20:35], %[yb], 0x1b00\n" \
++        "s_load_dwordx2 s[36:37], %[yb], 0x1b40\n" \
++        "s_load_dwordx2 s[38:39], %[yb], 0x1d40\n" \
++        "s_load_dwordx16 s[40:55], %[yb], 0x1d48\n" \
++        "8:\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s57, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s58, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s59, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s60, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s61, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s62, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s63, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s64, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s66, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s67, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s68, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s69, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s70, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s71, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s72, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s73, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a10], %[t0], s56, %[a10] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a10], -%[s2], s56, %[a10] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a10], %[t1], s65, %[a10] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a10], -%[s3], s65, %[a10] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s75, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s76, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s77, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s78, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s79, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s80, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s81, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s82, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s84, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s85, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s86, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s87, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s88, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s89, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s90, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s91, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a11], %[t0], s74, %[a11] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a11], -%[s2], s74, %[a11] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a11], %[t1], s83, %[a11] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a11], -%[s3], s83, %[a11] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "s_cmp_le_u32 %[nr], 12\n" \
++        "s_cbranch_scc1 9f\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "s_load_dwordx16 s[56:71], %[yb], 0x1f80\n" \
++        "s_load_dwordx2 s[72:73], %[yb], 0x1fc0\n" \
++        "s_load_dwordx2 s[74:75], %[yb], 0x21c0\n" \
++        "s_load_dwordx16 s[76:91], %[yb], 0x21c8\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s21, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s22, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s23, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s24, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s25, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s26, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s27, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s28, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s30, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s31, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s32, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s33, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s34, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s35, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s36, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s37, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a12], %[t0], s20, %[a12] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a12], -%[s2], s20, %[a12] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a12], %[t1], s29, %[a12] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a12], -%[s3], s29, %[a12] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s39, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s40, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s41, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s42, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s43, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s44, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s45, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s46, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s48, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s49, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s50, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s51, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s52, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s53, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s54, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s55, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a13], %[t0], s38, %[a13] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a13], -%[s2], s38, %[a13] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a13], %[t1], s47, %[a13] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a13], -%[s3], s47, %[a13] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s57, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s58, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s59, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s60, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s61, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s62, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s63, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s64, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s66, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s67, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s68, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s69, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s70, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s71, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s72, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s73, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a14], %[t0], s56, %[a14] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a14], -%[s2], s56, %[a14] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a14], %[t1], s65, %[a14] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a14], -%[s3], s65, %[a14] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q0], s75, 0\n" \
++        "v_dot4_i32_i8 %[t0], %[q1], s76, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q2], s77, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q3], s78, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q4], s79, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q5], s80, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q6], s81, %[t0]\n" \
++        "v_dot4_i32_i8 %[t0], %[q7], s82, %[t0]\n" \
++        "v_dot4_i32_i8 %[t1], %[q8], s84, 0\n" \
++        "v_dot4_i32_i8 %[t1], %[q9], s85, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q10], s86, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q11], s87, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q12], s88, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q13], s89, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q14], s90, %[t1]\n" \
++        "v_dot4_i32_i8 %[t1], %[q15], s91, %[t1]\n" \
++        "v_cvt_f32_i32_e32 %[t0], %[t0]\n" \
++        "v_mul_f32_e32 %[t0], %[s0], %[t0]\n" \
++        "v_fma_mix_f32 %[a15], %[t0], s74, %[a15] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a15], -%[s2], s74, %[a15] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "v_cvt_f32_i32_e32 %[t1], %[t1]\n" \
++        "v_mul_f32_e32 %[t1], %[s1], %[t1]\n" \
++        "v_fma_mix_f32 %[a15], %[t1], s83, %[a15] op_sel_hi:[0,1,0]\n" \
++        "v_fma_mix_f32 %[a15], -%[s3], s83, %[a15] op_sel:[0,1,0] op_sel_hi:[0,1,0]\n" \
++        "9:\n" \
++        "s_waitcnt lgkmcnt(0)\n" \
++        : [a0] "+v"(acc[0]), [a1] "+v"(acc[1]), [a2] "+v"(acc[2]), [a3] "+v"(acc[3]), [a4] "+v"(acc[4]), [a5] "+v"(acc[5]), [a6] "+v"(acc[6]), [a7] "+v"(acc[7]), [a8] "+v"(acc[8]), [a9] "+v"(acc[9]), [a10] "+v"(acc[10]), [a11] "+v"(acc[11]), [a12] "+v"(acc[12]), [a13] "+v"(acc[13]), [a14] "+v"(acc[14]), [a15] "+v"(acc[15]), \
++          [t0] "=&v"(t_[0]), [t1] "=&v"(t_[1]) \
++        : [q0] "v"(q[0]), [q1] "v"(q[1]), [q2] "v"(q[2]), [q3] "v"(q[3]), [q4] "v"(q[4]), [q5] "v"(q[5]), [q6] "v"(q[6]), [q7] "v"(q[7]), [q8] "v"(q[8]), [q9] "v"(q[9]), [q10] "v"(q[10]), [q11] "v"(q[11]), [q12] "v"(q[12]), [q13] "v"(q[13]), [q14] "v"(q[14]), [q15] "v"(q[15]), \
++          [s0] "v"(s[0]), [s1] "v"(s[1]), [s2] "v"(s[2]), [s3] "v"(s[3]), [yb] "s"(yb), [nr] "s"(nr) \
++        : "s20", "s21", "s22", "s23", "s24", "s25", "s26", "s27", "s28", "s29", "s30", "s31", "s32", "s33", "s34", "s35", "s36", "s37", "s38", "s39", "s40", "s41", "s42", "s43", "s44", "s45", "s46", "s47", "s48", "s49", "s50", "s51", "s52", "s53", "s54", "s55", "s56", "s57", "s58", "s59", "s60", "s61", "s62", "s63", "s64", "s65", "s66", "s67", "s68", "s69", "s70", "s71", "s72", "s73", "s74", "s75", "s76", "s77", "s78", "s79", "s80", "s81", "s82", "s83", "s84", "s85", "s86", "s87", "s88", "s89", "s90", "s91", "scc", "memory"); \
++    } while (0)
+diff --git a/src/kernels/tail4_asm.py b/src/kernels/tail4_asm.py
+new file mode 100644
+index 0000000..c851aea
+--- /dev/null
++++ b/src/kernels/tail4_asm.py
+@@ -0,0 +1,111 @@
++# tail4_asm.py: one chunk of k_r23_tail4 (two 32-weight sub-blocks of a lane's row against up to 16 token columns) as
++# an inline asm block, with the token columns' q8_1 words double-buffered in SGPRs two tokens at a time.
++# Run: python3 tail4_asm.py > tail4_asm.inc
++#
++# Per token and sub-block the arithmetic is Mmqk<Q4_K>::dot's (Q4_K and Q5_K), in its order: t = 8 v_dot4 (exact int32),
++# acc = fma(s[ib] * (float) t, d8, acc), acc = fma(-s[2 + ib], s8, acc), with d8 / s8 the q8_1 block's half d and s
++# (v_fma_mix_f32 converts them exactly, as the compiled loop does). So every output keeps its bits.
++# What changes is when the y words arrive. The compiled loop loads 4 tokens' words (72 SGPRs), waits for all of them,
++# then computes; a wave sits out each scalar-cache miss to L2. Here the next 2 tokens load while 2 compute. Scalar
++# loads return out of order, so each wait is lgkmcnt(0), placed where only the previous pair's loads are outstanding.
++# Buffers: a pair is 36 SGPRs (token A: x16 at +0, x2 at +16; token B: x2 at +18, x16 at +20: x16 needs a 4-aligned
++# base); buffer 0 = s[20:55], buffer 1 = s[56:91]. nr (a multiple of 4) ends the chunk early; nothing past it is loaded.
++# GT=1 (one token a buffer) was much slower; the Q6_K form (KIND=q6) gained nothing over the compiled loop.
++import os
++import sys
++
++GT = int(os.environ.get("GT", "2"))   # tokens a buffer: 2 (36 SGPRs) or 1 (18 SGPRs, 20 apart)
++BUF = (20, 56) if GT == 2 else (20, 40)
++NG = 16 // GT
++
++
++def sg(i):
++    return "s%d" % i
++
++
++def loads(p, tsb):
++    b = BUF[p % 2]
++    ta, tb = GT * p * tsb, (GT * p + 1) * tsb
++    o = ["s_load_dwordx16 s[%d:%d], %%[yb], 0x%x" % (b, b + 15, ta),
++         "s_load_dwordx2 s[%d:%d], %%[yb], 0x%x" % (b + 16, b + 17, ta + 64)]
++    if GT == 2:
++        o += ["s_load_dwordx2 s[%d:%d], %%[yb], 0x%x" % (b + 18, b + 19, tb),
++              "s_load_dwordx16 s[%d:%d], %%[yb], 0x%x" % (b + 20, b + 35, tb + 8)]
++    return o
++
++
++def yw(p, tok, w):   # SGPR of word w (0..17) of token tok (0: A, 1: B) of pair p's buffer
++    return sg(BUF[p % 2] + 18 * tok + w)
++
++
++def token(kind, p, tok, a):
++    o = []
++    Y = lambda w: yw(p, tok, w)
++    acc = "%%[a%d]" % a
++    if kind == "q45":
++        for ib in range(2):
++            t = "%%[t%d]" % ib
++            for i in range(8):
++                o.append("v_dot4_i32_i8 %s, %%[q%d], %s, %s" % (t, 8 * ib + i, Y(9 * ib + 1 + i), "0" if i == 0 else t))
++        for ib in range(2):
++            t = "%%[t%d]" % ib
++            o.append("v_cvt_f32_i32_e32 %s, %s" % (t, t))
++            o.append("v_mul_f32_e32 %s, %%[s%d], %s" % (t, ib, t))
++            o.append("v_fma_mix_f32 %s, %s, %s, %s op_sel_hi:[0,1,0]" % (acc, t, Y(9 * ib), acc))
++            o.append("v_fma_mix_f32 %s, -%%[s%d], %s, %s op_sel:[0,1,0] op_sel_hi:[0,1,0]" % (acc, 2 + ib, Y(9 * ib), acc))
++    else:
++        for ib in range(2):
++            ta, tb = "%%[t%d]" % (2 * ib), "%%[t%d]" % (2 * ib + 1)
++            for i in range(4):
++                o.append("v_dot4_i32_i8 %s, %%[q%d], %s, %s" % (ta, 8 * ib + i, Y(9 * ib + 1 + i), "0" if i == 0 else ta))
++            for i in range(4, 8):
++                o.append("v_dot4_i32_i8 %s, %%[q%d], %s, %s" % (tb, 8 * ib + i, Y(9 * ib + 1 + i), "0" if i == 4 else tb))
++        for ib in range(2):
++            ta, tb = "%%[t%d]" % (2 * ib), "%%[t%d]" % (2 * ib + 1)
++            o.append("v_cvt_f32_i32_e32 %s, %s" % (ta, ta))
++            o.append("v_cvt_f32_i32_e32 %s, %s" % (tb, tb))
++            o.append("v_mul_f32_e32 %s, %%[s%d], %s" % (ta, 2 * ib, ta))
++            o.append("v_fma_f32 %s, %%[s%d], %s, %s" % (ta, 2 * ib + 1, tb, ta))
++            o.append("v_fma_mix_f32 %s, %s, %s, %s op_sel_hi:[0,1,0]" % (acc, ta, Y(9 * ib), acc))
++    return o
++
++
++def chunk(kind, tsb):
++    o = loads(0, tsb)
++    for p in range(NG):
++        if (GT * p) % 4 == 0 and p > 0:   # tokens GT p.. are past nr: done
++            o += ["s_cmp_le_u32 %%[nr], %d" % (GT * p), "s_cbranch_scc1 9f"]
++        o.append("s_waitcnt lgkmcnt(0)")
++        if p < NG - 1:
++            if (GT * (p + 1)) % 4 == 0:   # group p + 1 starts a new group of 4 tokens: load it only below nr
++                o += ["s_cmp_le_u32 %%[nr], %d" % (GT * p + GT), "s_cbranch_scc1 8f"]
++                o += loads(p + 1, tsb)
++                o.append("8:")
++            else:
++                o += loads(p + 1, tsb)
++        for k in range(GT):
++            o += token(kind, p, k, GT * p + k)
++    o += ["9:", "s_waitcnt lgkmcnt(0)"]
++    return o
++
++
++w = sys.stdout.write
++w("// generated by tail4_asm.py\n")
++for kind in os.environ.get("KIND", "q45").split(","):
++    nt = 2 if kind == "q45" else 4
++    for K in (2048, 512):
++        tsb = K // 32 * 36
++        body = chunk(kind, tsb)
++        w("// %s, K %d (token stride %d bytes): %d instructions\n" % (kind, K, tsb, len(body)))
++        w("#define G9_T4_%s_%d(acc, q, s, yb, nr) do { \\\n" % (kind.upper(), K))
++        w("    float t_[%d]; \\\n    asm volatile( \\\n" % nt)
++        for l in body:
++            w('        "%s\\n" \\\n' % l)
++        outs = ", ".join('[a%d] "+v"(acc[%d])' % (i, i) for i in range(16))
++        tmps = ", ".join('[t%d] "=&v"(t_[%d])' % (i, i) for i in range(nt))
++        qs = ", ".join('[q%d] "v"(q[%d])' % (i, i) for i in range(16))
++        ss = ", ".join('[s%d] "v"(s[%d])' % (i, i) for i in range(4))
++        w('        : %s, \\\n          %s \\\n' % (outs, tmps))
++        w('        : %s, \\\n          %s, [yb] "s"(yb), [nr] "s"(nr) \\\n' % (qs, ss))
++        w('        : %s, "scc", "memory"); \\\n' % ", ".join('"s%d"' % r for r in range(20, BUF[1] + 18 * GT)))
++        w("    } while (0)\n")
