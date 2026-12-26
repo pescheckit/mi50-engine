@@ -1,16 +1,19 @@
 Decode and MTP-verify sparse-attention selection (Qwen4 QSA) in fewer microseconds, same bits: G9_QSA_FAST, on unless
 G9_QSA_FAST=0. Each attention layer of a decode step scores all (t+1)/4 key blocks with the indexer and keeps the top
 512; at 70K tokens that selection is ~1 ms of a ~10.8 ms cycle. Two kernels are swapped for exact equivalents:
-- k_qsa_topk -> k_qsa_topk2: the score row is held in registers (read once instead of four times) and the picks are
-  placed with one packed block scan instead of two scans per 1024 cells. The picks are a set fixed by the scores
-  (every score above the 512th largest, then the highest-id ties), written in ascending order, so any exact select
-  gives k_qsa_topk's output. Rows of more than 32K blocks (over 131K tokens) keep k_qsa_topk.
+- k_qsa_topk -> k_qsa_topk2 (decode, verify and prompt groups): the score row is held in registers (read once instead
+  of four times) and the picks are placed with one packed block scan instead of two scans per 1024 cells. The picks
+  are a set fixed by the scores (every score above the 512th largest, then the highest-id ties), written in ascending
+  order, so any exact select gives k_qsa_topk's output. Rows of more than 32K blocks (over 131K tokens) keep
+  k_qsa_topk. For prompt groups (8+ queries) the histogram counts of the lanes that share a bin are added once: rows
+  whose scores crowd one bin (g9-gen's --depth fill puts all 24500 of a 98K row in one) serialize on that LDS word
+  otherwise, 105 -> 37 us a row there; on real rows that costs ~3 us, so decode and verify go without.
 - k_qsa_score (decode, verify, prompt tails under 8 tokens) -> k_qs_score, 2.2.2's own kernel for prompt groups of 8+,
   which does the same sums in the same order; its tile is fitted to 1, 2, 4 or 5 queries.
-Microbenchmark at 70K tokens: top-K 48 -> 24 us, scores with 3 queries 40 -> 19 us, outputs equal in every bit (342
-top-K cases, scores 50K-120K tokens, 1-5 queries). In the model at 70K: top-K 55 -> 35 us, scores 42 -> 38 us a call.
-G9_QSA_AUDIT=1 (testing only) also runs the old kernels each step and counts differing scores and list entries:
-84000 groups of an agent run at 50-65K tokens, 0 and 0.
+Microbenchmark at 70K tokens: top-K 48 -> 24 us, scores with 3 queries 40 -> 19 us, outputs equal in every bit (342 +
+160 top-K cases, two sets of 512 score rows dumped from the model at 40K and 98K, scores 50K-120K tokens, 1-5 queries).
+In the model at 70K: top-K 55 -> 35 us, scores 42 -> 38 us a call. G9_QSA_AUDIT=1 (testing only) also runs the old
+kernels each step and counts differing scores and list entries: 84000 groups of an agent run at 50-65K tokens, 0 and 0.
 Long-context agent bench (50-65K tokens, seeds 1 and 2 + greedy, MTP, card 4 at 225 W): replies 230.2 -> 235.1 / 235.5
 tok/s (+2.2 %), follow-up prompts 1858 -> 1875 tok/s; reply hashes c92aec7694 e7a41ab37f d4850ec422 in every arm.
 Below 8K tokens (no sparse selection) nothing changes.
@@ -31,7 +34,7 @@ Below 8K tokens (no sparse selection) nothing changes.
  }
 --- a/src/models/qwen4-35b-a3b/qwen4_qsa.inc
 +++ b/src/models/qwen4-35b-a3b/qwen4_qsa.inc
-@@ -305,6 +305,153 @@
+@@ -305,6 +305,165 @@
  
  #include "qwen4_qsread.inc"
  
@@ -42,6 +45,7 @@ Below 8K tokens (no sparse selection) nothing changes.
 +// are placed with one block scan instead of two for every 1024 cells (k_qsa_topk spends ~60 % of its time there).
 +// Rows of more than 1024 QSA_TK2_C blocks take k_qsa_topk.
 +#define QSA_TK2_C 32
++template <bool AGG>
 +__global__ void __launch_bounds__(1024) k_qsa_topk2(const float * __restrict__ sc, int64_t ldsc, int t0, int P, int KB,
 +                                                    int * __restrict__ sel, int ldsel) {
 +    constexpr int C = QSA_TK2_C;
@@ -80,7 +84,16 @@ Below 8K tokens (no sparse selection) nothing changes.
 +        __syncthreads();
 +#pragma unroll
 +        for (int i = 0; i < C; ++i)
-+            if (u[i] != NONE && (u[i] & mask) == prefix) atomicAdd(&hist[(u[i] >> sh) & (nb - 1)], 1);
++            if (u[i] != NONE && (u[i] & mask) == prefix) {
++                // AGG (prompt groups): the lanes in the first active lane's bin add once. Scores can crowd a few bins
++                // (g9-gen's --depth fill puts all 24500 of a 98K row in one) and atomics on one LDS word serialize:
++                // 105 -> 37 us a row there; on real rows it costs ~3 us, so decode and verify (1-7 queries) go without.
++                if (!AGG) { atomicAdd(&hist[(u[i] >> sh) & (nb - 1)], 1); continue; }
++                const int b = (u[i] >> sh) & (nb - 1), lb = __builtin_amdgcn_readfirstlane(b);
++                const unsigned long long m = __ballot(b == lb);
++                if (b != lb) atomicAdd(&hist[b], 1);
++                else if (lane == __ffsll((long long) m) - 1) atomicAdd(&hist[lb], (int) __popcll(m));
++            }
 +        __syncthreads();
 +        // as k_qsa_topk: thread t owns the bins nb - per (t + 1) .. nb - per t - 1; inclusive prefix over t
 +        int L = 0;
@@ -146,7 +159,9 @@ Below 8K tokens (no sparse selection) nothing changes.
 +    else k_qs_score<4, 4, 1><<<dim3((nbm + 63) / 64, (ng + 3) / 4), 64, 0, st>>>(qi, ip, sc, ldsc, ng, t0, P, scale);
 +}
 +static void qsa_topk_launch(hipStream_t st, int ng, const float * sc, int64_t ldsc, int t0, int P, int KB, int * sel, int ldsel) {
-+    if (qsa_fast() && (t0 + ng) / P <= 1024 * QSA_TK2_C && ldsc % 4 == 0) k_qsa_topk2<<<ng, 1024, 0, st>>>(sc, ldsc, t0, P, KB, sel, ldsel);
++    const bool fit = qsa_fast() && (t0 + ng) / P <= 1024 * QSA_TK2_C && ldsc % 4 == 0;
++    if (fit && ng >= 8) k_qsa_topk2<true><<<ng, 1024, 0, st>>>(sc, ldsc, t0, P, KB, sel, ldsel);
++    else if (fit) k_qsa_topk2<false><<<ng, 1024, 0, st>>>(sc, ldsc, t0, P, KB, sel, ldsel);
 +    else k_qsa_topk<<<ng, 1024, 0, st>>>(sc, ldsc, t0, P, KB, sel, ldsel);
 +}
 +// G9_QSA_AUDIT=1 (testing only, slow): every selection step of a decode / verify / prompt group also runs 2.2.2's
@@ -185,7 +200,7 @@ Below 8K tokens (no sparse selection) nothing changes.
  // host KV: the selected blocks below hcb of nq queries (one block of 1024 threads). Each distinct block once (need[id]
  // = step marks it): a hit stamps its slot with step; a miss goes to the miss list. More distinct blocks than slots:
  // st[3] = 1, nothing changed (the caller splits the queries). Then a slot for every miss: candidates from st[0] on,
-@@ -759,13 +906,24 @@
+@@ -759,13 +918,24 @@
      for (int g0 = a0; g0 < a0 + na; g0 += QG) {
          const int ng = std::min(QG, a0 + na - g0), t0 = pbase + s0 + g0, nbm = (t0 + ng) / P;
          static const bool sg = !getenv("G9_QSA_SC") || atoi(getenv("G9_QSA_SC")) != 0;   // 0: k_qsa_score for prompts too
