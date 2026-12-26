@@ -1,0 +1,149 @@
+Prompt reading at depth: the QSA indexer of prompt groups in fewer passes (after patch 07), the same picks and bits.
+
+At depth a prompt chunk spends a growing share of its time in the indexer: each query scores every 4-token block of
+the context (k_qs_score) and keeps the top 512 (top-K). pp2048 at 98K (rocprofv3): 175 of 1055 ms, against 39 ms at
+16K. Three changes for prompt groups (8+ queries), plus G9_QSA_QG=512 (an existing switch, 64 by default) in the
+Dockerfile:
+- k_qs_score's query tiles along x (G9_QS_QX, default 1): the tiles that read the same 64 keys are dispatched together
+  and find them in L2; along y every 4-query tile read the whole indexer table again. Grid order only.
+- k_qsa_topk_bits (G9_QSA_PTOPK, default 1) for groups of 8+ queries: the same list as k_qsa_topk, the threshold found
+  bit by bit with block counts instead of three histogram passes whose atomics all land on a few LDS bins (the scores
+  share their top bits). Patch 07's k_qsa_topk2 keeps those passes; it stays for decode and verify (1-7 queries).
+- G9_QSA_QG=512: 512 queries a score / top-K launch instead of 64 (64 rows fill 64 blocks of 60 CUs). +56 MB VRAM
+  (the score rows); 1024 is ~1.8 % faster at 98K but takes 1.1 GB more (the attention partials grow with it).
+pp2048 at 98K (g9-gen --depth, card 7, two rounds): 2.2.2 1.064, patch 07 1.055, + score order 1.047, + QG 512 1.010,
++ k_qsa_topk_bits 0.997 s (-6.3 % against 2.2.2, -5.5 % against 07). Same reply hashes as production in seeds.py,
+code.py, answers.py and greedy agent turns after 90-98K prompts; decode unchanged.
+diff --git a/src/models/qwen4-35b-a3b/qwen4_qsa.inc b/src/models/qwen4-35b-a3b/qwen4_qsa.inc
+index c2edc3e..d6ed5d4 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_qsa.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_qsa.inc
+@@ -403,6 +403,81 @@ __global__ void __launch_bounds__(1024) k_qsa_topk2(const float * __restrict__ s
+     }
+ }
+ 
++// k_qsa_topk_bits (G9_QSA_PTOPK, default 1): prompt groups' top-K (8+ queries, nv <= 32768, a 128K context), the same
++// list as k_qsa_topk in the same order. A thread holds blocks t, t + 1024, ... of the row in registers. The KB-th
++// largest score's bits T are found one bit at a time (the largest v with #(u >= v) >= KB, which is that score), with
++// block counts and no histogram atomics: with 512 rows a launch, the three histogram passes of k_qsa_topk (and of
++// k_qsa_topk2, which keeps them) put every lane's atomic on the same few LDS bins, since the scores share their top
++// bits. Then one packed scan in block order gives each pick its place: the scores above T and the last KB - #(u > T)
++// of those equal to T, ascending, as before. Decode and verify (1-7 queries) keep k_qsa_topk2.
++template <int EM>
++__global__ void __launch_bounds__(1024) k_qsa_topk_bits(const float * __restrict__ sc, int64_t ldsc, int t0, int P, int KB,
++                                                    int * __restrict__ sel, int ldsel) {
++    __shared__ int red[2][16];
++    __shared__ unsigned int cnt[EM * 16 + 1];
++    const int q = blockIdx.x, t = threadIdx.x, lane = t & 63, w = t >> 6;
++    const int tok = t0 + q, nv = (tok + 1) / P;
++    const float * row = sc + (int64_t) q * ldsc;
++    int * out = sel + (int64_t) q * ldsel;
++    if (t == 0) { out[KB] = min(nv, KB); out[KB + 1] = nv; out[KB + 2] = (tok + 1) % P; }
++    if (nv <= KB) { for (int j = t; j < nv; j += 1024) out[j] = j; return; }
++    uint32_t u[EM];
++#pragma unroll
++    for (int i = 0; i < EM; ++i) { const int j = i * 1024 + t; u[i] = j < nv ? __float_as_uint(row[j]) & 0x7fffffffu : 0u; }
++    // blocks past nv read as 0: the search never counts them (cand > 0) and the picks below skip them
++    uint32_t T = 0;
++    for (int b = 30, it = 0; b >= 0; --b, ++it) {
++        const uint32_t cand = T | (1u << b);
++        int c = 0;
++#pragma unroll
++        for (int i = 0; i < EM; ++i) c += u[i] >= cand ? 1 : 0;
++#pragma unroll
++        for (int o = 32; o > 0; o >>= 1) c += __shfl_xor(c, o, 64);
++        if (lane == 0) red[it & 1][w] = c;
++        __syncthreads();
++        int all = 0;
++#pragma unroll
++        for (int i = 0; i < 16; ++i) all += red[it & 1][i];
++        if (all >= KB) T = cand;
++    }
++    // T: the KB-th largest of the nv scores (T == 0: the padding is never above it and never counted as equal below)
++    // per (element i, wave w): the counts above T (high half) and equal to T (low half), real blocks only
++    const unsigned long long below = (1ull << lane) - 1ull;
++#pragma unroll
++    for (int i = 0; i < EM; ++i) {
++        const bool real = i * 1024 + t < nv;
++        const unsigned long long bg = __ballot(real && u[i] > T), be = __ballot(real && u[i] == T);
++        if (lane == 0) cnt[i * 16 + w] = (uint32_t) __popcll(bg) << 16 | (uint32_t) __popcll(be);
++    }
++    __syncthreads();
++    // exclusive scan of cnt[0 .. EM * 16) in place (i-major, w-minor: block order), by wave 0
++    if (w == 0) {
++        constexpr int PER = (EM * 16 + 63) / 64;
++        uint32_t v[PER], s = 0;
++#pragma unroll
++        for (int k = 0; k < PER; ++k) { const int x = lane * PER + k; v[k] = x < EM * 16 ? cnt[x] : 0u; s += v[k]; }
++        uint32_t x = s;
++#pragma unroll
++        for (int o = 1; o < 64; o <<= 1) { const uint32_t y = __shfl_up(x, o, 64); if (lane >= o) x += y; }
++        uint32_t ex = x - s;
++#pragma unroll
++        for (int k = 0; k < PER; ++k) { const int xi = lane * PER + k; if (xi < EM * 16) cnt[xi] = ex; ex += v[k]; }
++        if (lane == 63) cnt[EM * 16] = x;
++    }
++    __syncthreads();
++    const uint32_t tot = cnt[EM * 16];
++    const int ngt = (int) (tot >> 16), neq = (int) (tot & 0xffffu), need = KB - ngt, skip = neq - need;
++#pragma unroll
++    for (int i = 0; i < EM; ++i) {   // the ballots again (cheaper than holding them: 1024 threads leave 64 VGPRs a lane)
++        const int j = i * 1024 + t;
++        const bool real = j < nv, gt = real && u[i] > T, eq = real && u[i] == T;
++        const unsigned long long bg = __ballot(gt), be = __ballot(eq);
++        const uint32_t base = cnt[i * 16 + w];
++        const int gb = (int) (base >> 16) + __popcll(bg & below), eb = (int) (base & 0xffffu) + __popcll(be & below);
++        if (gt || (eq && eb >= skip)) out[gb + min(max(eb - skip, 0), need)] = j;
++    }
++}
++
+ // G9_QSA_FAST (default 1; 0: as 2.2.2): the decode / verify selection with the same bits in fewer microseconds.
+ // Scores: k_qs_score (the prompt groups' kernel, the same sums in the same order) for 1 to 7 queries too, with the tile
+ // fitted to the query count, in place of k_qsa_score. Top-K: k_qsa_topk2. At 70K tokens and 3 queries a layer, 40 -> 19
+@@ -906,14 +981,25 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
+     for (int g0 = a0; g0 < a0 + na; g0 += QG) {
+         const int ng = std::min(QG, a0 + na - g0), t0 = pbase + s0 + g0, nbm = (t0 + ng) / P;
+         static const bool sg = !getenv("G9_QSA_SC") || atoi(getenv("G9_QSA_SC")) != 0;   // 0: k_qsa_score for prompts too
++        static const bool qx = !getenv("G9_QS_QX") || atoi(getenv("G9_QS_QX")) != 0;   // query tiles along x (L2 reuse of the keys)
+         if (sg && ng < 8 && qsa_fast())
+             qsa_score_small(st_, qiq_.as<float>() + (size_t) g0 * NHI * DI, ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
++        else if (sg && ng >= 8 && qx)
++            k_qs_score<4, 4, 1, true><<<dim3((ng + 3) / 4, (nbm + 63) / 64), 64, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
++                ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
+         else if (sg && ng >= 8)
+             k_qs_score<4, 4, 1><<<dim3((nbm + 63) / 64, (ng + 3) / 4), 64, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
+                 ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
+         else
+             k_qsa_score<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
+             ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
++        static const bool tkb = !getenv("G9_QSA_PTOPK") || atoi(getenv("G9_QSA_PTOPK")) != 0;
++        int * sg0 = qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_;
++        const bool tk3 = tkb && ng >= 8;
++        if (tk3 && nbm <= 8192) k_qsa_topk_bits<8><<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, sg0, qsa_ldsel_);
++        else if (tk3 && nbm <= 16384) k_qsa_topk_bits<16><<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, sg0, qsa_ldsel_);
++        else if (tk3 && nbm <= 32768) k_qsa_topk_bits<32><<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, sg0, qsa_ldsel_);
++        else
+         qsa_topk_launch(st_, ng, qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_);
+         if (qsa_audit() && qsa_fast() && (int64_t) ng * qsa_ldsc_ <= (int64_t) 64 * 70000 && ng * qsa_ldsel_ <= 64 * 4096) {
+             QsaAudit & A = g_qsa_audit; A.init();
+diff --git a/src/models/qwen4-35b-a3b/qwen4_qsread.inc b/src/models/qwen4-35b-a3b/qwen4_qsread.inc
+index 6afc312..1e64803 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_qsread.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_qsread.inc
+@@ -327,11 +327,14 @@ __global__ void __launch_bounds__(64 * BW) k_qs_v2(const uint8_t * __restrict__
+ // k_qsa_score for a prompt group, without LDS: a wave = 64 blocks, QT queries as SGPR operands. The key comes in 16 pieces of 8
+ // dims, a piece used by all the tile's queries. Each sum runs over the dims in the same order: the same bits. Isolated, 64
+ // queries: 96 -> 47 us over 2.5K blocks, 734 -> 355 us over 25K (a 100K chat), 1430 -> 763 us over 50K (QT 4; 8 and 16: slower).
+-template <int NH, int QT, int BW>
++// QX: the query tiles run along x, the key range along y, so the tiles that read the same 64 keys are dispatched
++// together and find them in L2 (y fastest read the whole indexer table from HBM again for every 4 queries). Grid order
++// only: every lane's sums are the same.
++template <int NH, int QT, int BW, bool QX = false>
+ __global__ void __launch_bounds__(64 * BW) k_qs_score(const float * __restrict__ qi, const __half * __restrict__ ip, float * __restrict__ sc,
+                                                       int64_t ldsc, int nq, int t0, int P, float scale) {
+     constexpr int DI = 128;
+-    const int qb = blockIdx.y * QT, j = blockIdx.x * 64 * BW + threadIdx.x;
++    const int qb = (QX ? blockIdx.x : blockIdx.y) * QT, j = (QX ? blockIdx.y : blockIdx.x) * 64 * BW + threadIdx.x;
+     const int nqt = min(QT, nq - qb);
+     if (j >= (t0 + qb + nqt) / P) return;   // not visible to the tile's last query
+     const uint4 * kp = (const uint4 *) (ip + (int64_t) j * DI);
