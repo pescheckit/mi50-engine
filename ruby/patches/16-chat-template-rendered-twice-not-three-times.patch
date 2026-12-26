@@ -1,0 +1,94 @@
+Prompt reading: the chat template renders a conversation twice a request, not three times (same prompt, same
+generation prompt).
+
+Before a read, common_chat_params_init_qwen3_coder (Qwen4's template) and the auto-parser's generate_parser render the
+whole conversation once for the prompt, then common_chat_template_generation_prompt renders it twice more, without
+and with add_generation_prompt, to cut out the suffix the template adds. When the request asks for the generation
+prompt and continues nothing (every chat request), the render with it has exactly the prompt's inputs: it is the
+prompt. common_chat_template_generation_prompt_given takes that render and makes only the one without; anything else
+goes the old way.
+Checked with a debug build that also computed the generation prompt the old way on every request: 40 requests (fu.py
+follow-ups at 64-80K, fuzz conversations with tools on and off and thinking toggled), all the same. The two renders it
+saves cost 1.2-3.9 ms of 2.3-6.6 ms a request at 20-80K tokens.
+Same 35 reply hashes as 2.2.2-0c6f51e in seeds.py, code.py, the long agent bench (seeds + greedy, default and
+--replay) and fu.py; answers.py passes.
+diff --git a/third_party/llama.cpp/common/chat-auto-parser-generator.cpp b/third_party/llama.cpp/common/chat-auto-parser-generator.cpp
+index 9824917..000578e 100644
+--- a/third_party/llama.cpp/common/chat-auto-parser-generator.cpp
++++ b/third_party/llama.cpp/common/chat-auto-parser-generator.cpp
+@@ -34,7 +34,7 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &
+     // Create the result structure
+     common_chat_params data;
+     data.prompt            = common_chat_template_direct_apply(tmpl, inputs);
+-    data.generation_prompt = common_chat_template_generation_prompt(tmpl, inputs);
++    data.generation_prompt = common_chat_template_generation_prompt_given(tmpl, inputs, data.prompt.str());
+     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+     data.preserved_tokens  = autoparser.preserved_tokens;
+     data.additional_stops.insert(data.additional_stops.end(),
+diff --git a/third_party/llama.cpp/common/chat.cpp b/third_party/llama.cpp/common/chat.cpp
+index e060362..990ab35 100644
+--- a/third_party/llama.cpp/common/chat.cpp
++++ b/third_party/llama.cpp/common/chat.cpp
+@@ -1163,6 +1163,27 @@ std::string common_chat_template_generation_prompt_impl(
+     return gen_prompt.substr(prefix_len);
+ }
+ 
++std::string common_chat_template_generation_prompt_given(
++    const common_chat_template & tmpl,
++    const autoparser::generation_params & inputs,
++    const std::string & rendered,
++    const std::optional<json> & messages_override,
++    const std::optional<json> & tools_override,
++    const std::optional<json> & additional_context) {
++    if (!inputs.add_generation_prompt || inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE) {
++        return common_chat_template_generation_prompt_impl(tmpl, inputs, messages_override, tools_override, additional_context);
++    }
++    autoparser::generation_params params = inputs;
++    params.add_generation_prompt = false;
++    const std::string no_gen_prompt = common_chat_template_direct_apply_impl(tmpl, params, messages_override, tools_override, additional_context).str();
++    size_t prefix_len = 0;
++    const size_t min_size = std::min(no_gen_prompt.size(), rendered.size());
++    while (prefix_len < min_size && no_gen_prompt[prefix_len] == rendered[prefix_len]) {
++        prefix_len++;
++    }
++    return rendered.substr(prefix_len);
++}
++
+ std::string common_chat_template_generation_prompt(
+     const common_chat_template & tmpl,
+     const autoparser::generation_params & inputs) {
+diff --git a/third_party/llama.cpp/common/parsers/parsers.h b/third_party/llama.cpp/common/parsers/parsers.h
+index 35dc04a..a0e67b7 100644
+--- a/third_party/llama.cpp/common/parsers/parsers.h
++++ b/third_party/llama.cpp/common/parsers/parsers.h
+@@ -39,6 +39,17 @@ std::string common_chat_template_generation_prompt_impl(
+     const std::optional<json> & tools_override = std::nullopt,
+     const std::optional<json> & additional_context = std::nullopt);
+ 
++// g9: common_chat_template_generation_prompt_impl given `rendered`, the render of these inputs and overrides: when the
++// inputs ask for the generation prompt and continue nothing, that render is the one with it, so only the one without
++// it is made (a long conversation was rendered three times a request, now twice)
++std::string common_chat_template_generation_prompt_given(
++    const common_chat_template & tmpl,
++    const autoparser::generation_params & inputs,
++    const std::string & rendered,
++    const std::optional<json> & messages_override = std::nullopt,
++    const std::optional<json> & tools_override = std::nullopt,
++    const std::optional<json> & additional_context = std::nullopt);
++
+ bool is_lfm2_template(const std::string & src);
+ 
+ bool is_inkling2_template(const std::string & src);
+diff --git a/third_party/llama.cpp/common/parsers/qwen3-coder.cpp b/third_party/llama.cpp/common/parsers/qwen3-coder.cpp
+index ba63ab5..e3084ef 100644
+--- a/third_party/llama.cpp/common/parsers/qwen3-coder.cpp
++++ b/third_party/llama.cpp/common/parsers/qwen3-coder.cpp
+@@ -8,7 +8,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+     const std::string GEN_PREFIX = "<|im_start|>assistant\n";
+ 
+     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
++    data.generation_prompt = common_chat_template_generation_prompt_given(tmpl, inputs, data.prompt.str());
+     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+ 
+     auto supports_reasoning = tmpl.source().find("<think>") != std::string::npos;

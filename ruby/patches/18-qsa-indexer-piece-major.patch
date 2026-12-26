@@ -1,0 +1,163 @@
+Prompt reading at depth: the pooled QSA indexer keys stored piece-major, so a scoring wave reads 1 KB contiguous.
+
+Pooled indexer keys are kept in groups of 64 blocks laid out [piece 16][block 64][8 dims] instead of row-major, so a
+k_qs_score wave's load is one 1 KB run instead of 64 cache lines (the kernel was TA-bound: MemUnitBusy 97 %, VALUBusy
+53 %). Piece u of group g sits in slot (u + g) % 16; without that swizzle 3-query verify passes at 78K got slower (HBM
+channel camping). Every writer (k_idx_pool, both r8 prep paths, k_idx_pool_b) and reader (k_qs_score, k_qsa_score,
+k_qsa_score_b) goes through q4_ipo / q4_ipu; the allocation and seq_regions (chat resume) round up to whole groups.
+k_qs_score, 512 queries: 78K 1587 -> 1140 us (-28 %), 50K 1020 -> 735 us; decode 1 query 15.5 -> 11 us, verify 3
+queries 20-24 -> 19-20 us; same bits. bench/chat/ab.py, card 6, 2 repeats: agent follow-up prompts 1992 -> 2029 tok/s
+(+1.8 %), 1-4K new tokens on a cached 64K +1.7 %, on 98K +2.4-2.5 %, 98K cold read +1.2 %; replies unchanged. Same
+reply hashes, answers.py passes, the same MTP drafts (per-cycle draft hashes, 50 requests, G9_LOOKUP=0: lookup runs
+are picked from measured times, so any speed change moves them), and conversations archived and restored by chat
+resume give the same hashes.
+
+diff --git a/src/models/qwen3.8-27b/qwen35.hip b/src/models/qwen3.8-27b/qwen35.hip
+index 7e256e3..d01aad1 100644
+--- a/src/models/qwen3.8-27b/qwen35.hip
++++ b/src/models/qwen3.8-27b/qwen35.hip
+@@ -4411,7 +4411,8 @@ std::vector<StateRegion> Qwen35::seq_regions(int n) {
+     if (idx_on_) {
+         const size_t DI = c_.idx_dim, P = c_.idx_pool;
+         for (size_t il = 0; il < ik_.size(); ++il) if (ik_[il].p) r.push_back({ik_[il].p, (size_t) n * DI * 2, sv(il)});
+-        for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) r.push_back({ip_[il].p, (size_t) n / P * DI * 2, sv(il)});
++        // piece-major pooled keys (q4_ipo): whole groups of 64 blocks; the rows past n / P in the last one are rewritten before they are read
++        for (size_t il = 0; il < ip_.size(); ++il) if (ip_[il].p) r.push_back({ip_[il].p, std::min(q4_ip_rows((size_t) n / P) * DI * 2, ip_[il].n), sv(il)});
+     }
+     return r;
+ }
+diff --git a/src/models/qwen4-35b-a3b/qwen4.inc b/src/models/qwen4-35b-a3b/qwen4.inc
+index 8a538ba..0ef92a5 100644
+--- a/src/models/qwen4-35b-a3b/qwen4.inc
++++ b/src/models/qwen4-35b-a3b/qwen4.inc
+@@ -167,6 +167,19 @@ __global__ void k_ple_hist(const float * __restrict__ hist, const float * __rest
+ // gets a pooled key = rope(rms(mean of the P raw keys) * k_norm, position of the first member), f16. A block's pooled key
+ // is (re)computed whenever its last member is written, so rows rolled back after a rejected draft are recomputed, never
+ // kept (open question 4 of the plan, resolved this way).
++// Pooled keys are stored piece-major: blocks in groups of 64, a group = 16 pieces x 64 blocks x 8 dims, so the
++// 64 lanes of a scoring wave (a block each) read piece u of their blocks as one contiguous 1 KB, where the row-major
++// table had each load touch 64 separate cache lines. Piece u of group g sits in slot (u + g) % 16, so waves of
++// neighbouring groups do not all hit the same HBM channels at once. Only addresses change: every value and every sum
++// is the same. Allocations and chat-resume copies are whole groups (q4_ip_rows). k_qs_score over 78K tokens, 512
++// queries: 1587 -> 1140 us; prompt reads of 1-4K new tokens +0.8 % at 32K, +1.7 % at 64K, +2.5 % at 98K.
++static __host__ __device__ __forceinline__ int64_t q4_ipo(int64_t j, int t) {   // half index of dim t of block j (DI 128)
++    return (j >> 6) * 8192 + ((((t >> 3) + (int) (j >> 6)) & 15) << 9) + ((j & 63) << 3) + (t & 7);
++}
++static __host__ __device__ __forceinline__ int64_t q4_ipu(int64_t j, int u) {   // uint4 index of piece u of block j
++    return (j >> 6) * 1024 + (((u + (int) (j >> 6)) & 15) << 6) + (j & 63);
++}
++static inline size_t q4_ip_rows(size_t n) { return (n + 63) / 64 * 64; }
+ 
+ // raw keys of nt tokens at rows pbase .. : f16, row r at r % R (host KV: a ring). Grid nt, block DI.
+ __global__ void k_idx_raw(const float * __restrict__ kr, __half * __restrict__ ik, int pbase, int DI, int R) {
+@@ -204,7 +217,7 @@ __global__ void __launch_bounds__(128) k_idx_pool(const __half * __restrict__ ik
+         const float x0 = sh[i], x1 = sh[i + half];
+         r = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+     }
+-    ip[(int64_t) j * DI + t] = __float2half(r);
++    ip[q4_ipo(j, t)] = __float2half(r);
+ }
+ 
+ // ---------------------------------------------------------------- decode fast path (nt <= mv_cols_): fewer launches
+diff --git a/src/models/qwen4-35b-a3b/qwen4_qsa.inc b/src/models/qwen4-35b-a3b/qwen4_qsa.inc
+index a18b134..85f1740 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_qsa.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_qsa.inc
+@@ -70,10 +70,10 @@ __global__ void __launch_bounds__(256) k_qsa_score(const float * __restrict__ qi
+     __syncthreads();
+     if (j >= (t0 + qb + nqt) / P) return;   // not visible to the tile's last query
+     __half2 k2[DI / 2];
+-    const uint4 * kp = (const uint4 *) (ip + (int64_t) j * DI);
++    const uint4 * kp = (const uint4 *) ip;
+ #pragma unroll
+     for (int u = 0; u < DI / 8; ++u) {
+-        const uint4 w = kp[u];
++        const uint4 w = kp[q4_ipu(j, u)];
+         const __half2 * h2 = (const __half2 *) &w;
+ #pragma unroll
+         for (int e = 0; e < 4; ++e) k2[4 * u + e] = h2[e];
+@@ -709,7 +709,7 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
+         if (kv_k_[il].n) {
+             DevScope ds(owner(il));
+             ik_[il].alloc((size_t) (o.reader ? 1 : qsa_W_) * DI * 2);    // raw keys: a ring of qsa_W_ rows (n_ctx without host KV)
+-            ip_[il].alloc((o.reader ? 1 : nblk) * DI * 2);
++            ip_[il].alloc((o.reader ? 64 : q4_ip_rows(nblk)) * DI * 2);
+         }
+     if (!qsa_on_) return;
+     if (c.idx_heads != 4 || DI != 128 || c.n_head / c.n_head_kv != 8 || c.head_dim != 256 || P != 4)
+diff --git a/src/models/qwen4-35b-a3b/qwen4_qsread.inc b/src/models/qwen4-35b-a3b/qwen4_qsread.inc
+index 1e64803..9c96755 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_qsread.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_qsread.inc
+@@ -337,21 +337,22 @@ __global__ void __launch_bounds__(64 * BW) k_qs_score(const float * __restrict__
+     const int qb = (QX ? blockIdx.x : blockIdx.y) * QT, j = (QX ? blockIdx.y : blockIdx.x) * 64 * BW + threadIdx.x;
+     const int nqt = min(QT, nq - qb);
+     if (j >= (t0 + qb + nqt) / P) return;   // not visible to the tile's last query
+-    const uint4 * kp = (const uint4 *) (ip + (int64_t) j * DI);
++    const uint4 * kp = (const uint4 *) ip + (int64_t) (j >> 6) * 1024 + (j & 63);   // piece-major (q4_ipu): piece u at kp[(u + gs) % 16 * 64]
++    const int gs = (j >> 6) & 15;   // the same for the whole wave
+     const QS_CAS float * qp = (const QS_CAS float *) (qi + (int64_t) qb * NH * DI);
+     float d0[QT][NH], d1[QT][NH];
+ #pragma unroll
+     for (int q = 0; q < QT; ++q)
+ #pragma unroll
+         for (int h = 0; h < NH; ++h) d0[q][h] = d1[q][h] = 0.0f;
+-    uint4 kw = kp[0];
++    uint4 kw = kp[gs * 64];
+     qs_f8 y[NH];   // the next (piece, query)'s values are asked for while this one is summed: the empty asm ties the order
+ #pragma unroll
+     for (int h = 0; h < NH; ++h) y[h] = *(const QS_CAS qs_f8 *) (qp + h * DI);
+ #pragma unroll
+     for (int u = 0; u < DI / 8; ++u) {
+         uint4 kn;
+-        if (u + 1 < DI / 8) kn = kp[u + 1];
++        if (u + 1 < DI / 8) kn = kp[((u + 1 + gs) & 15) * 64];
+         float2 f[4];
+         const __half2 * h2 = (const __half2 *) &kw;
+ #pragma unroll
+diff --git a/src/models/qwen4-35b-a3b/qwen4_r8.inc b/src/models/qwen4-35b-a3b/qwen4_r8.inc
+index be53b44..515a37a 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_r8.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_r8.inc
+@@ -99,7 +99,7 @@ __global__ void __launch_bounds__(256) k_q4_r8_prep(const float * qg, const floa
+         const float x0 = sh[i], x1 = sh[i + half];
+         r = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+     }
+-    ix.ip[(int64_t) j * DI + t] = __float2half(r);
++    ix.ip[q4_ipo(j, t)] = __float2half(r);
+ }
+ 
+ // Text with FP16 KV: Q, K and the closing pool share one normalization
+@@ -148,7 +148,7 @@ __global__ void __launch_bounds__(256) k_q4_r19_prep(const float * qg, const flo
+         const float x0 = sh[i], x1 = sh[i + half];
+         x = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+     }
+-    if (index) ix.ip[(int64_t) (row / 4) * 128 + t] = __float2half(x);
++    if (index) ix.ip[q4_ipo(row / 4, t)] = __float2half(x);
+     else if (query) {
+         qout[q + t] = x;
+         gate[q + t] = qg[2 * q + 256 + t];
+diff --git a/src/models/qwen4-35b-a3b/qwen4_slots_qsa.inc b/src/models/qwen4-35b-a3b/qwen4_slots_qsa.inc
+index 8b59594..0ef53e2 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_slots_qsa.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_slots_qsa.inc
+@@ -49,10 +49,10 @@ __global__ void __launch_bounds__(256) k_qsa_score_b(QsaBTab qt, const float * _
+     __syncthreads();
+     if (j >= (t0 + qb + nqt) / P) return;   // not visible to the tile's last query
+     __half2 k2[DI / 2];
+-    const uint4 * kp = (const uint4 *) (ip + (int64_t) j * DI);
++    const uint4 * kp = (const uint4 *) ip;
+ #pragma unroll
+     for (int u = 0; u < DI / 8; ++u) {
+-        const uint4 w = kp[u];
++        const uint4 w = kp[q4_ipu(j, u)];
+         const __half2 * h2 = (const __half2 *) &w;
+ #pragma unroll
+         for (int e = 0; e < 4; ++e) k2[4 * u + e] = h2[e];
+@@ -303,5 +303,5 @@ __global__ void __launch_bounds__(128) k_idx_pool_b(IdxBTab it, const float * __
+         const float x0 = sh[i], x1 = sh[i + half];
+         r = t < half ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+     }
+-    ip[(int64_t) j * DI + t] = __float2half(r);
++    ip[q4_ipo(j, t)] = __float2half(r);
+ }

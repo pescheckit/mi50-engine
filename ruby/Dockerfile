@@ -13,7 +13,8 @@ ENV G9_R3_MOE=3 G9_R8_FUSE=1 G9_R9_VER=1 G9_R11_PACK=1 G9_R12_DOWN=1 G9_R13_ATTN
     G9_R17_COMMIT=1 G9_R17_KV=1 G9_R17_ATTN=1 G9_R19_CAP=1 G9_R19_IC=1 G9_R19_HEAD=1 G9_R20_ATTN=1 G9_R20_GDN=1 \
     G9_R22_SEG=1 G9_R23_QGRID=1 G9_R23_TAIL4=1 \
     G9_R25_ASM=1 G9_R23_CODE=1 \
-    G9_MMQ_SWZ=0 G9_R23_KARG=1 G9_QSA_QG=512
+    G9_MMQ_SWZ=0 G9_R23_KARG=1 G9_QSA_QG=512 G9_PLE_LOCK=2
+# G9_PLE_LOCK=2: the n-gram table is mlocked from a host thread (patch 19): first cold read ~100 ms faster, load not delayed.
 # G9_QSA_QG=512: prompt groups pick their sparse-attention blocks 512 queries a launch instead of 64 (patch 08): pp2048
 # at 98K 1.047 -> 1.010 s, +56 MB VRAM, same bits. 1024 is ~1.8 % faster still but takes 1.1 GB more.
 # G9_R23_KARG=1 (launch arguments in VRAM, patch 04) engages only with patch 06: replies +5-6 %, same bits.

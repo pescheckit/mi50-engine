@@ -1,0 +1,40 @@
+First cold read after a start: the n-gram table locked into RAM from a host thread (G9_PLE_LOCK=2).
+
+G9_PLE_LOCK=1 mlocks the 11.5 GB n-gram table (host mmap) before the model loads: it removes page faults in ple_gather
+that made the first 20K cold read after a start 50-125 ms slower (host idle 45 and 64 ms before chunks 1 and 2), but
+adds 7.9 s to the load. G9_PLE_LOCK=2 does the same mlock from a host thread, so the load does not wait (the lock took
+1.0 s in the background): first cold read 10837 -> 10741 ms, later reads unchanged. The containers map the same file,
+so the locked pages are one 11.5 GB of shared page cache for all of them.
+
+diff --git a/src/models/qwen3.8-27b/qwen35.hip b/src/models/qwen3.8-27b/qwen35.hip
+index 7e256e3..ca07e80 100644
+--- a/src/models/qwen3.8-27b/qwen35.hip
++++ b/src/models/qwen3.8-27b/qwen35.hip
+@@ -2845,12 +2845,22 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
+             throw std::runtime_error("qwen4: per_layer_token_embd row width / type");
+         if (pemb_t_) check_ple_table(c, *pemb_t_, pf_ ? pf_->path() : f.path());   // every row the heads read is in it
+         if (pemb_t_) fprintf(stderr, "qwen4: n-gram table %s, %.2f GB (host mmap)\n", pf_ ? pf_->path().c_str() : f.path().c_str(), pemb_t_->nbytes / 1e9);
+-        if (pemb_t_ && getenv("G9_PLE_LOCK") && atoi(getenv("G9_PLE_LOCK")) != 0) {   // keep it in RAM: no prompt waits for the disk again
+-            const auto t0 = std::chrono::steady_clock::now();
++        // G9_PLE_LOCK=2: the same lock from a host thread, so the load does not wait for it (7.9 s for 11.5 GB already in the
++        // page cache). It also maps every page of the table into this process: without it the first prompts after a start
++        // page-faulted on the rows they gathered, the host stalling 45-65 ms a 2048-token chunk in the first two chunks of
++        // the first 20K cold read (+0.5-1.2 % on that read) and a little on later new text. The rows read are the same.
++        static const int ple_lock = getenv("G9_PLE_LOCK") ? atoi(getenv("G9_PLE_LOCK")) : 0;
++        if (pemb_t_ && ple_lock != 0) {   // keep it in RAM: no prompt waits for the disk again
+             const uintptr_t a = (uintptr_t) (pf_ ? *pf_ : f).data(*pemb_t_), a0 = a & ~(uintptr_t) 4095;
+-            const bool ok = mlock((const void *) a0, a + pemb_t_->nbytes - a0) == 0;
+-            fprintf(stderr, ok ? "qwen4: n-gram table locked in RAM (%.1f s)\n" : "qwen4: the n-gram table could not be locked in RAM (G9_PLE_LOCK): start the container with --ulimit memlock=-1, and leave it %.0f GB of RAM\n",
+-                    ok ? std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() : pemb_t_->nbytes / 1e9);
++            const size_t len = a + pemb_t_->nbytes - a0;
++            auto lock = [a0, len] {
++                const auto t0 = std::chrono::steady_clock::now();
++                const bool ok = mlock((const void *) a0, len) == 0;
++                fprintf(stderr, ok ? "qwen4: n-gram table locked in RAM (%.1f s)\n" : "qwen4: the n-gram table could not be locked in RAM (G9_PLE_LOCK): start the container with --ulimit memlock=-1, and leave it %.0f GB of RAM\n",
++                        ok ? std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() : len / 1e9);
++            };
++            if (ple_lock == 2) std::thread(lock).detach();
++            else lock();
+         }
+     }
+     const int hd = c.head_dim;
