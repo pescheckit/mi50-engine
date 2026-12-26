@@ -1,0 +1,77 @@
+Chat resume: pinned host chunks ahead of the first conversation a slot lets go (G9_CHAT_RESUME_PIN, MB).
+
+ConvArchive pinned its 32 MB host chunks with hipHostMalloc on first use, inside archive(), which runs before the next
+prompt is read. That made the first switches on a card three times as slow as the copy itself: 64K tokens 208 ms where
+copying into chunks already pinned took 67-70 ms (24 GB/s), 34K 116 -> 40 ms; live logs show 455-549 ms for the first
+131K conversation of a card. The server now pins, at start, enough for one whole-context conversation with 4
+checkpoints (3520 MB at 131072 tokens, 0.33-0.40 s during startup, before warmup), into the archive's free list; the
+budget (G9_CHAT_RESUME_MB) and the pinned-pool limit (G9_CKPT_POOL) are kept. G9_CHAT_RESUME_PIN=0: pin on first use,
+as before. This pins that RAM from the start rather than at the first switch (8 cards: ~28 GB of the 251 GB).
+Restores were already at full PCIe 4 speed (64K tokens in 63 ms). No change to what is kept or read: the same hashes.
+diff --git a/src/core/ckpt.cpp b/src/core/ckpt.cpp
+index 21a579c..246d0a2 100644
+--- a/src/core/ckpt.cpp
++++ b/src/core/ckpt.cpp
+@@ -232,6 +232,25 @@ void ConvArchive::give(Chunks & c) {
+     c.bytes = 0;
+ }
+ 
++// The first put of a conversation would otherwise pin its chunks with hipHostMalloc right before the next prompt is
++// read: 131K tokens (3.6 GB) took 455 ms where copying into chunks already pinned takes about 140 ms.
++size_t ConvArchive::reserve(size_t bytes) {
++    size_t got = 0;
++    while (pinned_ + chunk_ <= std::min(bytes, budget_)) {
++        if (ckpt_pool_on()) {
++            const long long room = ckpt_pool_room();
++            if (room >= 0 && room < (long long) chunk_ + G9_PINNED_SPARE) break;
++        }
++        uint8_t * p = nullptr;
++        const hipError_t err = hipHostMalloc((void **) &p, chunk_);
++        if (err != hipSuccess) { (void) hipGetLastError(); break; }
++        free_.push_back(p);
++        pinned_ += chunk_;
++        got += chunk_;
++    }
++    return got;
++}
++
+ bool ConvArchive::take(size_t bytes, Chunks & out) {
+     const size_t need = (bytes + chunk_ - 1) / chunk_;
+     if ((out.c.size() + need) * chunk_ > budget_) return false;
+diff --git a/src/core/ckpt.h b/src/core/ckpt.h
+index 8c8f328..412b7bc 100644
+--- a/src/core/ckpt.h
++++ b/src/core/ckpt.h
+@@ -124,6 +124,8 @@ public:
+     void load(const Ref & ref, const std::vector<StateRegion> & rows, const std::vector<StateRegion> & state, hipStream_t s);
+     size_t bytes_used() const { return used_; }
+     size_t entries() const { return items_.size(); }
++    // pins free chunks up to `bytes` (within the budget) ahead of the first put; returns the bytes pinned
++    size_t reserve(size_t bytes);
+ 
+ private:
+     struct Chunks { std::vector<uint8_t *> c; size_t bytes = 0; };
+diff --git a/tools/g9-server.cpp b/tools/g9-server.cpp
+index 3f07008..61a5ebc 100644
+--- a/tools/g9-server.cpp
++++ b/tools/g9-server.cpp
+@@ -506,6 +506,19 @@ public:
+                 arch_ = std::make_unique<ConvArchive>(chat_resume_mb << 20, S_[0].ck->bytes_per_checkpoint());
+                 fprintf(stderr, "g9-server: chat resume: up to %zu MB of host RAM for conversations slots let go (%.0f MB state a checkpoint)\n",
+                         chat_resume_mb, S_[0].ck->bytes_per_checkpoint() / 1048576.0);
++                // G9_CHAT_RESUME_PIN (MB): pinned up front, so that the first conversations a slot lets go are copied into
++                // chunks already pinned (pinning them on the way took 3x the copy). Default: one conversation of the
++                // whole context with 4 checkpoints; 0: pin on first use, as before.
++                size_t pin = 0;
++                for (auto & r : m_->seq_regions(n_ctx_)) pin += r.bytes;
++                pin += 4 * S_[0].ck->bytes_per_checkpoint();
++                if (const char * e = getenv("G9_CHAT_RESUME_PIN")) pin = (size_t) std::max(0, atoi(e)) << 20;
++                if (pin) {
++                    const auto tp = clk::now();
++                    const size_t got = arch_->reserve(pin);
++                    fprintf(stderr, "g9-server: chat resume: %.0f MB pinned ahead in %.0f ms\n", got / 1048576.0,
++                            std::chrono::duration<double, std::milli>(clk::now() - tp).count());
++                }
+             } else fprintf(stderr, "g9-server: chat resume off: host KV or a split (the KV rows are not one card's)\n");
+         }
+         warmup();

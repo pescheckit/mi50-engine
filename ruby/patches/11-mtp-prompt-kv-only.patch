@@ -1,0 +1,86 @@
+Prompt reading: the MTP head only writes its KV and indexer rows for a prompt's tokens (G9_MTP_PF_KV, default 1).
+
+Every prefill chunk runs the MTP head on its (h_{j-1}, x_j) pairs so that later drafts can attend over the prompt.
+Of that pass, only the head's KV rows and indexer rows (k_attn_prep, k_idx_raw / k_idx_pool) are read again later. Its
+queries, QSA selection and attention (k_idx_q, k_qs_score, top-K, k_qs_e2 / k_qs_v2), o_proj, MoE and residual for those
+rows are not read by anything: mtp_h() is read only after the first draft step's own mtp() call writes mtph_ again.
+rocprofv3 on a real-text follow-up at 75-80K tokens: each chunk's MTP section took 34-48 ms, and 25-36 ms of it came
+after attn_prep. With this patch a prompt's pairs stop right after the K/V/indexer rows are written, and the K and V
+projections run without Q. Off on a row, tensor or layer split, and for decode's own mtp() calls (unchanged).
+Card 4, 190 W, a fresh container per arm, two rounds, fu.py (agent-style follow-ups of 1-4K new tokens on a cached
+real-text prefix): 64K 1802 / 1802 -> 1869 / 1870 tok/s (+3.7 %), 98K 1745 / 1744 -> 1813 / 1811 tok/s (+3.8 %). Card 5,
+long agent bench: follow-up prompts 1865 -> 1931 tok/s, --replay 1871 -> 1938; decode unchanged (234.5 / 234.3).
+Replies are unchanged (drafts are only proposals; the verify pass decides every token): the same 35 reply hashes as 2.2.2-0c6f51e in seeds.py, code.py, the long agent bench (seeds + greedy, default and
+--replay) and greedy follow-ups at 64-80K, and answers.py passes.
+diff --git a/src/models/qwen3.8-27b/qwen35.h b/src/models/qwen3.8-27b/qwen35.h
+index 32097f0..70044e8 100644
+--- a/src/models/qwen3.8-27b/qwen35.h
++++ b/src/models/qwen3.8-27b/qwen35.h
+@@ -340,6 +340,7 @@ private:
+     const float * q8_src_ = nullptr;       // what q8_ currently holds (to reuse a quantisation)
+     int pm_ = 0;                           // prefill chunk (0: no GEMM prefill)
+     int pf_min_ = 26;                      // prefill() below this many tokens: forward_n chunks (G9_PF_MIN)
++    bool mtp_kv_only_ = false;             // q4_mtp from a prefill chunk: only the head's KV and indexer rows (G9_MTP_PF_KV)
+     std::unique_ptr<Gemm> gemm_;
+     // qwen35moe scratch: router logits [NB][n_expert]; ids [NB][K], weights [NB][K], shared gate [NB] (msel_); expert rows
+     // (decode / forward_n: the (token, slot) pairs z = t K + k; a prefill chunk: rows grouped by expert, padded to 8):
+diff --git a/src/models/qwen3.8-27b/qwen35.hip b/src/models/qwen3.8-27b/qwen35.hip
+index ff44949..0f0eb82 100644
+--- a/src/models/qwen3.8-27b/qwen35.hip
++++ b/src/models/qwen3.8-27b/qwen35.hip
+@@ -3415,6 +3415,8 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
+              !g_q4_slots && !kvh_ && !attn_old_ && E == Q4_E && hd == 256 && c.n_head_kv == 2 && q8_src_ == xn_.as<float>() &&
+              q4_r17_kv_cols(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), nt, st_)))
+             mv(L(il, "attn_q.weight"), xn_.as<float>(), E, qg_.as<float>(), nt);
++        else if (mtp_kv_only_)   // the MTP head reading a prompt: no queries (k_attn_prep still writes q_ / gate_ rows nothing reads)
++            mvm({{L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}}, xn_.as<float>(), E, nt);
+         else
+             mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
+                 xn_.as<float>(), E, nt);
+@@ -3438,6 +3440,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
+         k_attn_prep<<<dim3(c.n_head + c.n_head_kv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
+             Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), kc, vc,
+             c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kvq8_ ? 1 : 0, img_pos_);
++        if (mtp_kv_only_) return;   // the MTP head reading a prompt (q4_prefill): KV rows written, the attention output unused
+     }
+     auto chf = [](int n) { return 32 * (((n + 31) / 32 + attn_nch() - 1) / attn_nch()); };   // decode()'s chunk size for n keys
+     const bool a2 = attn2_on() && c.n_head / c.n_head_kv == 6;   // k_attn_split2 (decode, multi-query, prefill groups)
+diff --git a/src/models/qwen4-35b-a3b/qwen4_host.inc b/src/models/qwen4-35b-a3b/qwen4_host.inc
+index 8cea7b6..cd46d2c 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_host.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_host.inc
+@@ -500,7 +500,13 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
+         G9_CK(hipMemcpyAsync(hcat_.p, hpend_.p, (size_t) HW * 4, hipMemcpyDeviceToDevice, st_));
+         if (k > 1) G9_CK(hipMemcpyAsync(hcat_.as<float>() + HW, hrows, (size_t) (k - 1) * HW * 4, hipMemcpyDeviceToDevice, st_));
+         G9_CK(hipMemcpyAsync(hpend_.p, hrows + (size_t) (k - 1) * HW, (size_t) HW * 4, hipMemcpyDeviceToDevice, st_));
+-        q4_mtp(hcat_.as<float>(), tk, k, p0, false, nullptr);
++        // G9_MTP_PF_KV (default 1): a prompt's pairs only fill the head's KV and indexer rows. Nothing reads what the
++        // head computes past them for a prompt (its attention, MoE and residual; mtph_ is written again by the first draft
++        // step's own mtp() call before mtp_h() is read), and the KV / indexer rows are the same arithmetic as before.
++        static const bool kv_only = !getenv("G9_MTP_PF_KV") || atoi(getenv("G9_MTP_PF_KV")) != 0;
++        mtp_kv_only_ = kv_only && !rs_ && !ts_ && !comm_ && !split_;
++        try { q4_mtp(hcat_.as<float>(), tk, k, p0, false, nullptr); } catch (...) { mtp_kv_only_ = false; throw; }
++        mtp_kv_only_ = false;
+     };
+     if (pm_ <= 0 || (!all_logits && n < pf_min_)) {   // forward_n chunks (decode's arithmetic)
+         for (int s = 0; s < n;) {
+@@ -585,6 +591,7 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
+     hc_pre(L(il, "hc_attn_"), hres_.as<float>(), n, true);
+     q4_record_pool_positions(pos0, n);
+     layer_attn(il, pos4, n, pos0);
++    if (mtp_kv_only_) return nullptr;   // a prompt's pairs: the KV and indexer rows are written (layer_attn returned after them)
+     ts_sum(t_.as<float>(), (size_t) n * E);
+     hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), n, true, t_.as<float>());
+     layer_moe(il, n);
+diff --git a/src/models/qwen4-35b-a3b/qwen4_qsa.inc b/src/models/qwen4-35b-a3b/qwen4_qsa.inc
+index cae85ad..e9e9119 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_qsa.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_qsa.inc
+@@ -896,6 +896,7 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
+         prep(0, n1);
+         if (n1 < nt) prep(n1, nt - n1);
+     }
++    if (mtp_kv_only_) return true;   // the MTP head reading a prompt: its KV rows are in, its attention output is not used
+     const int s0 = nt > NMAX ? 0 : std::max(0, lim - pbase);
+     for (int tk = 0; tk < s0; ++tk) {   // decode()'s launch (layer_attn's per-token loop, gqa 8); rows 0 .. n_kv - 1 never wrap here
+         const int n_kv = pbase + tk + 1;
