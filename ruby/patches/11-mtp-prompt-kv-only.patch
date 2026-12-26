@@ -1,17 +1,23 @@
 Prompt reading: the MTP head only writes its KV and indexer rows for a prompt's tokens (G9_MTP_PF_KV, default 1).
 
 Every prefill chunk runs the MTP head on its (h_{j-1}, x_j) pairs so that later drafts can attend over the prompt.
-Of that pass, only the head's KV rows and indexer rows (k_attn_prep, k_idx_raw / k_idx_pool) are read again later. Its
-queries, QSA selection and attention (k_idx_q, k_qs_score, top-K, k_qs_e2 / k_qs_v2), o_proj, MoE and residual for those
+Of that pass, only the head's KV rows and indexer rows (QKV GEMM, k_attn_prep, k_idx_raw / k_idx_pool) are read again.
+Its QSA selection and attention (k_idx_q, k_qs_score, top-K, k_qs_e2 / k_qs_v2), o_proj, MoE and residual for those
 rows are not read by anything: mtp_h() is read only after the first draft step's own mtp() call writes mtph_ again.
-rocprofv3 on a real-text follow-up at 75-80K tokens: each chunk's MTP section took 34-48 ms, and 25-36 ms of it came
-after attn_prep. With this patch a prompt's pairs stop right after the K/V/indexer rows are written, and the K and V
-projections run without Q. Off on a row, tensor or layer split, and for decode's own mtp() calls (unchanged).
-Card 4, 190 W, a fresh container per arm, two rounds, fu.py (agent-style follow-ups of 1-4K new tokens on a cached
-real-text prefix): 64K 1802 / 1802 -> 1869 / 1870 tok/s (+3.7 %), 98K 1745 / 1744 -> 1813 / 1811 tok/s (+3.8 %). Card 5,
-long agent bench: follow-up prompts 1865 -> 1931 tok/s, --replay 1871 -> 1938; decode unchanged (234.5 / 234.3).
-Replies are unchanged (drafts are only proposals; the verify pass decides every token): the same 35 reply hashes as 2.2.2-0c6f51e in seeds.py, code.py, the long agent bench (seeds + greedy, default and
---replay) and greedy follow-ups at 64-80K, and answers.py passes.
+rocprofv3 on a real-text follow-up at 75-80K tokens: each chunk's MTP section took 34-48 ms, 25-36 ms of it after
+attn_prep. With this patch a prompt's pairs stop right after the K/V/indexer rows are written (the same QKV GEMM as
+before: skipping its Q rows changed the KV bits and with them later drafts, so it is not done). Off on a row, tensor
+or layer split; decode's own mtp() calls are unchanged.
+Card 4, 190 W, a fresh container per arm, fu.py (agent-style follow-ups of 1-4K new tokens on a cached real-text
+prefix): 64K 1802 / 1800 -> 1864 / 1864 tok/s (+3.5 %), 98K 1745 / 1744 -> 1810 / 1809 (+3.7 %). Card 5: long agent
+bench follow-up prompts 1864 -> 1925 tok/s; follow-ups of ~4K tokens at 86-94K 2.305 / 2.426 / 2.185 -> 2.224 / 2.342
+/ 2.102 s, cold 82K 41.8 -> 40.5 s. Replies after those reads 220.4 / 228.7 / 224.5 / 388.3 -> 221.4 / 230.3 / 224.9 /
+388.3 tok/s.
+Drafts unchanged, checked with a debug build that hashes every cycle's drafts and the head's top-1 leads (bits) per
+request: 29 requests (agent bench seeds + greedy, greedy follow-ups at 64-80K, 700-token replies after 82-94K reads):
+every request has the same tokens, the same first draft cycle and lead, the same cycle count and acceptance, and the
+same whole-reply draft hash as 2.2.2-0c6f51e (base against base on two cards: identical too). Same 35 reply hashes in
+seeds.py, code.py, the long agent bench (seeds + greedy, default and --replay) and fu.py; answers.py passes.
 diff --git a/src/models/qwen3.8-27b/qwen35.h b/src/models/qwen3.8-27b/qwen35.h
 index 32097f0..70044e8 100644
 --- a/src/models/qwen3.8-27b/qwen35.h
@@ -25,19 +31,10 @@ index 32097f0..70044e8 100644
      // qwen35moe scratch: router logits [NB][n_expert]; ids [NB][K], weights [NB][K], shared gate [NB] (msel_); expert rows
      // (decode / forward_n: the (token, slot) pairs z = t K + k; a prefill chunk: rows grouped by expert, padded to 8):
 diff --git a/src/models/qwen3.8-27b/qwen35.hip b/src/models/qwen3.8-27b/qwen35.hip
-index ff44949..0f0eb82 100644
+index ff44949..7d8d19d 100644
 --- a/src/models/qwen3.8-27b/qwen35.hip
 +++ b/src/models/qwen3.8-27b/qwen35.hip
-@@ -3415,6 +3415,8 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
-              !g_q4_slots && !kvh_ && !attn_old_ && E == Q4_E && hd == 256 && c.n_head_kv == 2 && q8_src_ == xn_.as<float>() &&
-              q4_r17_kv_cols(M(L(il, "attn_k.weight")), M(L(il, "attn_v.weight")), q8_.p, kk_.as<float>(), vv_.as<float>(), nt, st_)))
-             mv(L(il, "attn_q.weight"), xn_.as<float>(), E, qg_.as<float>(), nt);
-+        else if (mtp_kv_only_)   // the MTP head reading a prompt: no queries (k_attn_prep still writes q_ / gate_ rows nothing reads)
-+            mvm({{L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}}, xn_.as<float>(), E, nt);
-         else
-             mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
-                 xn_.as<float>(), E, nt);
-@@ -3438,6 +3440,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
+@@ -3438,6 +3438,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
          k_attn_prep<<<dim3(c.n_head + c.n_head_kv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
              Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), kc, vc,
              c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kvq8_ ? 1 : 0, img_pos_);
