@@ -23,7 +23,10 @@ p = argparse.ArgumentParser()
 p.add_argument("--urls"); p.add_argument("--router"); p.add_argument("--convs", type=int, default=4)
 p.add_argument("--ctx", type=int, default=30000); p.add_argument("--turns", type=int, default=3); p.add_argument("--gen", type=int, default=400)
 p.add_argument("--tag", default="load.py test traffic"); p.add_argument("--save")
-p.add_argument("--cards"); p.add_argument("--router-dir", default=os.environ.get("ROUTER_DIR"), help="folder holding llama_router.py, for the router test")
+p.add_argument("--cards"); p.add_argument("--router-dir", default=os.environ.get("ROUTER_DIR"),
+               help="folder with llama_router.py; several to compare: name=dir,name=dir (run one after the other, caches emptied between)")
+p.add_argument("--no-direct", action="store_true", help="--cards: skip the together/alone test")
+p.add_argument("--long-gen", type=int, default=0, help="conversation 0 writes this many tokens a turn (a long reply on its card)")
 p.add_argument("--phase", default="both", choices=["together", "alone", "both"])
 p.add_argument("--corpus", default=os.environ.get("CORPUS") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "corpus"))
 a = p.parse_args()
@@ -64,7 +67,7 @@ def run_conv(c, url, out, warm=True):
     m, turns = conversation(c); rows = []
     t0 = time.time(); msg, r = ask(url, m, 1); r.update(conv=c, turn="read", start=t0 - T0); rows.append(r)
     for k, t in enumerate(turns):
-        m = m + t; t0 = time.time(); msg, r = ask(url, m, a.gen); r.update(conv=c, turn=k, start=t0 - T0); rows.append(r)
+        m = m + t; t0 = time.time(); msg, r = ask(url, m, a.long_gen if c == 0 and a.long_gen else a.gen); r.update(conv=c, turn=k, start=t0 - T0); rows.append(r)
         m = m + [{"role": "assistant", "content": msg.get("content") or ""}]
     out[c] = rows
 
@@ -94,14 +97,41 @@ def on_cards():
         for c in cards:
             if not c.start(c.image, {}): sys.exit(f"test server on card {c.n} did not start")
         net = cards[0].net
-        if not a.router_dir: sys.exit("--router-dir (or ROUTER_DIR): the folder holding llama_router.py")
-        sh("docker", "rm", "-f", "load-router", check=False)
-        sh("docker", "run", "-d", "--name", "load-router", f"--network={net}", "-v", f"{a.router_dir}:/app:ro",
-           "-e", "BACKENDS=" + ",".join(f"http://{c.test}:8080" for c in cards), "python:3.14-slim",
-           "sh", "-c", "pip install -q aiohttp==3.14.3 && exec python3 /app/llama_router.py")
         args = [sys.executable, os.path.abspath(__file__), "--urls", ",".join(c.url(c.test) for c in cards), "--ctx", str(a.ctx),
                 "--turns", str(a.turns), "--gen", str(a.gen), "--corpus", a.corpus]
         sv = (a.save or "/tmp/load") + ".direct"
+        if not a.no_direct: direct(cards, args, sv, sh)
+        if not a.router_dir: sys.exit("--router-dir (or ROUTER_DIR): the folder holding llama_router.py")
+        dirs = [x.split("=", 1) if "=" in x else (os.path.basename(x.rstrip("/")), x) for x in a.router_dir.split(",")]
+        summ = {}
+        for name, rdir in dirs:
+            for c in cards:   # empty caches: every router starts from the same state
+                sh("docker", "restart", c.test); c.wait(c.test)
+            sh("docker", "rm", "-f", "load-router", check=False)
+            sh("docker", "run", "-d", "--name", "load-router", f"--network={net}", "-v", f"{os.path.abspath(rdir)}:/app:ro",
+               "-e", "BACKENDS=" + ",".join(f"http://{c.test}:8080" for c in cards), "python:3.14-slim",
+               "sh", "-c", "pip install -q aiohttp==3.14.3 && exec python3 /app/llama_router.py")
+            ip = inspect("container", "load-router")["NetworkSettings"]["Networks"][net]["IPAddress"]
+            for _ in range(90):
+                try:
+                    if all(x["up"] for x in json.load(urllib.request.urlopen(f"http://{ip}:5000/status", timeout=3))["cards"]): break
+                except OSError: pass
+                time.sleep(2)
+            print(f"===== router {name} ({rdir})", flush=True)
+            f = (a.save or "/tmp/load") + f".router-{name}"
+            subprocess.run([sys.executable, os.path.abspath(__file__), "--router", f"http://{ip}:5000", "--convs", str(a.convs), "--ctx", str(a.ctx),
+                            "--turns", str(a.turns), "--gen", str(a.gen), "--long-gen", str(a.long_gen), "--corpus", a.corpus, "--save", f])
+            summ[name] = json.load(open(f))["router"]
+        if len(summ) > 1:
+            print("router comparison:")
+            for name, x in summ.items():
+                print(f"  {name:8s} total {x['total']:6.1f}s  waits {x['wait_sum']:6.1f}s (longest {x['wait_max']:5.1f}s)  moves {x['moves']}  "
+                      f"re-read {x['reread_tokens']} tokens in {x['rereads']} follow-ups  follow-up time {x['followup_s']:6.1f}s", flush=True)
+    finally:
+        sh("docker", "rm", "-f", "load-router", check=False)
+        for c in taken: c.give()
+
+def direct(cards, args, sv, sh):
         subprocess.run(args + ["--phase", "together", "--save", sv + "1"])
         for c in cards:   # empty caches, so the alone phase reads what the together phase read
             sh("docker", "restart", c.test); c.wait(c.test)
@@ -110,19 +140,6 @@ def on_cards():
         cmp = compare({int(k): v for k, v in t1["together_rows"].items()}, {int(k): v for k, v in t2["alone_rows"].items()})
         print(f"busy neighbours, same turns at once against alone ({cmp['pairs']} pairs): decode {cmp['tg']:+.1f} %, prompt reading {cmp['pp']:+.1f} %", flush=True)
         json.dump(dict(together=t1, alone=t2, compare=cmp), open(sv, "w"), indent=1)
-        for c in cards:
-            sh("docker", "restart", c.test); c.wait(c.test)
-        ip = inspect("container", "load-router")["NetworkSettings"]["Networks"][net]["IPAddress"]
-        for _ in range(60):
-            try:
-                if all(x["up"] for x in json.load(urllib.request.urlopen(f"http://{ip}:5000/status", timeout=3))["cards"]): break
-            except OSError: pass
-            time.sleep(2)
-        subprocess.run([sys.executable, os.path.abspath(__file__), "--router", f"http://{ip}:5000", "--convs", str(a.convs), "--ctx", str(a.ctx),
-                        "--turns", str(a.turns), "--gen", str(a.gen), "--corpus", a.corpus] + (["--save", a.save + ".router"] if a.save else []))
-    finally:
-        sh("docker", "rm", "-f", "load-router", check=False)
-        for c in taken: c.give()
 
 MODEL = None if a.cards else json.load(urllib.request.urlopen((a.router or a.urls.split(",")[0]) + "/v1/models", timeout=20))["data"][0]["id"]
 T0 = time.time(); res = {}
@@ -154,4 +171,21 @@ if a.router:
     for d in done:
         print(f"  #{d['id']:4d} {d['card']:12s} queued {d['queued']:5.1f}  first token {d['ttft']:5.1f}  prompt {d['prompt']:6d}  cached {d['cached']:3d} %  gen {d['gen']}")
     res["router_done"] = done
+    # which card took each turn: the router's record with the same prompt size (the turns all differ in size)
+    rows = [r for c in sorted(out) for r in out[c]]; left = list(done)
+    for r in rows:
+        d = next((d for d in left if d["prompt"] == r["new"] + r["cached"]), None)
+        r["card"] = d["card"] if d else "?"
+        if d: left.remove(d)
+    moves = 0
+    print("per turn: card, wait, re-read, time")
+    for c in sorted(out):
+        prev = None
+        for r in out[c]:
+            mv = prev is not None and r["card"] != prev; moves += mv; prev = r["card"]
+            rr = r["new"] if r["turn"] != "read" and r["new"] > 4 * a.ctx / 10 else 0
+            print(f"  conv {c} {str(r['turn']):4s} {r['card']:12s} wait {r['wait']:5.1f}s  re-read {rr:6d}  total {r['wall']:5.1f}s" + ("  MOVED" if mv else ""))
+    f = [r for r in rows if r["turn"] != "read"]
+    res["router"].update(moves=moves, total=round(max(r["start"] + r["wall"] for r in rows), 1), wait_sum=round(sum(r["wait"] for r in rows), 1),
+                         reread_tokens=sum(r["new"] for r in f if r["new"] > 4 * a.ctx / 10), followup_s=round(sum(r["wall"] for r in f), 1), rows=out)
 if a.save: json.dump(res, open(a.save, "w"), indent=1)
