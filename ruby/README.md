@@ -224,7 +224,7 @@ From the repository's top folder:
 
 ```bash
 ruby/build.sh dev                                          # mi50/ruby:dev (first build ~12 minutes)
-bench/chat/ab.sh "name|mi50/ruby:dev|-e G9_X=1" ...             # A/B on CARD (default 7)
+bench/chat/ab.sh --card 7 "prod=-" "x=mi50/ruby:dev G9_X=1"      # A/B against what gpu-7 serves
 docker run -d --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined --ulimit memlock=-1 \
   -e ROCR_VISIBLE_DEVICES=0 -v /srv/models/qwen4-35b-a3b:/models:ro -p 8080:8080 \
   -e MODEL=Qwen4-35B-A3B-UD-Q4_K_XL.gguf -e CTX=131072 -e G9_SYS_CHECKPOINT=1 -e G9_PCHUNK=2048 \

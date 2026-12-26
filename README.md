@@ -48,7 +48,12 @@ Shared by every engine:
   - `seeds.py`: reply speed with fixed seeds, and a hash of every reply;
   - `bench.py`: chat, code and edit, and several chats at once;
   - `answers.py`: maths, Dutch, tool calls, images, a fact in a 59K prompt (must print ALL PASS);
-  - `ab.sh`: A/B of Ruby settings or images on one card;
+  - `agent.py`: a long coding-agent conversation (50-88K tokens, tool calls, `--replay` sends replies back the way
+    clients do) on Ruby's own source (`corpus.sh` fetches it), with reply hashes; `depth.py`: prompt reading of
+    1-4K new tokens on a cached 32-98K real-text context;
+  - `suite.py`: all of them into one JSON; `ab.py` (`ab.sh`): A/B of images or settings on a card that serves, with
+    that container's exact setup, repeats in alternating order and one table with medians, spread and hashes;
+    `ab-free.sh`: the same on a free card; `load.py`: two cards busy at once, and a router in front of them;
   - `compare.sh`: the three engines at once, one card each.
 - [bench/comfyui/](bench/comfyui/): image and video benchmarks for ComfyUI: `run.py` runs a workflow and times it, with the
   cards' power and clock; `ab.sh` runs each arm in its own test container on its own card(s), all at once;
@@ -82,8 +87,9 @@ On the GPU machine, with Docker and the cards' `/dev/kfd` and `/dev/dri`. Set th
 model/udxl.sh /models Qwen4-35B-A3B-Q8_0.gguf imatrix_unsloth.gguf Qwen4-35B-A3B-UD-Q4_K_XL.gguf   # ~6 min, CPU
 python3 model/hybrid.py Qwen4-35B-A3B-Q4_K_M.gguf Qwen4-35B-A3B-Q8_0.gguf Qwen4-35B-A3B-Q4_K_M-Q8dense.gguf
 ruby/build.sh 2.1.3-p3                                    # mi50/ruby:2.1.3-p3 (first build ~12 minutes)
-bench/chat/ab.sh "base|mi50/ruby:2.1.3-p3|" "chunk|mi50/ruby:2.1.3-p3|-e G9_PCHUNK=2048"   # A/B on CARD (default 7)
-BENCH=prefill.py bench/chat/ab.sh ...                          # prompt reading instead of seeds.py
+bench/chat/ab.sh --card 7 --repeats 2 "prod=-" "chunk=mi50/ruby:2.1.3-p3 G9_PCHUNK=2048"   # A/B against what gpu-7 serves
+bench/chat/ab-free.sh "base|mi50/ruby:2.1.3-p3|" "chunk|mi50/ruby:2.1.3-p3|-e G9_PCHUNK=2048"   # on a free card
+BENCH=prefill.py bench/chat/ab-free.sh ...                     # prompt reading instead of seeds.py
 bench/chat/compare.sh                                          # Ruby, llama.cpp, vLLM on cards 5, 6, 7
 ```
 

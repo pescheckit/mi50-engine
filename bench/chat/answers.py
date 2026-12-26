@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Does an engine answer right? Maths, Dutch, effort off, a tool call, an image, a needle in a long prompt,
-and a streamed tool call. Any OpenAI-compatible server: answers.py [--url http://127.0.0.1:8080/v1]"""
-import argparse, base64, json, struct, time, urllib.request, zlib
-p = argparse.ArgumentParser(); p.add_argument("--url", default="http://127.0.0.1:8080/v1"); a = p.parse_args()
+and a streamed tool call. Any OpenAI-compatible server: answers.py [--url http://127.0.0.1:8080/v1] [--seed 1] [--save f.json]
+Production sampling with a fixed seed, so two arms that write the same text pass or fail the same checks.
+Exits 1 when a check fails."""
+import argparse, base64, json, struct, sys, time, urllib.request, zlib
+p = argparse.ArgumentParser(); p.add_argument("--url", default="http://127.0.0.1:8080/v1"); p.add_argument("--seed", type=int, default=1)
+p.add_argument("--save"); a = p.parse_args()
 MODEL = json.load(urllib.request.urlopen(a.url + "/models", timeout=20))["data"][0]["id"]
 fails = []
 def ask(msgs, **k):
-    b = dict(model=MODEL, messages=msgs, max_tokens=4000, temperature=1.0, top_p=.95, top_k=20, min_p=0, **k)
+    b = dict(model=MODEL, messages=msgs, max_tokens=4000, temperature=1.0, top_p=.95, top_k=20, min_p=0, seed=a.seed, **k)
     t = time.time(); r = json.load(urllib.request.urlopen(urllib.request.Request(a.url + "/chat/completions", json.dumps(b).encode(), {"Content-Type": "application/json"}), timeout=900))
     return r["choices"][0], r["usage"], time.time() - t
 def check(name, ok, c, u, dt):
@@ -33,7 +36,7 @@ try:
 except Exception as e: print("FAIL image:", repr(e)[:300]); fails.append("image")
 doc = " ".join(f"Note {i}: shelf {i*7%997} holds part {i*13%991}." for i in range(3200)); doc = doc[:len(doc)//2] + " The secret launch code is MANGO-4471. " + doc[len(doc)//2:]
 r = ask(q(doc + "\n\nWhat is the secret launch code?")); check("needle in a long prompt", "MANGO-4471" in (r[0]["message"]["content"] or ""), *r)
-b = dict(model=MODEL, messages=q("Read the file /srv/notes.txt"), tools=tools, stream=True, max_tokens=2000, temperature=1.0, top_p=.95, top_k=20)
+b = dict(model=MODEL, messages=q("Read the file /srv/notes.txt"), tools=tools, stream=True, max_tokens=2000, temperature=1.0, top_p=.95, top_k=20, min_p=0, seed=a.seed)
 calls = {}; fin = None
 for l in urllib.request.urlopen(urllib.request.Request(a.url + "/chat/completions", json.dumps(b).encode(), {"Content-Type": "application/json"}), timeout=600):
     if not l.startswith(b"data: ") or b"[DONE]" in l: continue
@@ -45,3 +48,5 @@ for l in urllib.request.urlopen(urllib.request.Request(a.url + "/chat/completion
 ok = bool(calls) and calls[0]["name"] == "read_file" and json.loads(calls[0]["args"]).get("path") == "/srv/notes.txt"
 print(f"{'PASS' if ok else 'FAIL'} streamed tool call: {calls} finish {fin}"); ok or fails.append("streamed tool call")
 print("ALL PASS" if not fails else f"FAILED: {fails}")
+if a.save: json.dump(dict(passed=not fails, fails=fails), open(a.save, "w"))
+sys.exit(1 if fails else 0)

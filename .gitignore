@@ -4,3 +4,4 @@ __pycache__/
 */src/
 wheels/
 __pycache__/
+bench/chat/corpus/

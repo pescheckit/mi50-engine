@@ -23,7 +23,7 @@ def one(q, seed, think):
         for c in d.get("choices", []):
             s = (c["delta"].get("content") or "") + (c["delta"].get("reasoning_content") or c["delta"].get("reasoning") or "")
             if s: last = time.time(); first = first or last; t += s
-    return n, last - first, t
+    return n, (last - first) if first else 1e-9, t
 one("Say hi.", 1, False); res = {}
 for kind, qs in list(Q.items()) + [("think", Q["chat"])]:
     n = s = 0; h = hashlib.sha256()
