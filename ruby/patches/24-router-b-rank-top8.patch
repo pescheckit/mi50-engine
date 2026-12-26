@@ -1,0 +1,160 @@
+Reply router: k_q4_router_b's route picks its top 8 by rank instead of 8 serial max passes, the same picks, weights and order.
+
+The serial loop took the largest p 8 times (ties to the lowest expert) with a DPP max, readlanes and ballots each pass,
+3 us of the route block's 4.3. p >= 0 and finite, so its bits order like its value, and key = bits << 8 | (255 - e) orders
+by value, then the lower expert first: exactly the serial pick order. The 8 half-wave maxima are 8 distinct experts, so the
+8th largest p is >= their minimum T and only p >= T can be picked; wave 0 ranks those (usually a few). More than 64 of them
+(heavy ties) take a full ranking: each wave ranks its 64 keys, wave 0 ranks the 4 waves' best 8. The weights' sum is taken
+in pick order as before; block_max is a DPP max (exact in any order); block_sum and the softmax are unchanged. Only a NaN
+logit (garbage either way) gives different output.
+Harness (production kernel against this one, lg, ids, wts and sg compared, nt 2/3/5, 2 seeds): all bits the same, also with
+forced ties (expert rows repeating every 16/4/2/1, 5 distinct rows of ~51 copies, huge logits so most p are 0, both).
+Route block 4.34 -> 2.41 us; router_b nt 2 14.3 -> 11.9 us, nt 3 15.2 -> 12.9 us.
+In the model against 02-25 (card 5): g9-gen 79K verify body 8.52 -> 8.45 ms, cycle 10.22 -> 10.12 ms (same output);
+ab.py short chat +0.8 %, dutch +0.7 %, agent decode +0.5 %, code +0.2 %; all reply hashes the same, answers.py passes,
+and drafts are identical on 23/23 requests (G9_LOOKUP=0).
+
+diff --git a/src/models/qwen4-35b-a3b/qwen4_slots.inc b/src/models/qwen4-35b-a3b/qwen4_slots.inc
+index aa5e339..a04d233 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_slots.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_slots.inc
+@@ -9,7 +9,7 @@ static thread_local bool g_q4_slots = false;
+ // k_q4_router runs grid (65, nt): every column's blocks read the 2.1 MB of router weights again (B = 8: 41 us a call vs
+ // 17.7 at B = 1). k_q4_router_b, grid nrb + nt: blocks 0 .. nrb - 1 take 4 rows each (a wave a row) for every column, the
+ // row's 8 float4 loads once; blocks nrb + t wait for them (all blocks are resident: 256 threads, few registers, < 80 blocks)
+-// and run k_q4_router's route for column t. Counters: [0] row blocks done, [1] route blocks past the wait (the last one
++// and route column t: k_q4_router's softmax, then its top 8 by rank (the same picks, weights and order; patch 24). Counters: [0] row blocks done, [1] route blocks past the wait (the last one
+ // resets both; the next launch is stream-ordered after this one).
+ __device__ unsigned int q4_rb_cnt[2];
+ 
+@@ -51,47 +51,99 @@ __global__ void __launch_bounds__(256) k_q4_router_b(const float * __restrict__
+     }
+     __syncthreads();
+     __threadfence();
+-    // k_q4_router's route for column t (copied: the same operations in the same order)
++    // k_q4_router's route for column t: its softmax operations in its order, the top 8 below picks what its serial loop picks
+     __shared__ float sh[4];
+     const int e = threadIdx.x;
+     const float * lgt = lg + (int64_t) t * N;
+     ids += t * K; wts += t * K;
+     const float l = e < N ? __hip_atomic_load(lgt + e, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) : -INFINITY;
+-    const float mx = block_max<256>(l, sh);
++    float mx;
++    {   // block max by DPP (a max is exact in any order: block_max's value); each wave's max ends in lane 63
++        int h = __float_as_int(l);
++        h = __float_as_int(fmaxf(__int_as_float(h), __int_as_float(__builtin_amdgcn_update_dpp(h, h, 0x111, 0xf, 0xf, false))));
++        h = __float_as_int(fmaxf(__int_as_float(h), __int_as_float(__builtin_amdgcn_update_dpp(h, h, 0x112, 0xf, 0xf, false))));
++        h = __float_as_int(fmaxf(__int_as_float(h), __int_as_float(__builtin_amdgcn_update_dpp(h, h, 0x114, 0xf, 0xf, false))));
++        h = __float_as_int(fmaxf(__int_as_float(h), __int_as_float(__builtin_amdgcn_update_dpp(h, h, 0x118, 0xf, 0xf, false))));
++        h = __float_as_int(fmaxf(__int_as_float(h), __int_as_float(__builtin_amdgcn_update_dpp(h, h, 0x142, 0xa, 0xf, false))));
++        h = __float_as_int(fmaxf(__int_as_float(h), __int_as_float(__builtin_amdgcn_update_dpp(h, h, 0x143, 0xc, 0xf, false))));
++        __shared__ float wm[4];
++        if ((threadIdx.x & 63) == 63) wm[threadIdx.x >> 6] = __int_as_float(h);
++        __syncthreads();
++        mx = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
++    }
+     const float ex = e < N ? expf(l - mx) : 0.0f;
+     const float p = ex * (1.0f / block_sum<256>(ex, sh));
+-    __shared__ float pv[256];
+-    pv[e] = e < N ? p : -INFINITY;
++    // Top 8 by rank instead of 8 serial max passes: the same picks in the same order. p >= 0 and finite, so its bits order like
++    // its value, and key = bits << 8 | (255 - e) orders by value, then the lower expert first (the serial loop's tie-break).
++    // The 8 half-wave maxima are 8 distinct experts, so the 8th largest p is >= their minimum T and only p >= T can be picked.
++    // Wave 0 ranks those (usually a few); more than 64 of them (heavy ties) take the full 256-way ranking.
++    constexpr int KK = 8;
++    __shared__ float hm[8];
++    __shared__ int cnt[4];
++    __shared__ unsigned long long key[256], kc[64], pick[KK];
++    const int lane = e & 63, wv = e >> 6;
++    const float pe = e < N ? p : 0.0f;
++    const unsigned long long my = (unsigned long long) __float_as_uint(pe) << 8 | (unsigned) (255 - e);
++    {   // half-wave max in lanes 31 and 63 (p >= 0, so the DPP fill value 0 never wins)
++        float h = pe;
++        h = fmaxf(h, __int_as_float(q4_dppi<0x111>(__float_as_int(h))));
++        h = fmaxf(h, __int_as_float(q4_dppi<0x112>(__float_as_int(h))));
++        h = fmaxf(h, __int_as_float(q4_dppi<0x114>(__float_as_int(h))));
++        h = fmaxf(h, __int_as_float(q4_dppi<0x118>(__float_as_int(h))));
++        h = fmaxf(h, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(h), 0x142, 0xa, 0xf, false)));
++        if ((lane & 31) == 31) hm[e >> 5] = h;
++    }
+     __syncthreads();
+-    if (e < 64) {
+-        float kv[4];
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) kv[j] = pv[e + 64 * j];
+-        int myid = 0; float myw = 0.0f, s = 0.0f;
+-        for (int k = 0; k < K; ++k) {
+-            float bv = kv[0]; int bj = 0;
+-#pragma unroll
+-            for (int j = 1; j < 4; ++j) if (kv[j] > bv) { bv = kv[j]; bj = j; }
+-            float m = bv;
+-            m = fmaxf(m, __int_as_float(q4_dppi<0xB1>(__float_as_int(m))));
+-            m = fmaxf(m, __int_as_float(q4_dppi<0x4E>(__float_as_int(m))));
+-            m = fmaxf(m, __int_as_float(q4_dppi<0x141>(__float_as_int(m))));
+-            m = fmaxf(m, __int_as_float(q4_dppi<0x140>(__float_as_int(m))));
+-            const int mi = __float_as_int(m);
+-            const float mx2 = fmaxf(fmaxf(__int_as_float(__builtin_amdgcn_readlane(mi, 0)), __int_as_float(__builtin_amdgcn_readlane(mi, 16))),
+-                                    fmaxf(__int_as_float(__builtin_amdgcn_readlane(mi, 32)), __int_as_float(__builtin_amdgcn_readlane(mi, 48))));
+-            int bi = 0x7fffffff;
+-            if (mx2 != -INFINITY) {
+-#pragma unroll
+-                for (int j = 0; j < 4; ++j) {
+-                    const unsigned long long msk = __ballot(bv == mx2 && bj == j);
+-                    if (msk) { const int ln = __ffsll((long long) msk) - 1; bi = ln + 64 * j; if (e == ln) kv[j] = -INFINITY; break; }
+-                }
++    float T = hm[0];
++#pragma unroll
++    for (int q = 1; q < 8; ++q) T = fminf(T, hm[q]);
++    const bool in = pe >= T;
++    const unsigned long long bal = __ballot(in);
++    if (in) key[wv * 64 + __popcll(bal & ((1ull << lane) - 1))] = my;
++    if (lane == 0) cnt[wv] = __popcll(bal);
++    __syncthreads();
++    const int c0 = cnt[0], c1 = cnt[1], c2 = cnt[2], C = c0 + c1 + c2 + cnt[3];
++    if (C <= 64) {
++        if (e < 64) {
++            const int w = e < c0 ? 0 : e < c0 + c1 ? 1 : e < c0 + c1 + c2 ? 2 : 3;
++            const int o = w == 0 ? 0 : w == 1 ? c0 : w == 2 ? c0 + c1 : c0 + c1 + c2;
++            const unsigned long long c = e < C ? key[w * 64 + e - o] : 0ull;   // 0: padding, never greater than a key
++            kc[e] = c;
++            __builtin_amdgcn_wave_barrier();
++            int r = 0;
++            for (int q = 0; q < C; q += 8) {
++#pragma unroll
++                for (int u = 0; u < 8; ++u) r += kc[q + u] > c;
+             }
+-            if (e == k) { myid = bi; myw = mx2; }
+-            s += mx2;
++            if (e < C && r < KK) pick[r] = c;
++        }
++    } else {
++        __syncthreads();   // key[] is rewritten
++        key[e] = my;
++        __syncthreads();
++        const unsigned long long * kw = key + (e & ~63);
++        int r = 0;
++#pragma unroll 16
++        for (int q = 0; q < 64; ++q) r += kw[q] > my;
++        __syncthreads();
++        if (r < KK) key[wv * KK + r] = my;   // each wave's best 8
++        __syncthreads();
++        if (e < 64) {
++            const unsigned long long c = e < 4 * KK ? key[e] : 0ull;
++            int r2 = 0;
++#pragma unroll
++            for (int q = 0; q < 4 * KK; ++q) r2 += key[q] > c;
++            if (e < 4 * KK && r2 < KK) pick[r2] = c;
+         }
+-        if (e < K) { ids[e] = myid; wts[e] = myw / fmaxf(s, 6.103515625e-5f) * scale; }
++    }
++    if (e < 64) {
++        __builtin_amdgcn_wave_barrier();
++        const unsigned long long pk = e < KK ? pick[e] : 0ull;
++        const float v = __uint_as_float((unsigned) (pk >> 8));
++        float sm = 0.0f;
++#pragma unroll
++        for (int k = 0; k < KK; ++k) sm += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), k));
++        if (e < K) { ids[e] = 255 - (int) (pk & 255); wts[e] = v / fmaxf(sm, 6.103515625e-5f) * scale; }
+     }
+ }
+ 
