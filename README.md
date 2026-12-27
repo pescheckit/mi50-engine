@@ -8,7 +8,7 @@ Chat: Qwen4-35B-A3B, one full copy of the model per card, one chat at a time on 
 
 | Folder | Engine | One chat on one MI50, UD-Q4_K_XL file, all improvements on (2026-12-18) |
 |---|---|---|
-| [ruby/](ruby/) | [Ruby](https://github.com/G0ldd1/ruby-gfx906), written for gfx906 | **190 W: chat 192, code 258, file edit 342, programming 274 tok/s; prompts 1790-1930 tok/s** (2.2.2, 2026-12-24) |
+| [ruby/](ruby/) | [Ruby](https://github.com/G0ldd1/ruby-gfx906), written for gfx906 | **190 W: chat 225, code 292, file edit 363, programming 307 tok/s; prompts 2420-2730 tok/s** (2.2.2 with patches 02-31, 2026-12-27) |
 | [llamacpp/](llamacpp/) | llama.cpp, [gfx906 fork](https://github.com/sixvolts/llamacpp-gfx906-furnace) | 190 W: chat 73, code 94, file edit 104, programming 96 tok/s; prompts 990-1150 tok/s |
 | [vllm/](vllm/) | vLLM, [gfx906 wheels](https://github.com/ttdxq/gfx906-vllm) | 190 W: chat 76, code 97, file edit 108, programming 100 tok/s; prompts 960-980 tok/s |
 
@@ -27,7 +27,7 @@ per card unless noted:
 225 W instead of 190 W is 5-6 % faster ([power](comfyui/README.md#power)); what was tried and what it gave is in
 [comfyui/README.md](comfyui/README.md#what-we-tried-and-what-happened).
 
-At 190 W, each with its best settings, Ruby wrote 236 tok/s on the programming tasks (`bench/chat/code.py`), llama.cpp 96
+At 190 W, each with its best settings, Ruby (2.1.3, 2026-12-18; 307 tok/s now) wrote 236 tok/s on the programming tasks (`bench/chat/code.py`), llama.cpp 96
 and vLLM 100.
 
 The three side by side, and how they were measured: [RESULTS.md](RESULTS.md). Each engine's folder has its build,
