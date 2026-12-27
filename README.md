@@ -55,6 +55,8 @@ Shared by every engine:
     that container's exact setup, repeats in alternating order and one table with medians, spread and hashes;
     `ab-free.sh`: the same on a free card; `load.py`: two cards busy at once, and a router in front of them;
   - `compare.sh`: the three engines at once, one card each.
+  - `upstream-gate.sh`: upstream Ruby's CONTRIBUTING.md gates (KLD against llama.cpp, `--check-n`, MTP lossless, cold
+    prompt, `bench.sh` + pp8192) for one Ruby build on one card; see [ruby/README.md](ruby/README.md#upstreams-gates-benchchatupstream-gatesh).
 - [bench/comfyui/](bench/comfyui/): image and video benchmarks for ComfyUI: `run.py` runs a workflow and times it, with the
   cards' power and clock; `ab.sh` runs each arm in its own test container on its own card(s), all at once;
   `compare.py` says whether two outputs (images, videos, latents) are identical; `workflows/` has Z-Image,
