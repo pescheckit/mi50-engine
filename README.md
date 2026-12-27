@@ -6,11 +6,11 @@ with all patches in it (see [Images](#images)).
 
 Chat: Qwen4-35B-A3B, one full copy of the model per card, one chat at a time on each.
 
-| Folder | Engine | One chat on one MI50, UD-Q4_K_XL file, all improvements on (2026-12-18) |
+| Folder | Engine | One chat on one MI50, UD-Q4_K_XL file, all improvements on |
 |---|---|---|
 | [ruby/](ruby/) | [Ruby](https://github.com/G0ldd1/ruby-gfx906), written for gfx906 | **190 W: chat 225, code 292, file edit 363, programming 307 tok/s; prompts 2420-2730 tok/s** (2.2.2 with patches 02-31, 2026-12-27) |
-| [llamacpp/](llamacpp/) | llama.cpp, [gfx906 fork](https://github.com/sixvolts/llamacpp-gfx906-furnace) | 190 W: chat 73, code 94, file edit 104, programming 96 tok/s; prompts 990-1150 tok/s |
-| [vllm/](vllm/) | vLLM, [gfx906 wheels](https://github.com/ttdxq/gfx906-vllm) | 190 W: chat 76, code 97, file edit 108, programming 100 tok/s; prompts 960-980 tok/s |
+| [llamacpp/](llamacpp/) | llama.cpp, [gfx906 fork](https://github.com/sixvolts/llamacpp-gfx906-furnace) | 190 W: chat 73, code 94, file edit 104, programming 96 tok/s; prompts 990-1150 tok/s (2026-12-18) |
+| [vllm/](vllm/) | vLLM, [gfx906 wheels](https://github.com/ttdxq/gfx906-vllm) | 190 W: chat 76, code 97, file edit 108, programming 100 tok/s; prompts 960-980 tok/s (2026-12-18) |
 
 Images and video: [comfyui/](comfyui/), ComfyUI 0.49 on PyTorch 2.15 + triton for gfx906 with the GPU-Tuning node,
 seven patches and six custom nodes of our own. All models in 16-bit (computed in fp16), warm (models loaded), 225 W
