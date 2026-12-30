@@ -27,6 +27,7 @@ RUN git clone -q https://github.com/Comfy-Org/ComfyUI . && git checkout -q "$COM
     && python -c "import torch, triton; print('torch', torch.__version__, 'triton', triton.__version__)"
 # Our patches, in order, each asserting the code it changes; the HIP kernels are built after them (01 edits one).
 COPY patches/ /tmp/patches/
+COPY lib/mi50_fast_load.py /comfyui/comfy/
 RUN cd /tmp/patches \
     && python 01_hip_attn_heads_fastest.py \
     && python 02_gpu_tuning_attention_mask.py \
@@ -40,6 +41,8 @@ RUN cd /tmp/patches \
     && python 11_video_save_batched_u8.py \
     && python 12_ops_cast_buffer_retry.py \
     && python 13_fp16_gemm_sgpr.py \
+    && git -C /comfyui apply /tmp/patches/14_rocm_read_weights_pinned.diff \
+    && python 15_fast_load_from_file.py \
     && cd /comfyui/custom_nodes/ComfyUI-GPU-Tuning && python tools/build_hip_attn.py --force --arch gfx906 \
     && rm -rf /tmp/patches
 # Our custom nodes: SeedVR2 VAE and sampling over several cards, fused Z-Image kernels (COMFY_FUSED_LUMINA=1).

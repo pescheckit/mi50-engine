@@ -1,4 +1,4 @@
-"""image_split2: Qwen-Image 2.1 and Z-Image sampling steps computed on two cards at once, split by rows, output identical.
+"""image_split2: Qwen-Image 2.1 and Z-Image sampling steps on two or more cards at once, split by rows, output identical.
 
 A Qwen-Image 2.1 or Z-Image step on one MI50 is mostly GEMM with no gaps, so the only exact speed-up left is a second
 card. Everything in a block is per token except attention, so the rows are split in two: the calling thread runs the
@@ -27,7 +27,7 @@ queue on the card, KFD then oversubscribes its runlist (only one GWS queue per c
 slower, even when idle (rocm-smi shows 100 % use at ~50 W).
 
 IMAGE_SPLIT_DEVICE (the helper card as this instance sees it, e.g. cuda:1 with ROCR_VISIBLE_DEVICES=4,5) unset
-disables. IMAGE_SPLIT_OWN_CARD / IMAGE_SPLIT_HELPER_CARD name the physical cards for the locks (no locking when unset).
+disables; a list (cuda:2,cuda:1,cuda:3) gives every listed card a part of the rows. IMAGE_SPLIT_OWN_CARD / IMAGE_SPLIT_HELPER_CARD name the physical cards for the locks (no locking when unset).
 A file /tmp/image_split.off turns the split off at runtime (A/B tests).
 """
 import contextlib
@@ -46,11 +46,23 @@ import weakref
 import torch
 
 import comfy.ldm.common_dit
+import comfy.model_management
 import comfy.ldm.qwen_image21.model as qm
+
+try:
+    from comfy import mi50_fast_load   # imported at the start, so its pinned pool is filled before the first job
+except ImportError:
+    mi50_fast_load = None
 
 NODE_CLASS_MAPPINGS = {}
 DEV = os.environ.get("IMAGE_SPLIT_DEVICE", "")
+DEVS = [d.strip() for d in DEV.split(",") if d.strip()]   # one helper card each
 PREFETCH = int(os.environ.get("IMAGE_SPLIT_PREFETCH", "2"))
+# GB of block weights each helper card keeps between steps and images, in the order of IMAGE_SPLIT_DEVICE (default 0:
+# all streamed). They go with the model, and when ComfyUI needs the card's memory (see _free_kept).
+KEEP = [float(x) for x in os.environ.get("IMAGE_SPLIT_KEEP_GB", "").split(",") if x.strip()]
+# Card memory a helper needs for a step besides the weights it keeps: three blocks, the activations and a margin.
+WORK_BYTES = int(float(os.environ.get("IMAGE_SPLIT_WORK_GB", "4")) * 2 ** 30)
 CUT = float(os.environ.get("IMAGE_SPLIT_CUT", "0.5"))
 LOCK_DIR = os.environ.get("IMAGE_SPLIT_LOCK_DIR", "/data/cache/split-locks")
 OWN_CARD = os.environ.get("IMAGE_SPLIT_OWN_CARD", "")
@@ -84,39 +96,42 @@ def _pinned(rank, slot, pos, t):
 
 
 class _Exchange:
-    """Two ranks swap lists of tensors, in call order, through a ring of pinned host buffers.
+    """The ranks swap lists of tensors, in call order, through a ring of pinned host buffers.
 
-    The receiver's stream waits for the sender's copy-out on the GPU, so no CPU thread blocks on the other card.
-    A ring slot is rewritten only after the receiver's copy-in from it has finished (its event comes back as an ack).
+    A receiver's stream waits for the sender's copy-out on the GPU, so no CPU thread blocks on another card. A ring
+    slot is rewritten only after every receiver's copy-in from it has finished (their events come back as acks).
     """
 
-    def __init__(self):
-        self.q = (queue.Queue(), queue.Queue())
+    def __init__(self, n):
+        self.size = n
+        self.q = {(a, b): queue.Queue() for a in range(n) for b in range(n) if a != b}   # (from, to)
         self.abort = threading.Event()
-        self.n = [0, 0]
-        self.wait = [0.0, 0.0]
-        self.acks = ({}, {})          # acks[r][idx]: event after the peer copied in rank r's message idx
+        self.n = [0] * n
+        self.wait = [0.0] * n
+        self.acks = tuple({} for _ in range(n))   # acks[r][idx]: events after the peers copied in rank r's message idx
         self.cv = threading.Condition()
 
-    def _get(self, rank):
+    def _get(self, src, rank):
         while True:
             try:
-                return self.q[rank].get(timeout=0.5)
+                return self.q[(src, rank)].get(timeout=0.5)
             except queue.Empty:
                 if self.abort.is_set():
                     raise _Abort()
 
     def swap(self, rank, tensors):
+        """The tensors of every rank, by rank (this rank's own as they are)."""
         idx = self.n[rank]
         self.n[rank] += 1
         slot = idx % _RING
         if idx >= _RING:
             with self.cv:
-                while idx - _RING not in self.acks[rank]:
+                while len(self.acks[rank].get(idx - _RING, ())) < self.size - 1:
                     if not self.cv.wait(timeout=0.5) and self.abort.is_set():
                         raise _Abort()
-                ack = self.acks[rank].pop(idx - _RING)
-            ack.synchronize()
+                acks = self.acks[rank].pop(idx - _RING)
+            for ack in acks:
+                ack.synchronize()
         hosts = []
         for pos, t in enumerate(tensors):
             h = _pinned(rank, slot, pos, t)
@@ -124,39 +139,113 @@ class _Exchange:
             hosts.append(h)
         ev = torch.cuda.Event()
         ev.record()
-        self.q[1 - rank].put((idx, hosts, ev))
-        tw = time.perf_counter()
-        j, others, oev = self._get(rank)
-        if j != idx:
-            raise RuntimeError(f"image_split2: exchange {idx} got {j}")
-        self.wait[rank] += time.perf_counter() - tw
+        for peer in range(self.size):
+            if peer != rank:
+                self.q[(rank, peer)].put((idx, hosts, ev))
         stream = torch.cuda.current_stream()
-        stream.wait_event(oev)
         dev = tensors[0].device
-        out = [torch.empty(o.shape, dtype=o.dtype, device=dev).copy_(o, non_blocking=True) for o in others]
-        cev = torch.cuda.Event()
-        cev.record(stream)
-        with self.cv:
-            self.acks[1 - rank][idx] = cev
-            self.cv.notify_all()
+        out = [None] * self.size
+        out[rank] = tensors
+        for src in range(self.size):
+            if src == rank:
+                continue
+            tw = time.perf_counter()
+            j, others, oev = self._get(src, rank)
+            if j != idx:
+                raise RuntimeError(f"image_split2: exchange {idx} got {j}")
+            self.wait[rank] += time.perf_counter() - tw
+            stream.wait_event(oev)
+            out[src] = [torch.empty(o.shape, dtype=o.dtype, device=dev).copy_(o, non_blocking=True) for o in others]
+            cev = torch.cuda.Event()
+            cev.record(stream)
+            with self.cv:
+                self.acks[src].setdefault(idx, []).append(cev)
+                self.cv.notify_all()
         return out
+
+    def finish(self):
+        """The ring is reused by the next call: every copy-in from it must be done."""
+        for acks in self.acks:
+            for evs in acks.values():
+                for ev in evs:
+                    ev.synchronize()
 
 
 def _split_attention(rank, ex, prefix_k, prefix_v, transformer_options):
-    """prefix_cached_attention with the image K/V halves swapped between the ranks."""
+    """prefix_cached_attention with the image K/V parts swapped between the ranks."""
     def attn(q, k, v, heads, preferred_attention=None):
         q, k, v = q.take(), k.take(), v.take()
-        if rank == 0:
-            k1, v1 = ex.swap(0, [k, v, prefix_k, prefix_v])
-            kf, vf = torch.cat([prefix_k, k, k1], dim=1), torch.cat([prefix_v, v, v1], dim=1)
-        else:
-            k0, v0, pk, pv = ex.swap(1, [k, v])
-            kf, vf = torch.cat([pk, k0, k], dim=1), torch.cat([pv, v0, v], dim=1)
-        del k, v
+        parts = ex.swap(rank, [k, v, prefix_k, prefix_v] if rank == 0 else [k, v])
+        kf = torch.cat([parts[0][2]] + [p[0] for p in parts], dim=1)
+        vf = torch.cat([parts[0][3]] + [p[1] for p in parts], dim=1)
+        del k, v, parts
         return qm.optimized_attention(qm.AttentionTensorContainer(q.flatten(2)), qm.AttentionTensorContainer(kf.flatten(2)),
                                       qm.AttentionTensorContainer(vf.flatten(2)), heads,
                                       transformer_options=transformer_options, preferred_attention=preferred_attention)
     return attn
+
+
+def _cuts(n):
+    """The boundaries of the ranks' rows. IMAGE_SPLIT_CUT (rank 0's share) counts for two cards only."""
+    ranks = len(DEVS) + 1
+    if ranks == 2:
+        return [0, max(1, min(n - 1, int(round(n * CUT)))), n]
+    return [n * k // ranks for k in range(ranks + 1)]
+
+
+def _make_room(helpers):
+    """Room on every helper card for a step and for the weights it still wants to keep. ComfyUI doesn't know that these
+    cards are used: with Qwen-Image left on one, a clip ran out of memory, and with less than that every step was
+    1.5-2.5x slower because the driver kept moving card memory out."""
+    mm = comfy.model_management
+    for h in helpers:
+        need = WORK_BYTES + h.keep_bytes - h.kept_bytes
+        if mm.get_free_memory(h.dev) < need:
+            mm.free_memory(need, h.dev)
+        h.keep_now = h.kept_bytes + max(0, min(h.keep_bytes - h.kept_bytes, int(mm.get_free_memory(h.dev)) - WORK_BYTES))
+
+
+def _run_split(team, ex, make_args, rank0):
+    """Start the helpers, run rank0() on this thread, and return its result, the helpers' parts and the timings."""
+    _make_room(team.helpers)
+    results, threads = [], []
+    for h in team.helpers:
+        results.append({})
+        threads.append(threading.Thread(target=h.run, args=(make_args(h), ex, results[-1]), name=f"image-split{h.rank}",
+                                        daemon=True))
+    for th in threads:
+        th.start()
+    t_start = time.perf_counter()
+    try:
+        x0 = rank0()
+        t_r0 = time.perf_counter()
+    except _Abort:
+        x0 = None   # a helper failed: its own error is raised below
+    except BaseException:
+        ex.abort.set()
+        raise
+    finally:
+        _tls.split = None
+        for th in threads:
+            th.join()
+        ex.finish()
+    for r in results:
+        if r.get("error") is not None:
+            raise r["error"]
+    if x0 is None:
+        raise RuntimeError("image_split2: a helper stopped without an error")
+    for r in results:
+        r["ev"].synchronize()
+    out = torch.cat([x0] + [r["x"].to(x0.device, non_blocking=True) for r in results], dim=1)
+    return out, [t - t_start for t in [t_r0] + [r["t1"] for r in results]]
+
+
+def _log(what, n, dev, team, t0, ranks, ex):
+    _stats["calls"] += 1
+    if _stats["calls"] <= 2 or _stats["calls"] % 25 == 0 or os.environ.get("IMAGE_SPLIT_VERBOSE"):
+        logging.info("image_split2: %s %d rows over %s and %s, blocks in %.2f s (ranks %s, waits %s), %d single-card calls "
+                     "so far", what, n, dev, ", ".join(str(h.dev) for h in team.helpers), time.perf_counter() - t0,
+                     " ".join(f"{t:.2f}" for t in ranks), " ".join(f"{w:.2f}" for w in ex.wait), _stats["single"])
 
 
 def _shallow_tree(m):
@@ -195,13 +284,11 @@ class _Helper:
     Qwen-Image stayed, and the LTX clip after it ran out of memory).
     """
 
-    def __init__(self, model, blocks, dev):
+    def __init__(self, blocks, dev, rank, host):
         self.dev = torch.device(dev)
-        self.model_ref = weakref.ref(model)
-        self.host = {}
-        self.state = None
+        self.rank = rank
+        self.host = host            # (block, position) -> pinned host copy, shared by the helpers
         self.shadows, self.sources = [], []
-        self.blocks_ref = weakref.ref(blocks)
         for blk in blocks:
             sh = _shallow_tree(blk)
             src = []
@@ -213,54 +300,28 @@ class _Helper:
             self.shadows.append(sh)
             self.sources.append(src)
         self.copy_stream = self.compute_stream = None
+        self.keep_bytes = self.keep_now = int((KEEP[rank - 1] if rank <= len(KEEP) else 0) * 2 ** 30)
+        self.kept = {}             # block -> [weights on this card], dropped when the host copies are redone
+        self.kept_bytes = 0
 
-    def _tensors(self):
-        # read from the modules every time: a LoRA patch (and its unpatch) swaps in other Parameter objects
-        return [[getattr(m_orig(), kind)[n] for _, kind, n, m_orig in src] for src in self.sources]
-
-    def ok(self, dev0):
-        """Whether every block weight is a plain tensor on the model's card (no lowvram offload, no per-call patches)."""
-        self.why = ""
-        for blk in self.blocks_ref():
-            for name, m in blk.named_modules():
-                if getattr(m, "weight_function", None) or getattr(m, "bias_function", None):
-                    self.why = f"{name} has a weight function"
-                    return False
-        for ts in self._tensors():
-            for t in ts:
-                if t is None or t.dtype not in (torch.float16, torch.bfloat16, torch.float32) or t.device != dev0:
-                    self.why = "a weight is " + ("missing" if t is None else f"{t.dtype} on {t.device}")
-                    return False
-        return True
-
-    def prepare(self):
-        """Pinned host copies of the block weights, redone whenever the weights change (load, LoRA patch, unpatch)."""
-        cur = self._tensors()
-        patcher = getattr(self.model_ref(), "current_patcher", None)
-        uuid = getattr(getattr(patcher, "model", None), "current_weight_patches_uuid", None)
-        state = (uuid, tuple((id(t), t.data_ptr()) for ts in cur for t in ts))
-        if state == self.state:
-            return
-        t0 = time.perf_counter()
-        n = 0
-        for i, ts in enumerate(cur):
-            for j, t in enumerate(ts):
-                h = self.host.get((i, j))
-                if h is None or h.shape != t.shape or h.dtype != t.dtype:
-                    h = self.host[(i, j)] = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
-                h.copy_(t)
-                n += t.numel() * t.element_size()
-        self.state = state
-        logging.info("image_split2: %.1f GB of block weights copied to pinned host memory in %.1f s",
-                     n / 2 ** 30, time.perf_counter() - t0)
+    def drop_kept(self):
+        self.kept.clear()
+        self.kept_bytes = 0
 
     def _load(self, i):
+        kept = self.kept.get(i)
+        if kept is not None:
+            return [(m, kind, n, d) for (m, kind, n, _), d in zip(self.sources[i], kept)], None
         loaded = []
         with torch.cuda.stream(self.copy_stream):
             for j, (m, kind, n, _) in enumerate(self.sources[i]):
                 loaded.append((m, kind, n, self.host[(i, j)].to(self.dev, non_blocking=True)))
             ev = torch.cuda.Event()
             ev.record(self.copy_stream)
+        size = sum(d.nbytes for _, _, _, d in loaded)
+        if self.kept_bytes + size <= self.keep_now:
+            self.kept[i] = [d for _, _, _, d in loaded]
+            self.kept_bytes += size
         return loaded, ev
 
     def run(self, args, ex, result):
@@ -296,7 +357,8 @@ class _Helper:
                         if isinstance(item, BaseException):
                             raise item
                         loaded, ev = item
-                        self.compute_stream.wait_event(ev)
+                        if ev is not None:
+                            self.compute_stream.wait_event(ev)
                         for m, kind, n, d in loaded:
                             getattr(m, kind)[n] = d
                         topts["block_index"] = i
@@ -327,6 +389,76 @@ class _Helper:
             _tls.split = None
 
 
+def _key(t):
+    """Stays the same while ComfyUI only moves the weight between the card and RAM."""
+    return mi50_fast_load.key(t) if mi50_fast_load is not None else (id(t), t.data_ptr())
+
+
+def _pinned_copies(tensors):
+    try:
+        if mi50_fast_load is not None and mi50_fast_load.enabled():
+            return mi50_fast_load.pinned_copies(tensors)
+    except MemoryError as e:
+        logging.warning("image_split2: slow host copies (%s)", e)
+    out = []
+    for t in tensors:
+        h = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+        h.copy_(t)
+        out.append(h)
+    return out
+
+
+class _Team:
+    """The helpers of one model, one per card, with one shared pinned host copy of its block weights."""
+
+    def __init__(self, model, blocks):
+        self.model_ref = weakref.ref(model)
+        self.blocks_ref = weakref.ref(blocks)
+        self.host = {}
+        self.state = None
+        self.helpers = [_Helper(blocks, d, k + 1, self.host) for k, d in enumerate(DEVS)]
+
+    def _tensors(self):
+        # read from the modules every time: a LoRA patch (and its unpatch) swaps in other Parameter objects
+        return [[getattr(m_orig(), kind)[n] for _, kind, n, m_orig in src] for src in self.helpers[0].sources]
+
+    def ok(self, dev0):
+        """Whether every block weight is a plain tensor on the model's card (no lowvram offload, no per-call patches)."""
+        self.why = ""
+        for blk in self.blocks_ref():
+            for name, m in blk.named_modules():
+                if getattr(m, "weight_function", None) or getattr(m, "bias_function", None):
+                    self.why = f"{name} has a weight function"
+                    return False
+        for ts in self._tensors():
+            for t in ts:
+                if t is None or t.dtype not in (torch.float16, torch.bfloat16, torch.float32) or t.device != dev0:
+                    self.why = "a weight is " + ("missing" if t is None else f"{t.dtype} on {t.device}")
+                    return False
+        return True
+
+    def prepare(self):
+        """Pinned host copies of the block weights, redone whenever the weights change (load, LoRA patch, unpatch)."""
+        cur = self._tensors()
+        patcher = getattr(self.model_ref(), "current_patcher", None)
+        uuid = getattr(getattr(patcher, "model", None), "current_weight_patches_uuid", None)
+        state = (uuid, tuple(_key(t) for ts in cur for t in ts))
+        if state == self.state:
+            return
+        t0 = time.perf_counter()
+        flat = [t for ts in cur for t in ts]
+        for h in self.helpers:
+            h.drop_kept()
+        self.host.clear()
+        copies = iter(_pinned_copies(flat))
+        for i, ts in enumerate(cur):
+            for j in range(len(ts)):
+                self.host[(i, j)] = next(copies)
+        self.state = state
+        logging.info("image_split2: %.1f GB of block weights copied to pinned host memory in %.1f s",
+                     sum(t.nbytes for t in flat) / 2 ** 30, time.perf_counter() - t0)
+
+
 def _to(x, dev):
     # through host memory, not a direct card-to-card copy: one of those (hipMemcpyPeer, no P2P between these cards)
     # segfaulted once in testing; everything else between the cards already goes through host memory
@@ -349,10 +481,22 @@ def _helper_for(model, blocks):
     h = _helpers.get(id(model))
     if h is None or h.model_ref() is not model:
         _helpers.clear()
-        h = _helpers[id(model)] = _Helper(model, blocks, DEV)
+        h = _helpers[id(model)] = _Team(model, blocks)
         # the shadows and pinned host copies go with the model
         weakref.finalize(model, _drop_helper, id(model), weakref.ref(h))
     return h
+
+
+def _free_kept(memory_required, device, *args, **kwargs):
+    """ComfyUI's free_memory: when a card it needs memory on is short, the weights kept there go first."""
+    for team in list(_helpers.values()):
+        for h in team.helpers:
+            if h.kept and h.dev == device and comfy.model_management.get_free_memory(device) < memory_required:
+                logging.info("image_split2: %.1f GB of kept weights leave %s", h.kept_bytes / 2 ** 30, device)
+                h.drop_kept()
+                torch.cuda.synchronize(device)
+                torch.cuda.empty_cache()
+    return _orig_free_memory(memory_required, device, *args, **kwargs)
 
 
 # --- cross-instance card locks -------------------------------------------------------------------------------------
@@ -419,50 +563,32 @@ def _split_blocks(self, hidden_states, mod, pe, cache, x, dtype, B, transformer_
 
 
 def _split_inner(self, helper, hidden_states, mod, pe, cache, x, dtype, B, transformer_options):
-    if True:
-        t0 = time.perf_counter()
-        helper.prepare()
-        dev1 = helper.dev
-        n = hidden_states.shape[1]
-        cut = max(1, min(n - 1, int(round(n * CUT))))
-        x0, pe0 = hidden_states[:, :cut].contiguous(), pe[:, :cut]
-        topts1 = dict(transformer_options)
-        ex = _Exchange()
-        mod1, pe1 = _to(mod, dev1), _to(pe[:, cut:].contiguous(), dev1)
+    t0 = time.perf_counter()
+    helper.prepare()
+    n = hidden_states.shape[1]
+    cuts = _cuts(n)
+    ex = _Exchange(len(cuts) - 1)
+
+    def make_args(h):
+        lo, hi = cuts[h.rank], cuts[h.rank + 1]
+        mod1, pe1 = _to(mod, h.dev), _to(pe[:, lo:hi].contiguous(), h.dev)
 
         def call(blk, x1, topts):
-            return blk(x1, mod1, pe1, _split_attention(1, ex, None, None, topts), 0, topts)
-        args1 = (_to(hidden_states[:, cut:].contiguous(), dev1), call, topts1)
-        result = {}
-        th = threading.Thread(target=helper.run, args=(args1, ex, result), name="image-split2", daemon=True)
-        th.start()
-        t_start = time.perf_counter()
-        try:
-            for i, block in enumerate(self.transformer_blocks):
-                transformer_options["block_index"] = i
-                prefix_k, prefix_v = cache.take(i, x.device, dtype, B).unbind(1)
-                if not isinstance(cache, qm.PrefixCache):
-                    cache.prefetch(i + 1, x.device, dtype)
-                x0 = block(x0, mod, pe0, _split_attention(0, ex, prefix_k, prefix_v, transformer_options), 0, transformer_options)
-            t_r0 = time.perf_counter()
-        except BaseException:
-            ex.abort.set()
-            raise
-        finally:
-            th.join()
-            for r in (0, 1):   # the ring is reused by the next call: every copy-in from it must be done
-                for ev in ex.acks[r].values():
-                    ev.synchronize()
-        if result.get("error") is not None:
-            raise result["error"]
-        result["ev"].synchronize()
-        out = torch.cat((x0, result["x"].to(x.device, non_blocking=True)), dim=1)
-        _stats["calls"] += 1
-        if _stats["calls"] <= 2 or _stats["calls"] % 25 == 0 or os.environ.get("IMAGE_SPLIT_VERBOSE"):
-            logging.info("image_split2: %d rows over %s and %s, blocks in %.2f s (rank0 %.2f, rank1 %.2f, waits %.2f / %.2f), "
-                         "%d single-card calls so far", n, x.device, dev1, time.perf_counter() - t0, t_r0 - t_start,
-                         result.get("t1", 0) - t_start, ex.wait[0], ex.wait[1], _stats["single"])
-        return out
+            return blk(x1, mod1, pe1, _split_attention(h.rank, ex, None, None, topts), 0, topts)
+        return _to(hidden_states[:, lo:hi].contiguous(), h.dev), call, dict(transformer_options)
+
+    def rank0():
+        x0, pe0 = hidden_states[:, :cuts[1]].contiguous(), pe[:, :cuts[1]]
+        for i, block in enumerate(self.transformer_blocks):
+            transformer_options["block_index"] = i
+            prefix_k, prefix_v = cache.take(i, x.device, dtype, B).unbind(1)
+            if not isinstance(cache, qm.PrefixCache):
+                cache.prefetch(i + 1, x.device, dtype)
+            x0 = block(x0, mod, pe0, _split_attention(0, ex, prefix_k, prefix_v, transformer_options), 0, transformer_options)
+        return x0
+    out, ranks = _run_split(helper, ex, make_args, rank0)
+    _log("Qwen-Image", n, x.device, helper, t0, ranks, ex)
+    return out
 
 
 def _forward(self, x, timesteps, context, ref_latents=None, image_slots=None, transformer_options={}, prefix_cache=None, **kwargs):
@@ -540,12 +666,9 @@ def _z_attention(q, k, v, heads, mask=None, *args, **kwargs):
         return _z_orig_attn(q, k, v, heads, mask, *args, **kwargs)
     rank, ex = split
     k, v = k.take().movedim(2, 1), v.take().movedim(2, 1)       # back to (B, S, H, D)
-    ko, vo = ex.swap(rank, [k, v])
-    if rank == 0:
-        kf, vf = torch.cat([k, ko], dim=1), torch.cat([v, vo], dim=1)
-    else:
-        kf, vf = torch.cat([ko, k], dim=1), torch.cat([vo, v], dim=1)
-    del k, v, ko, vo
+    parts = ex.swap(rank, [k, v])
+    kf, vf = torch.cat([p[0] for p in parts], dim=1), torch.cat([p[1] for p in parts], dim=1)
+    del k, v, parts
     return _z_orig_attn(q, qm.AttentionTensorContainer(kf.movedim(1, 2)), qm.AttentionTensorContainer(vf.movedim(1, 2)),
                         heads, mask, *args, **kwargs)
 
@@ -564,48 +687,31 @@ def _z_split(self, img, freqs_cis, adaln_input, transformer_options):
             return None
         t0 = time.perf_counter()
         helper.prepare()
-        dev1 = helper.dev
         n = img.shape[1]
-        cut = max(1, min(n - 1, int(round(n * CUT))))
-        x0, f0 = img[:, :cut].contiguous(), freqs_cis[:, :cut].contiguous()
-        ex = _Exchange()
-        f1, a1 = _to(freqs_cis[:, cut:].contiguous(), dev1), _to(adaln_input, dev1)
+        cuts = _cuts(n)
+        ex = _Exchange(len(cuts) - 1)
 
-        def call(blk, x1, topts):
-            _tls.split = (1, ex)
-            try:
-                return blk(x1, None, f1, a1, timestep_zero_index=None, transformer_options=topts)
-            finally:
-                _tls.split = None
-        result = {}
-        th = threading.Thread(target=helper.run, args=((_to(img[:, cut:].contiguous(), dev1), call, dict(transformer_options)), ex, result),
-                              name="image-split2", daemon=True)
-        th.start()
-        t_start = time.perf_counter()
-        try:
+        def make_args(h):
+            lo, hi = cuts[h.rank], cuts[h.rank + 1]
+            f1, a1 = _to(freqs_cis[:, lo:hi].contiguous(), h.dev), _to(adaln_input, h.dev)
+
+            def call(blk, x1, topts):
+                _tls.split = (h.rank, ex)
+                try:
+                    return blk(x1, None, f1, a1, timestep_zero_index=None, transformer_options=topts)
+                finally:
+                    _tls.split = None
+            return _to(img[:, lo:hi].contiguous(), h.dev), call, dict(transformer_options)
+
+        def rank0():
+            x0, f0 = img[:, :cuts[1]].contiguous(), freqs_cis[:, :cuts[1]].contiguous()
             _tls.split = (0, ex)
             for i, layer in enumerate(self.layers):
                 transformer_options["block_index"] = i
                 x0 = layer(x0, None, f0, adaln_input, timestep_zero_index=None, transformer_options=transformer_options)
-            t_r0 = time.perf_counter()
-        except BaseException:
-            ex.abort.set()
-            raise
-        finally:
-            _tls.split = None
-            th.join()
-            for r in (0, 1):
-                for ev in ex.acks[r].values():
-                    ev.synchronize()
-        if result.get("error") is not None:
-            raise result["error"]
-        result["ev"].synchronize()
-        out = torch.cat((x0, result["x"].to(img.device, non_blocking=True)), dim=1)
-        _stats["calls"] += 1
-        if _stats["calls"] <= 2 or _stats["calls"] % 25 == 0 or os.environ.get("IMAGE_SPLIT_VERBOSE"):
-            logging.info("image_split2: Z-Image %d rows over %s and %s, layers in %.2f s (rank0 %.2f, rank1 %.2f, waits %.2f / %.2f), "
-                         "%d single-card calls so far", n, img.device, dev1, time.perf_counter() - t0, t_r0 - t_start,
-                         result.get("t1", 0) - t_start, ex.wait[0], ex.wait[1], _stats["single"])
+            return x0
+        out, ranks = _run_split(helper, ex, make_args, rank0)
+        _log("Z-Image", n, img.device, helper, t0, ranks, ex)
         return out
 
 
@@ -683,7 +789,10 @@ def _find_stock_in(cls, module):
 
 
 _orig_forward = None
+_orig_free_memory = comfy.model_management.free_memory
 if DEV:
+    if any(KEEP):
+        comfy.model_management.free_memory = _free_kept
     _orig_forward, _install = _find_stock()
     if _orig_forward is None:
         logging.warning("image_split2: stock Qwen-Image 2.1 forward not found; not enabled")

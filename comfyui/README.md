@@ -135,6 +135,16 @@ Our own custom nodes, one file each in [nodes/](nodes/):
   The helper holds only weak references to the model (its pinned copies go with it): with strong ones an unloaded
   LTX model kept its 16 GB of DisTorch2 blocks on cuda:0, so LTX -> SeedVR2 -> LTX ran out of memory.
   fp16 LTX files only. Both cards should be on x16: on x8 the K/V exchange limits it.
+- Both split nodes take a list since 2026-12-31 (`LTX_SPLIT_DEVICE=cuda:0,cuda:2,cuda:3`): every listed card computes a
+  part, and `LTX_SPLIT_KEEP_GB=8,16,0` lets each keep that much of the weights between steps. Each makes room on its
+  cards before a step. **With more than two cards set `DEBUG_HIP_DYNAMIC_QUEUES=0`**: HIP (ROCm 10.1, and `develop` on
+  2026-12-31) takes hardware queues from idle streams once a card has more than four, also from the internal stream for
+  card-to-card copies, which never gets one back; the next such copy segfaults in libamdhip64 (2 of 2 runs, none in
+  three runs with it). Also set `GPU_ENABLE_COOP_GROUPS=0`, and `HSA_USERPTR_FOR_PAGED_MEM=0`: otherwise Linux can move
+  the pinned RAM, and the driver stops the cards meanwhile.
+- `lib/mi50_fast_load.py` with patches 14 and 15: 16-bit models go from their file to the card with 8 threads instead of
+  through a one-thread copy in RAM. `MI50_FAST_LOAD_POOL_GB=54` reserves the pinned RAM at the start (default 0: when
+  needed); `MI50_FAST_LOAD=0` turns it off.
 
 CI (`.github/workflows/build.yml`, job `comfyui`) builds the image on every change and every Monday, and starts
 ComfyUI once on the CPU (`--quick-test-for-ci`), checking that the GPU-Tuning node loads and its kernels exist.
@@ -243,6 +253,7 @@ by eye and by pixels.
 | fp16 GEMM: tail wave on smaller tiles, hipcc scheduler options, XOR-swizzled LDS rows | all bit-identical, none faster than -1.1 % on one shape, most slower | not used: bank conflicts and scheduling are not what limits it |
 | fp16 GEMM with x in SGPRs (patch 13, 2026-12-30), one MI50 at 190 W, M 4096, N 10240, K 3840; rows x columns a wave | stock 8.56 TMAC/s. 16x64: 8.6-9.3, 32x64: 8.6-9.0, 16x128: 9.3-10.2, 16x256: 9.9-10.3, 32x128: 9.0-10.4 by waves a group (1x2 best). Without x loads 10.7, without w loads 9.8, without both 12.6. Repacking row blocks first cost 13.5 ms on Qwen-Image's 24576x4096 weight (one memory channel), column tiles first 0.55 ms | used: 32x128, two waves a group |
 | `image_split2` in the instance that also makes video (2026-12-30) | LTX after a Qwen-Image picture ran out of memory: the helper kept the unloaded model's 13 GB on the card. With weak references Qwen, LTX, Z-Image, LTX full size, Qwen, Z-Image, LTX in a row all ran. With patch 13: Z-Image 20.0 s, Qwen-Image 60.1 s on two cards, pixel-identical to one card and the stock kernel | used |
+| Four cards per step, fast loading (2026-12-31), 190 W, cards 4-7 (`bench/comfyui/workflows/ltx-i2v-4cards.json` shows the card layout) | Z-Image 1024x1024, once loaded, 19-21 -> 13-16 s, first image after a start 46 -> 29-31 s, first clip 205 -> 162-175 s, a clip after an image 110 -> 91-106 s (large step 16 -> 9.5 s; the small first stage gains nothing from four cards). Six reference images, the clips and images compared: identical | used from this version on |
 | HBM at 800 instead of 1000 MHz at the same 190 W, for patch 13's kernel | 10.07 against 10.15-10.22 TMAC/s | no gain |
 | Patch 13 with more columns a wave (2026-12-30), same shape and card | 32x128 10.4 TMAC/s, 32x192 10.3-10.4, 32x256 9.3 | no gain |
 | One step after patch 13, 1024x1024, one card (torch profiler, 2026-12-30) | Z-Image 3.14 s: GEMM 72 %, attention 23 %, repacking 1.6 %. Qwen-Image 3.74 s: GEMM 75 %, attention 21 %, repacking 1.6 %, bf16 to fp16 1 %. The card is busy the whole step | attention is next |
