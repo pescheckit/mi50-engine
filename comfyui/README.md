@@ -124,6 +124,10 @@ Our own custom nodes, one file each in [nodes/](nodes/):
   model and the prompt worker thread died). Now one RLock wraps every model-management entry point, re-applied
   outermost on each call so MultiGPU's patched `load_models_gpu` sits inside, and the worker never enters model
   management: 5 full clips with the split, no crash, identical.
+- `image_split2.py` (off unless `IMAGE_SPLIT_DEVICE=cuda:1`): every Z-Image and Qwen-Image step computed on two cards at
+  once, half of the image rows each, pixel-identical to one card: Z-Image 29.5 -> 20.0 s, Qwen-Image 97 -> 60 s at
+  1024x1024. The second card streams its weights from RAM and lets go of them when ComfyUI drops the model, so video
+  fits after an image in the same instance.
 - `ltx_split2.py` (off unless `LTX_SPLIT_DEVICE=cuda:1`): every LTX-2.5 model call computed on two cards at once, split
   by video frames; the second card (which holds Gemma and the VAEs and idles during sampling) takes the second half
   and streams its own block weights. Only K and V cross over, at the self- and video->audio attention, through pinned
@@ -212,7 +216,7 @@ by eye and by pixels.
 | SeedVR2 chunks sampled in parallel on two cards (node above) | 41 frames at 1536x1152: 42 -> 23 s sampling, bit-identical in 6 of 6 seeds | in the image |
 | SeedVR2 DiT profiled (torch.profiler, one forward) | GPU-Tuning's fp16 GEMM 79-86% of the time at ~17 TFLOPS, text-token GEMMs (58 rows, rocBLAS) 10% at small sizes, attention 3-4% on GPU-Tuning's HIP kernel with no fallbacks, no CPU gaps | nothing worth changing in attention or windowing |
 | SeedVR2 chunk size 9/13/21/33 frames | 512x384: 0.49/0.47/0.45/0.45 s per latent frame; 1536x1152: 21 and 33 the same (3.93 vs 3.96 s). Every chunk size gives a different sample (28-38 dB against 21) | keep 21, or 33 where memory allows: no speed in it |
-| Cards 4-7 at the stock 225 W instead of 190 W, only the cap changed | Z-Image 33.7 -> 32.0 s, Qwen-Image bf16 117.5 -> 110.8 s, SeedVR2 DiT 1.45 -> 1.38 s a forward; clock 1380-1450 -> 1490-1530 MHz, cards still at the cap | the only speed-up that keeps the output bit for bit; on |
+| Cards 4-7 at the stock 225 W instead of 190 W, only the cap changed | Z-Image 33.7 -> 32.0 s, Qwen-Image bf16 117.5 -> 110.8 s, SeedVR2 DiT 1.45 -> 1.38 s a forward; clock 1380-1450 -> 1490-1530 MHz, cards still at the cap | keeps the output bit for bit; off since 2026-12-30, every card at 190 W |
 | TunableOp tuned (41 GEMMs: text-token, modulation and VAE attention shapes; the DiT's own GEMMs run on GPU-Tuning and never reach it) | Qwen-Image 109.5 -> 109.4 s, Z-Image 32.3 -> 32.0 s; with the tuned file Z-Image is no longer deterministic (a rerun differs, 48 dB) | not used. Note: `PYTORCH_TUNABLEOP_FILENAME=/data/cache/tunableop.csv` reads and writes `tunableop0.csv` (device number added) |
 | GPU-Tuning's attention at two blocks per CU (Q in registers) | the D=128 kernel already needs 204 VGPRs, one wave per SIMD whatever the LDS; the only tile that fits 128 VGPRs is LDS-bound. Prefetching the next K/V tile: bit-identical but 3-40 % slower | not possible; the grid swap above is what helped |
 | Every video-VAE conv3d as one conv2d with the time taps stacked into channels (exact up to fp32 noise on the CPU, 1e-6) | no gain: GPU-Tuning's `vae_t` already runs every multi-frame kernel as conv2d taps, MIOpen's 3D path is no longer hit. 21 frames 1536x1152 warm: 62.7 vs 60.4 s on one card, 44.0 vs 37.7 s on two, within noise; output 74-76 dB | not used. MIOpen's 3D kernels on gfx906 (im2col at 3-11 TFLOPS, naive at 0.2) are what to avoid if `vae_t` is ever off |
@@ -243,13 +247,21 @@ by eye and by pixels.
 | Patch 13 with more columns a wave (2026-12-30), same shape and card | 32x128 10.4 TMAC/s, 32x192 10.3-10.4, 32x256 9.3 | no gain |
 | One step after patch 13, 1024x1024, one card (torch profiler, 2026-12-30) | Z-Image 3.14 s: GEMM 72 %, attention 23 %, repacking 1.6 %. Qwen-Image 3.74 s: GEMM 75 %, attention 21 %, repacking 1.6 %, bf16 to fp16 1 %. The card is busy the whole step | attention is next |
 | `bench/comfyui/quality.py`, stock kernel on one card against patch 13 on two (2026-12-30) | ten of ten images identical, 768x768; 223 -> 151 s for the set, model loads included | in use |
+| LTX-2.5 full size at 190 W in the live instance, patch 13 and both splits (2026-12-30) | `ltx-i2v-fast.json` (fp16 file, 16 GB on cuda:0) after a Qwen-Image picture: runs; model loaded 117 s. `ltx-i2v.json` (bf16 file, 22 GB on cuda:0) after Qwen-Image runs out of memory, on the image before patch 13 (`859a442`) as well, and is not split over two cards | use the `-fast` workflows |
 | SeedVR2 DiT fully resident (`MEM_ESTIMATES=1 MEM_EST_VAE=0`) | sampling 22.5 -> 22.1 s, decode on the same card 23-26 s | not used |
 | Few-step LoRAs for Qwen-Image 2.1 bf16 (fp16 compute, GPU-Tuning), 1024x1024, warm, 3 prompts, seed 42, card 4 (2026-12-25): lightx2v Lightning v1 4-step (rank 16), lightx2v Lightning v2-RL 4-step LoRA (rank 64), Comfy-Org's official Turbo LoRA (8 steps), Pruna P-Q v0.2 (6), Viggle turbo v0.3 r128 (6) | 25 steps 104-106 s; v1 18.2-18.6 s, v2-RL 18-20 s, P-Q and Viggle 26-28 s, Turbo 35-36 s. All give clean images; by eye v1 gets the lettering best (v2-RL garbled small text) but moves the composition more. v1's schedule is KSampler euler/simple at 4 steps with ComfyUI's Qwen-Image 2.1 shift (0.69). Edit with a reference: 26 s against 130 s. Loading the LoRA after a 25-step image ~5 s, back ~0 s; the 25-step output after LoRA runs is bit-identical to a fresh load | v1 as a separate fast option (`bench/comfyui/workflows/qwen-image-lightning.json`); it changes the image, so never the default |
 | Two-card image steps (`nodes/image_split2.py`): rows split over the model's card and a streaming helper card, K/V halves swapped through pinned host memory, as `ltx_split2` (Qwen-Image 2.1 on 4 with 5 as helper, Z-Image on 5 with 4), 1024x1024, warm (2026-12-25) | Qwen-Image 25 steps 105.8 -> 65.9 s, 8 steps 35.2 -> 23.2 s, edit 8 steps 46.0 -> 31.9 s, Lightning 4 steps 18.4 -> 13.6 s; Z-Image 8 steps 28.7 -> 18.3 s (768: 15.7 -> 10.3 s). Max pixel diff 0 for all, incl. after a LoRA run. The first Qwen step (fills the prefix cache) stays on one card. Helper: 2-3 GB on its card per step (handed back after each), 13 / 10 GB pinned host per instance. Needs `GPU_ENABLE_COOP_GROUPS=0`: with two processes per card each keeps a GWS queue, KFD oversubscribes and both run ~3x slower even idle. When the other card is busy (flock per card) a step runs on one card at full single-card speed | ready; needs both cards visible to both instances (Ansible) |
 
 ## Measured
 
-Images, warm, 1024x1024 (at 190 W; at 225 W, as now, Z-Image takes 32.0 s and Qwen-Image bf16 110.8 s):
+Images, warm, 1024x1024, 190 W, bf16 files computed in fp16, with patch 13 (2026-12-30):
+
+| Model | Steps | One card | Two cards (`image_split2`) | Before patch 13, one card |
+|---|---|---|---|---|
+| Z-Image Turbo | 8 | 29.5 s | **20.0 s** | 33.1 s |
+| Qwen-Image 2.1 | 25 | 97.1 s | **60.1 s** | 112.1 s |
+
+The first measurements, one card at 190 W (2026-12-21, before most patches and nodes):
 
 | Model | Files | Steps | Per step | Per image |
 |---|---|---|---|---|
@@ -273,6 +285,9 @@ one, VAEs on the other):
 | stage 2, 1024x768, 3 steps | 110 s (36.6 s a step) |
 | whole clip, including the text encoder and loading | 6 min 23 s |
 
+Now, with the fp16 file and both cards on every step (`ltx-i2v-fast.json`, 190 W, 2026-12-30): **117 s** with the models
+loaded. The table and the times below are from before that.
+
 At 225 W with the attention grid swap: stage 2 30.9 s a step (36.6 s without it, same output), the whole clip
 including the decode in 5 min 41 s.
 
@@ -284,8 +299,8 @@ SeedVR2 7B, 21 frames to 1536x1152, with the VAE patch: 108 s for everything wit
 
 ### Power
 
-The ComfyUI cards run at a 225 W cap, the chat cards at 190 W. The A/B below changed only the cap: same image,
-same workflow, same card, warm.
+Every card runs at a 190 W cap, ComfyUI's too (since 2026-12-30). The A/B below is from before patch 13 and changed only
+the cap: same image, same workflow, same card, warm.
 
 | | 190 W | 225 W |
 |---|---|---|
@@ -296,14 +311,14 @@ same workflow, same card, warm.
 
 Video (LTX-2.5) was not measured at both caps on its own: its 225 W numbers above also include the attention grid
 swap.
-The whole box then draws at most 4 x 190 + 4 x 225 = 1660 W for the GPUs.
+The whole box then draws at most 8 x 190 = 1520 W for the GPUs.
 
 ## Which model
 
 One model per card, so nothing swaps: an image model with its text encoder fits one 32 GB card in 16-bit, a 22B video
 model does not and streams the rest of its weights from RAM.
 
-- **Z-Image Turbo** (Apache 2.0, 8 steps): the fast default, 32.5 s an image in 16-bit.
+- **Z-Image Turbo** (Apache 2.0, 8 steps): the fast default, 20 s an image in 16-bit on two cards.
 - **Qwen-Image 2.1** (7B, Qwen3-VL 8B text encoder, 14 + 17.5 GB in bf16): editing, and long text in an image.
 - **LTX-2.5 22B distilled** (42 GB in bf16, Gemma 12B text encoder): image-to-video with sound.
 - **SeedVR2 7B** (fp16, Comfy-Org's file): video upscaling; needs the VAE patch, use the multi-GPU VAE nodes.
