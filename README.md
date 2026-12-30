@@ -61,6 +61,8 @@ Shared by every engine:
   cards' power and clock; `ab.sh` runs each arm in its own test container on its own card(s), all at once;
   `compare.py` says whether two outputs (images, videos, latents) are identical; `workflows/` has Z-Image,
   Qwen-Image, LTX-2.5 image-to-video and a small SeedVR2 upscale.
+  `quality.py` makes ten fixed images (text, hands, a face, dark gradients, fine patterns) with Z-Image and Qwen-Image
+  and compares them pixel by pixel with references from the version you trust, in 3-4 minutes.
 
 - [sources.env](sources.env) and [src.sh](src.sh): each engine's upstream commit; `./src.sh ruby` clones it into
   `ruby/src` with our patches applied (also `llamacpp`, `vllm`, `all`).
