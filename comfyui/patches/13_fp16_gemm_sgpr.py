@@ -1,0 +1,138 @@
+"""GPU-Tuning's fp16 GEMM, a second kernel for 1024 rows and up: same bits, 14-22 % less time at 190 W.
+
+~83 % of a Z-Image or Qwen-Image step is this GEMM. The stock kernel reads both operands from LDS for every
+v_dot2_f32_f16: at the power cap that holds ~1380 MHz and issues 8.6 TMAC/s of the ~12.5 a loop without loads reaches.
+This one uses no LDS in the k loop (the idea of Ruby's k_mmq_sg, for fp16):
+- x is repacked to [32 rows][k pair], so one s_load_dwordx16 brings a k pair of 16 rows into SGPRs, each dword feeding
+  all 64 lanes; w is repacked to [128 columns][4 k pairs][lane], read as contiguous 1 KB vector loads.
+- a wave does 32 rows x 128 columns: two columns a lane, because the x loads cost the most (power and issue), and each
+  x dword then feeds two instructions. One column a lane reached 9.0-9.3 TMAC/s, two 10.4.
+- both operands are double-buffered; the k loop is one asm block, printed by gen() below.
+- repacking goes through LDS tiles, column tiles first. With row blocks first, all groups in flight read one column, and
+  4096-wide matrices (Qwen-Image) put that in one memory channel: 13.5 ms instead of 0.55 for a 24576x4096 weight.
+Every output sums the same products in the same order with the same instruction: bitwise equal on every shape tried.
+F16_GEMM_SG=0 or a file /tmp/f16_gemm_sg.off (A/B tests) goes back; F16_GEMM_SG_ROWS sets the row threshold.
+"""
+ROOT = "/comfyui/custom_nodes/ComfyUI-GPU-Tuning/"
+
+
+def gen(R,C):
+    S0=36; nb=R//16; ps=2//nb; ACC=R*C; LO=ACC+2; W0=(LO+4)//4*4; o=[]; e=o.append
+    W=lambda buf,j,p: W0+4*C*buf+4*j+p
+    def sload(slot,pair):
+        for q in range(2): e(f"s_load_dwordx16 s[{S0+32*slot+16*q}:{S0+32*slot+16*q+15}], s[20:21], {(pair*nb+q)*64}")
+    def wload(buf,off):
+        for j in range(C): e(f"global_load_dwordx4 v[{W(buf,j,0)}:{W(buf,j,3)}], v{LO}, s[22:23]"+(f" offset:{off+1024*j}" if off+j else ""))
+    e("s_waitcnt vmcnt(0) lgkmcnt(0)"); wload(0,0); sload(0,0)
+    e(f"s_add_u32 s22, s22, {1024*C}"); e("s_addc_u32 s23, s23, 0"); e("1:")
+    for s in range(8//ps):
+        p=s*ps; slot=s&1; c=p//4
+        e("s_waitcnt lgkmcnt(0)"); sload(slot^1,p+ps)
+        if p%4==0: e("s_waitcnt vmcnt(0)"); wload((c+1)&1,0); e(f"s_add_u32 s22, s22, {1024*C}"); e("s_addc_u32 s23, s23, 0")
+        for d in range(ps):
+            for r in range(R):
+                for j in range(C): e(f"v_dot2_f32_f16 v{r*C+j}, s{S0+32*slot+d*16*nb+r}, v{W(c&1,j,(p+d)%4)}, v{r*C+j}")
+    for l in (f"s_add_u32 s20, s20, {512*nb}","s_addc_u32 s21, s21, 0","s_sub_u32 s24, s24, 1","s_cmp_lg_u32 s24, 0","s_cbranch_scc1 1b","s_waitcnt vmcnt(0) lgkmcnt(0)"): e(l)
+    A=range(ACC)
+    return (f"#define R {R}\n#define C {C}\n#define LO_REG \"v{LO}\"\n#define DECL_ACC "+" ".join(f'register float a{i} asm("v{i}") = 0.f;' for i in A)
+      +"\n#define OUT_ACC "+", ".join(f'"+v"(a{i})' for i in A)+"\n#define LIST_ACC "+", ".join(f"a{i}" for i in A)
+      +"\n#define KLOOP_ASM \\\n"+" \\\n".join(f'  "{x}\\n"' for x in o)
+      +'\n#define KLOOP_CLOB "scc","memory",'+",".join(f'"s{i}"' for i in range(S0,100))+","+",".join(f'"v{i}"' for i in range(W0,W0+8*C))+"\n")
+
+
+CU = r'''// ---- SGPR kernel (mi50-engine patch 13) ----
+#define MW 1
+#define NW 2
+@KLOOP@// x [M,K] -> [M/R][K/2 padded][R] dwords. A block: R rows x 32 pairs through LDS, so reads are 128 contiguous bytes a
+// row (strides like K=4096 hit few memory channels with one dword a row) and writes 4 KB runs.
+__global__ void __launch_bounds__(256) pack_x(const uint4* __restrict__ x, uint4* __restrict__ p, int M, int KC, int KS) {
+    __shared__ __align__(16) uint32_t L[R][32];
+    const int t = threadIdx.x, g = blockIdx.y, c0 = blockIdx.x * 8, r = t >> 3, c = t & 7, m = g * R + r;
+    *(uint4*)&L[r][c * 4] = (m < M && c0 + c < KC) ? x[(int64_t)m * KC + c0 + c] : make_uint4(0, 0, 0, 0);
+    __syncthreads();
+    const int kp = t >> 3, q = (t & 7) * 4;
+    if (c0 * 4 + kp < KS)
+        p[((int64_t)g * KS + c0 * 4 + kp) * (R / 4) + (t & 7)] = make_uint4(L[q][kp], L[q + 1][kp], L[q + 2][kp], L[q + 3][kp]);
+}
+// w [N,K] -> [N/(64C)][K/8 padded][C][64 lanes][4] dwords
+// A block: 64 rows x 128 bytes through LDS, like pack_x.
+__global__ void __launch_bounds__(256) pack_w(const uint4* __restrict__ w, uint4* __restrict__ p, int N, int KC, int KS) {
+    __shared__ uint4 L[8][64];
+    const int t = threadIdx.x, b = blockIdx.y, c0 = blockIdx.x * 8;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int l = (t >> 3) + 32 * h, c = t & 7, n = b * 64 + l;
+        L[c][l] = (n < N && c0 + c < KC) ? w[(int64_t)n * KC + c0 + c] : make_uint4(0, 0, 0, 0);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int c = (t >> 6) + 4 * h, l = t & 63;
+        if (c0 + c < KS) p[(((int64_t)(b / C) * KS + c0 + c) * C + b % C) * 64 + l] = L[c][l];
+    }
+}
+__global__ void __launch_bounds__(64 * MW * NW)
+sg_kernel(const uint32_t* px, const uint32_t* pw, const __half* bias, __half* out, int M, int N, int loops, int KSx, int KSw, int tm) {
+    const int lane = threadIdx.x & 63, wv = threadIdx.x >> 6;
+    const int g = (blockIdx.x % tm) * MW + wv % MW, b = (blockIdx.x / tm) * NW + wv / MW;
+    if (g * R >= M || b * 64 * C >= N) return;
+    uint64_t xa = (uint64_t)(px + (int64_t)g * KSx * R), wa = (uint64_t)(pw + (int64_t)b * KSw * 256 * C);
+    int xl = __builtin_amdgcn_readfirstlane((int)xa), xh = __builtin_amdgcn_readfirstlane((int)(xa >> 32));
+    int wl = __builtin_amdgcn_readfirstlane((int)wa), wh = __builtin_amdgcn_readfirstlane((int)(wa >> 32));
+    register int r20 asm("s20") = xl; register int r21 asm("s21") = xh; register int r22 asm("s22") = wl; register int r23 asm("s23") = wh;
+    register int r24 asm("s24") = __builtin_amdgcn_readfirstlane(loops); register int lo asm(LO_REG) = lane * 16;
+DECL_ACC
+    asm volatile(KLOOP_ASM : OUT_ACC, "+s"(r20), "+s"(r21), "+s"(r22), "+s"(r23), "+s"(r24)
+        : "v"(lo) : KLOOP_CLOB);
+    const float acc[R * C] = {LIST_ACC};
+#pragma unroll
+    for (int j = 0; j < C; ++j) {
+        const int n = (b * C + j) * 64 + lane; if (n >= N) continue;
+        const float bv = bias ? __half2float(bias[n]) : 0.f;
+#pragma unroll
+        for (int i = 0; i < R; ++i) { int m = g * R + i; if (m < M) out[(int64_t)m * N + n] = __float2half(bias ? acc[i * C + j] + bv : acc[i * C + j]); }
+    }
+}
+
+struct SgDims { int KC, loops, KSw, KSx, G, B; };
+static SgDims sg_dims(int M, int N, int K) {
+    SgDims d; d.KC = K / 8; d.loops = (d.KC + 1) / 2; d.KSw = d.loops * 2 + 2; d.KSx = d.KSw * 4;
+    d.G = cdiv(M, R); d.B = cdiv(N, 64 * C) * C; return d;
+}
+extern "C" int64_t gfx906_f16_gemm_sg_x_bytes(int M, int N, int K) { auto d = sg_dims(M, N, K); return (int64_t)d.G * d.KSx * 4 * R; }
+extern "C" int64_t gfx906_f16_gemm_sg_w_bytes(int M, int N, int K) { auto d = sg_dims(M, N, K); return (int64_t)d.B * d.KSw * 1024; }
+// px, pw: scratch of the sizes above, free again once the stream has run this
+extern "C" int gfx906_f16_gemm_sg(const void* x, const void* w, const void* bias, void* out, void* px, void* pw, int M, int N, int K, void* stream) {
+    if (M <= 0 || N <= 0 || K <= 0 || N % 64 || K % 8) return -2;
+    auto d = sg_dims(M, N, K); auto st = (hipStream_t)stream;
+    const int tm = cdiv(d.G, MW), tn = cdiv(d.B, C * NW);
+    pack_x<<<dim3(cdiv(d.KSx, 32), d.G), 256, 0, st>>>((const uint4*)x, (uint4*)px, M, d.KC, d.KSx);
+    pack_w<<<dim3(cdiv(d.KSw, 8), d.B), 256, 0, st>>>((const uint4*)w, (uint4*)pw, N, d.KC, d.KSw);
+    sg_kernel<<<tm * tn, 64 * MW * NW, 0, st>>>((const uint32_t*)px, (const uint32_t*)pw, (const __half*)bias, (__half*)out, M, N, d.loops, d.KSx, d.KSw, tm);
+    hipError_t e = hipGetLastError(); return e == hipSuccess ? 0 : (int)e;
+}
+'''
+
+PY = [
+    ('import ctypes\n',
+     'import ctypes\nimport os\n'),
+    ('MIN_ROWS = 128\n',
+     'MIN_ROWS = 128\n# From this many rows on, the kernel that reads x through SGPRs (same bits, mi50-engine patch 13). F16_GEMM_SG=0 or a\n# file /tmp/f16_gemm_sg.off (A/B tests) goes back to the LDS one.\nSG_ROWS = int(os.environ.get("F16_GEMM_SG_ROWS", "1024")) if os.environ.get("F16_GEMM_SG", "1") == "1" else 1 << 30\n'),
+    ('                                    + [ctypes.c_void_p])\n',
+     '                                    + [ctypes.c_void_p])\n    for f in (lib.gfx906_f16_gemm_sg_x_bytes, lib.gfx906_f16_gemm_sg_w_bytes):\n        f.restype, f.argtypes = ctypes.c_int64, [ctypes.c_int] * 3\n    lib.gfx906_f16_gemm_sg.restype = ctypes.c_int\n    lib.gfx906_f16_gemm_sg.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 3 + [ctypes.c_void_p]\n'),
+    ('    rc = _LIB.gfx906_f16_gemm(x2.data_ptr(), weight.data_ptr(),\n                              bias.data_ptr() if bias is not None else None,\n                              out.data_ptr(), m, n, k, ctypes.c_void_p(stream))\n',
+     '    bp = bias.data_ptr() if bias is not None else None\n    if m >= SG_ROWS and not os.path.exists("/tmp/f16_gemm_sg.off"):\n        # the caching allocator reuses these only for later work on this stream\n        px = torch.empty(_LIB.gfx906_f16_gemm_sg_x_bytes(m, n, k), device=x.device, dtype=torch.uint8)\n        pw = torch.empty(_LIB.gfx906_f16_gemm_sg_w_bytes(m, n, k), device=x.device, dtype=torch.uint8)\n        rc = _LIB.gfx906_f16_gemm_sg(x2.data_ptr(), weight.data_ptr(), bp, out.data_ptr(), px.data_ptr(), pw.data_ptr(),\n                                     m, n, k, ctypes.c_void_p(stream))\n    else:\n        rc = _LIB.gfx906_f16_gemm(x2.data_ptr(), weight.data_ptr(),\n                                  bias.data_ptr() if bias is not None else None,\n                                  out.data_ptr(), m, n, k, ctypes.c_void_p(stream))\n'),
+]
+
+p = ROOT + "arch/gfx906/kernels/fp16_gemm.cu"
+s = open(p).read()
+assert s.count("static void launch_f16(") == 1 and "gfx906_f16_gemm_sg" not in s
+open(p, "w").write(s + "\n" + CU.replace("@KLOOP@", gen(32, 2)))
+
+p = ROOT + "kernels/hip/f16_gemm.py"
+s = open(p).read()
+for a, b in PY:
+    assert s.count(a) == 1, a[:80]
+    s = s.replace(a, b)
+open(p, "w").write(s)
+print("13: fp16 GEMM with x in SGPRs")

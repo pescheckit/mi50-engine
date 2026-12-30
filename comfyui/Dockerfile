@@ -39,6 +39,7 @@ RUN cd /tmp/patches \
     && python 10_ltx_fp16_file_stays_fp16.py \
     && python 11_video_save_batched_u8.py \
     && python 12_ops_cast_buffer_retry.py \
+    && python 13_fp16_gemm_sgpr.py \
     && cd /comfyui/custom_nodes/ComfyUI-GPU-Tuning && python tools/build_hip_attn.py --force --arch gfx906 \
     && rm -rf /tmp/patches
 # Our custom nodes: SeedVR2 VAE and sampling over several cards, fused Z-Image kernels (COMFY_FUSED_LUMINA=1).

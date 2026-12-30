@@ -41,6 +41,7 @@ import queue
 import textwrap
 import threading
 import time
+import weakref
 
 import torch
 
@@ -188,15 +189,19 @@ def _shallow_tree(m):
 
 
 class _Helper:
-    """Shadow copies of the blocks on the helper card, weights streamed per block from a pinned host copy."""
+    """Shadow copies of the blocks on the helper card, weights streamed per block from a pinned host copy.
+
+    Only weak references to the model: a strong one keeps its weights on the card after ComfyUI unloads it (13 GB of
+    Qwen-Image stayed, and the LTX clip after it ran out of memory).
+    """
 
     def __init__(self, model, blocks, dev):
         self.dev = torch.device(dev)
-        self.model_ref = model
+        self.model_ref = weakref.ref(model)
         self.host = {}
         self.state = None
         self.shadows, self.sources = [], []
-        self.blocks = blocks
+        self.blocks_ref = weakref.ref(blocks)
         for blk in blocks:
             sh = _shallow_tree(blk)
             src = []
@@ -204,19 +209,19 @@ class _Helper:
                 for kind in ("_parameters", "_buffers"):
                     for n, t in getattr(m_orig, kind).items():
                         if t is not None:
-                            src.append((m_sh, kind, n, m_orig))
+                            src.append((m_sh, kind, n, weakref.ref(m_orig)))
             self.shadows.append(sh)
             self.sources.append(src)
         self.copy_stream = self.compute_stream = None
 
     def _tensors(self):
         # read from the modules every time: a LoRA patch (and its unpatch) swaps in other Parameter objects
-        return [[getattr(m_orig, kind)[n] for _, kind, n, m_orig in src] for src in self.sources]
+        return [[getattr(m_orig(), kind)[n] for _, kind, n, m_orig in src] for src in self.sources]
 
     def ok(self, dev0):
         """Whether every block weight is a plain tensor on the model's card (no lowvram offload, no per-call patches)."""
         self.why = ""
-        for blk in self.blocks:
+        for blk in self.blocks_ref():
             for name, m in blk.named_modules():
                 if getattr(m, "weight_function", None) or getattr(m, "bias_function", None):
                     self.why = f"{name} has a weight function"
@@ -231,7 +236,7 @@ class _Helper:
     def prepare(self):
         """Pinned host copies of the block weights, redone whenever the weights change (load, LoRA patch, unpatch)."""
         cur = self._tensors()
-        patcher = getattr(self.model_ref, "current_patcher", None)
+        patcher = getattr(self.model_ref(), "current_patcher", None)
         uuid = getattr(getattr(patcher, "model", None), "current_weight_patches_uuid", None)
         state = (uuid, tuple((id(t), t.data_ptr()) for ts in cur for t in ts))
         if state == self.state:
@@ -335,11 +340,18 @@ def _to(x, dev):
 _helpers = {}
 
 
+def _drop_helper(key, h):
+    if _helpers.get(key) is h():
+        _helpers.pop(key, None)
+
+
 def _helper_for(model, blocks):
     h = _helpers.get(id(model))
-    if h is None or h.model_ref is not model:
+    if h is None or h.model_ref() is not model:
         _helpers.clear()
         h = _helpers[id(model)] = _Helper(model, blocks, DEV)
+        # the shadows and pinned host copies go with the model
+        weakref.finalize(model, _drop_helper, id(model), weakref.ref(h))
     return h
 
 
