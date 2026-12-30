@@ -1,7 +1,7 @@
 # Ruby: the fastest of the three here
 
 [Ruby](https://github.com/G0ldd1/ruby-gfx906) (MIT), an inference engine written for gfx906, at a release (`REF` in
-`build.sh`, default v2.2.2), plus the patches in `patches/`. Ruby has its own GPU kernels for this card (decode matvecs, MoE experts,
+`build.sh`, default v2.2.4), plus the patches in `patches/`. Ruby has its own GPU kernels for this card (decode matvecs, MoE experts,
 Gated DeltaNet, QSA attention), MTP drafting that checks drafts in fewer passes over the weights, and drafts copied
 from the chat for file edits. Its API is OpenAI-compatible and returns the same `timings` llama-server does, so
 tools written for llama-server work with it.
@@ -20,6 +20,7 @@ tools written for llama-server work with it.
 | **Ruby 2.1.3** | `REF` in `build.sh` | prompts +6-8 % (6.5K-52K tokens), new agent session 13.8 -> 12.8 s |
 | **Ruby 2.2.2 fast Qwen4 kernels** | the 18 `G9_R*` switches in `Dockerfile` (G9_FAST turns them on only for a file named `Qwen4-35B-A3B`), `G9_TUNE` empty | 190 W: chat 167.8 -> 192.3, code 219.6 -> 258.3, programming 235.6 -> 273.6, edit 299.3 -> 342.0 tok/s (+14-18 %); prompts +8-9 %. Same text on every test |
 | **Upstream PRs #69, #66, #65 (aberthondeleo)** ported to 2.2.2 | `patches/04-upstream-r25-r27-code.patch`; `G9_R25_ASM=1 G9_R23_CODE=1` in `Dockerfile`, `G9_R6_HC=1 G9_R27_HC=1` with `-e` | all four, 190 W: chat 192 -> 213 (+11 %), code 258 -> 277 (+7 %), programming 276 -> 292 (+6 %), edit +2 %, prompts unchanged. Same text (seeds, code.py, greedy after 4.9K-48.6K prompts, answers.py). R6/R27 spin-wait without a time limit until upstream's next release. #65's `G9_R23_KARG` needs patch 06 (below) |
+| **Ruby 2.2.4** (2026-12-30) | `REF` in `build.sh` | has patches 04-07, 09, 10, 13-18, 20-23, 25, 27 and 28 itself (our PR #119 and others), its own version of 03 (`G9_LOOKUP_TRAIL`) and 11 (`G9_MTP_FILL`); 02 was off and is dropped. Left in `patches/`: 08 (query tile order), 12, 19, 31. Rows below that name a dropped patch describe 2.2.2. Not measured yet |
 | **MoE route on the GPU in prompts** | `G9_MOE_DEV=1` | prompts +0.7 % (26K 1710 -> 1721 T/s, 52K 1674 -> 1686), replies the same |
 | **Prefill GEMM block order** | `G9_MMQ_SWZ=0` in `Dockerfile` | prompts +8 % (pp8192 2121 -> 2295 tok/s): the default order has resident blocks write the same 128 columns at one row stride, camping on a few HBM channels (hc up projection 1010 -> 401 us). Block order only, same bits |
 | **GDN prefill scan in fewer instructions** (2026-12-25) | `patches/05-gdn-scan-fewer-instructions.patch`, on (`G9_GDN_SCAN2=0` turns it off) | prompts +1.7 % more; with the above: 16K 1981 -> 2165 (+9.3 %), 65K 1852 -> 2053 (+10.9 %), 130K 1793 -> 1947 (+8.6 %) tok/s, decode unchanged. Same math order; seeds, code.py and greedy hashes after 4.9K-48.6K prompts match 2.2.2-3e146bf |

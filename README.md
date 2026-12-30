@@ -76,7 +76,7 @@ docker pull ghcr.io/pescheckit/mi50-vllm:latest       # vLLM from ttdxq's gfx906
 docker pull ghcr.io/pescheckit/mi50-comfyui:latest    # ComfyUI with GPU-Tuning and our patches, for images and video
 ```
 
-Besides `latest`, every build is tagged with the upstream version and our commit (`mi50-ruby:2.2.2-<commit>`,
+Besides `latest`, every build is tagged with the upstream version and our commit (`mi50-ruby:2.2.4-<commit>`,
 `mi50-comfyui:v0.49.0-19933c7`): pin one of those to run a known build. The images carry every patch in this repository,
 so nothing needs to be built locally; [comfyui/README.md](comfyui/README.md) shows how to run ComfyUI.
 

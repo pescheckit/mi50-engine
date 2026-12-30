@@ -17,24 +17,29 @@ rounds each, bits / topk2: pp2048 at 32K 0.948-0.951 / 0.941-0.942 s, 64K 0.972-
 Same reply hashes as production in seeds.py, code.py, answers.py and greedy agent turns after 90-98K prompts (with
 the bits top-K), and with this one in the long agent bench (seeds and greedy, default and --replay) and answers.py.
 
+
+diff --git a/src/models/qwen4-35b-a3b/qwen4_qsa.inc b/src/models/qwen4-35b-a3b/qwen4_qsa.inc
+index f7e01ff..6e33548 100644
 --- a/src/models/qwen4-35b-a3b/qwen4_qsa.inc
 +++ b/src/models/qwen4-35b-a3b/qwen4_qsa.inc
-@@ -918,8 +918,12 @@
-     for (int g0 = a0; g0 < a0 + na; g0 += QG) {
-         const int ng = std::min(QG, a0 + na - g0), t0 = pbase + s0 + g0, nbm = (t0 + ng) / P;
+@@ -1412,7 +1412,11 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
+         const int ng = std::min(QG, a0 + na - g0), t0 = pbase + s0 + g0, nbm = gpos_dev_ ? gpos_nbm_ : ((t0 + ng) / P);
          static const bool sg = !getenv("G9_QSA_SC") || atoi(getenv("G9_QSA_SC")) != 0;   // 0: k_qsa_score for prompts too
+         static const bool sgc = getenv("G9_QSA_SC_C") && !strcmp(getenv("G9_QSA_SC_C"), "1");   // 0: legacy k_qsa_score for decode
+-        if (sg && ng >= 8)
 +        static const bool qx = !getenv("G9_QS_QX") || atoi(getenv("G9_QS_QX")) != 0;   // query tiles along x (L2 reuse of the keys)
-         if (sg && ng < 8 && qsa_fast())
-             qsa_score_small(st_, qiq_.as<float>() + (size_t) g0 * NHI * DI, ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
-+        else if (sg && ng >= 8 && qx)
++        if (sg && ng >= 8 && qx)
 +            k_qs_score<4, 4, 1, true><<<dim3((ng + 3) / 4, (nbm + 63) / 64), 64, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
 +                ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
-         else if (sg && ng >= 8)
++        else if (sg && ng >= 8)
              k_qs_score<4, 4, 1><<<dim3((nbm + 63) / 64, (ng + 3) / 4), 64, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
                  ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
+         else if ((gpos_dev_ || (sgc && nbm >= 256)) && ng >= 1 && ng <= 5)
+diff --git a/src/models/qwen4-35b-a3b/qwen4_qsread.inc b/src/models/qwen4-35b-a3b/qwen4_qsread.inc
+index 75eb18c..273dd14 100644
 --- a/src/models/qwen4-35b-a3b/qwen4_qsread.inc
 +++ b/src/models/qwen4-35b-a3b/qwen4_qsread.inc
-@@ -327,11 +327,14 @@
+@@ -823,11 +823,14 @@ __global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(2, 2))
  // k_qsa_score for a prompt group, without LDS: a wave = 64 blocks, QT queries as SGPR operands. The key comes in 16 pieces of 8
  // dims, a piece used by all the tile's queries. Each sum runs over the dims in the same order: the same bits. Isolated, 64
  // queries: 96 -> 47 us over 2.5K blocks, 734 -> 355 us over 25K (a 100K chat), 1430 -> 763 us over 50K (QT 4; 8 and 16: slower).
@@ -50,4 +55,4 @@ the bits top-K), and with this one in the long agent bench (seeds and greedy, de
 +    const int qb = (QX ? blockIdx.x : blockIdx.y) * QT, j = (QX ? blockIdx.y : blockIdx.x) * 64 * BW + threadIdx.x;
      const int nqt = min(QT, nq - qb);
      if (j >= (t0 + qb + nqt) / P) return;   // not visible to the tile's last query
-     const uint4 * kp = (const uint4 *) (ip + (int64_t) j * DI);
+     const uint4 * kp = (const uint4 *) ip + (int64_t) (j >> 6) * 1024 + (j & 63);   // piece-major (q4_ipu): piece u at kp[(u + gs) % 16 * 64]
