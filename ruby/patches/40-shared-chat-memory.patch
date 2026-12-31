@@ -1,0 +1,1592 @@
+Shared chat memory (G9_CHAT_SHARE=FILE on a tmpfs, G9_CHAT_SHARE_MB, default off): conversations in one file that the
+servers of all cards map, so a chat that moves to another card is restored there instead of read again.
+
+Each card is its own process and knew only its own chats. After a reply a slot stores its conversation (KV rows and
+recurrent states; a growing chat only its new rows), and a request takes the longest of its slot, chat resume and the
+share. The store survives kill -9 at any moment and is refused for another model, build or setting. Measured on 2.2.4,
+time to the first text of a chat that moved: 5K tokens 2089 -> 106 ms, 12K 4518 -> 103, 37K 16012 -> 187, 60K 27491 ->
+250. Replies are those of a chat that stayed on its card (15 of 15 on one card, 22 of 22 with chats hopping between two
+cards at every turn); writing speed unchanged. Not for image prompts, session scopes, splits or --cards.
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index df84be0..30d39d4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -55,7 +55,7 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
+ 
+ # ---- our library ----
+ set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/launch_vram.cpp src/models/nemochonk/nemochonk_config.cpp)
+-foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
++foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/shared_archive.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
+           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
+           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip src/models/nemotron-cascade3/cascade.hip src/models/nemochonk/nemochonk.hip)
+     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
+@@ -217,6 +217,13 @@ endif()
+ add_executable(g9-ckpt-image-test EXCLUDE_FROM_ALL tools/g9-ckpt-image-test.cpp)
+ target_link_libraries(g9-ckpt-image-test PRIVATE g9core)
+ set_target_properties(g9-ckpt-image-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
++# CPU only: the store that several servers share, its own HIP stand-ins, several processes (kill -9 included)
++find_package(Threads REQUIRED)
++add_executable(g9-shared-archive-test EXCLUDE_FROM_ALL tools/g9-shared-archive-test.cpp src/core/shared_archive.cpp)
++target_include_directories(g9-shared-archive-test PRIVATE src/core $<TARGET_PROPERTY:hip::host,INTERFACE_INCLUDE_DIRECTORIES>)
++target_compile_definitions(g9-shared-archive-test PRIVATE __HIP_PLATFORM_AMD__=1)
++target_link_libraries(g9-shared-archive-test PRIVATE Threads::Threads)
++set_target_properties(g9-shared-archive-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+ # CPU only (no GPU, no weights): Text::inkling_parse tool calls + the Inkling template's tool rendering
+ add_executable(g9-inktools-test EXCLUDE_FROM_ALL tools/g9-inktools-test.cpp src/text/text.cpp)
+ target_link_libraries(g9-inktools-test PRIVATE llama-common)
+diff --git a/docs/env.md b/docs/env.md
+index 7336ebe..635b621 100644
+--- a/docs/env.md
++++ b/docs/env.md
+@@ -274,6 +274,9 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
+ | `G9_GL_BATCH_Q8_ATTN` | 0 | Muse Glimmer, one card: `1` lets chats share a pass on files with Q8_0 attention and Q4_K feed-forward matrices, such as Q4_K_M. Without it, such a file gives each chat a pass in turn. | Several chats on the Q4_K_M file. Off because its speed is not measured yet. | experimental |
+ | `G9_CHAT_RESUME_MB` | 0 (off) | g9-server, Qwen models and, since 2.2.3, Muse Glimmer (same as `--chat-resume MB`): pinned host RAM, in MiB, for conversations a slot lets go. When a request leaves a slot's conversation, the slot's checkpoints past the shared part (normally the end of that conversation's last prompt) are copied to host RAM with the KV rows they need. A later request that continues the conversation restores them on any slot instead of reading the whole conversation again. The least recently used conversation goes first when the budget is spent; pinned memory is taken in 32 MiB chunks as needed and kept (at most the budget). Each kept conversation costs its KV rows plus one recurrent state a checkpoint (the server logs both sizes). For example about 1.4 GB for a 16K-token Qwen3.8-27B conversation and about 0.8 GB for a 26K-token Qwen4 one; size the budget for the number of chats you switch between, since the oldest is dropped first. Off with `G9_KV_HOST=1`, a split over two cards (layer split: see `G9_SPLIT_RESUME`) or image prompts. On one card, restoring a text checkpoint preserves the saved prefix. Layer-split resume can change replies slightly. Before 2.2.2, a Qwen4 slot that had read an image stopped saving text chats until a restart ([#82](https://github.com/G0ldd1/ruby-gfx906/pull/82)). | Several chats (or agents) taking turns on fewer slots. | opt-in |
+ | `G9_CHAT_RESUME_MIN` | 512 | g9-server with `G9_CHAT_RESUME_MB`: keep a conversation only when its checkpoint holds at least this many tokens past what the new request shares with it (short ones are cheap to read again). | Tuning. | experimental |
++| `G9_CHAT_SHARE` | off | g9-server, Qwen models, one server process a card: a file on a tmpfs that all of them open, for example `/share/chats` with the host's `/dev/shm/ruby` mounted at `/share` in every container. Once a reply is sent and nothing waits, the slot stores its conversation there: the KV rows and up to three states (the end of the system prompt and tools with `--sys-checkpoint`, the end of the last prompt, the end of the reply). A chat that goes on on another card is restored from it instead of read from the start. A chat that grew only stores its new rows. Copying stops when a request comes in. Only servers with the same model, MTP file, KV type, context, build, card type and `G9_` settings share a file. The log's `ident` shows whether they are the same, `G9_CHAT_SHARE_LOG=1` prints what it is made of. Not stored and not restored: requests with `X-Ruby-Session` and prompts with images; completions (`/v1/completions`) are not stored. Off, with a line in the log, on host KV, a split and `--cards` of two or more. The file holds the text of chats: keep it readable for the servers' user only. Start the containers with `--ulimit memlock=-1`, else copies go through a small buffer, which is slower. With `G9_CHAT_RESUME_MB` too, a conversation that is in the file is not also kept in the server's own RAM. | Several cards behind one address, where a chat may move from card to card. | experimental |
++| `G9_CHAT_SHARE_MB` | 16384 | g9-server with `G9_CHAT_SHARE`: the size of that file in MiB, for all servers together. The first server takes it from the host's RAM at start. The least recently used conversation goes first. | Size it for the chats that take turns. | experimental |
++| `G9_CHAT_SHARE_REGISTER` | 1 | g9-server with `G9_CHAT_SHARE`: the file's memory is locked and registered with the GPU, for direct copies. `0`: every copy goes through a small pinned buffer. | A/B, or when the memory cannot be locked. | default |
+ | `G9_SYS_CHECKPOINT_LOG` | unset | g9-server with `G9_SYS_CHECKPOINT`: log where each prompt's system part ends and how long finding it took. | Checking the boundary. | debug |
+ | `G9_WARMUP` | 1 | g9-server (Qwen models): a dummy prefill at load, so the first request pays no one-time kernel loading. `0` skips it. | Faster load. | default |
+ | `G9_SSE_PING` | 15 | g9-server, streamed replies: seconds of silence (a long prompt being read, or waiting behind another request) before an SSE comment line is sent (`/v1/responses`: a `keepalive` event, over WebSocket too), so clients do not time out. `0` off. | A client that dislikes comment lines. | default |
+diff --git a/src/core/shared_archive.cpp b/src/core/shared_archive.cpp
+new file mode 100644
+index 0000000..e5fa7d3
+--- /dev/null
++++ b/src/core/shared_archive.cpp
+@@ -0,0 +1,680 @@
++// SharedArchive (shared_archive.h): one tmpfs file = header, entry table, chunk links, data chunks. Offsets only, no pointers.
++//
++// Death at any moment: every change is written first and then made real by one store (Entry::state, a pin count), and which
++// chunks are in use is never stored but worked out from the live entries (mark). So a process killed inside the lock leaves
++// nothing to repair, and chunks cannot leak.
++//
++// The lock is a file lock, not a robust pthread mutex: that one knows its owner by thread id, and two containers have the
++// same ids. A waiter killed with the holder's id makes the kernel free the mutex under the holder (handle_futex_death).
++#include "shared_archive.h"
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <climits>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <thread>
++#include <fcntl.h>
++#include <linux/magic.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/vfs.h>
++#include <unistd.h>
++
++namespace g9 {
++namespace {
++
++constexpr uint64_t MAGIC = 0x3143524148533947ull, VERSION = 1;
++constexpr size_t MB = (size_t) 1 << 20, CHUNK = 4 * MB, PIECE = 64 * MB;   // PIECE: registered with the GPU in one call
++constexpr int MAX_PROC = 16, MAX_ENTRY = 512, MAX_REG = 512, MAX_SEG = 64, MAX_PT = 8;
++constexpr int KEEP_PT = MAX_PT;        // points an extension takes over from the entry it extends, up to this many in all
++constexpr size_t HASH_N = 64;
++constexpr size_t FLIGHT = 128 * MB;    // copies under way before `stop` is asked again (about 10 ms)
++constexpr size_t WHOLE_GROUPS = 4096;  // tokens: at multiples of it every grouped region ends on a group (Qwen4: 256)
++constexpr uint32_t NONE = UINT32_MAX;
++enum : uint32_t { FREE = 0, WRITING = 1, READY = 2 };
++
++// Bytes of the file that are locked, never read as data through the lock. The kernel drops a process's locks when it dies,
++// and they hold across containers, where a pid means nothing.
++constexpr off_t LK_INIT = 0, LK_TABLE = 1, LK_PROC = 2;   // LK_PROC + i: process i lives
++
++struct Blob { uint32_t head = NONE, count = 0; };          // a chain of chunks
++struct Seg { Blob b; uint64_t n0, n1, use; };              // rows [n0, n1) of every append-only region, then their tokens; [n0, use) are this entry's
++struct Entry {
++    std::atomic<uint32_t> state;
++    int32_t owner;                     // WRITING: the process that fills it
++    uint64_t gen, used, n, hash, whole_bytes;
++    uint32_t nreg, nseg, npt;
++    std::atomic<uint32_t> pins[MAX_PROC];
++    Blob whole;                        // the regions that are not append-only, one after the other
++    struct { uint64_t n; Blob b; } pt[MAX_PT];
++    Seg seg[MAX_SEG];
++    uint64_t k[MAX_REG];               // bytes a token of an append-only region; 0: in `whole`, with wb bytes
++    uint64_t wb[MAX_REG];
++};
++struct Header {
++    std::atomic<uint64_t> magic;       // written last
++    uint64_t version, entry_size, bytes, data_off, chunks, state_bytes, ident_len;
++    uint64_t tick, gen;
++    char ident[4096];
++};
++static_assert(std::atomic<uint32_t>::is_always_lock_free && std::atomic<uint64_t>::is_always_lock_free, "shared between processes");
++
++size_t up(size_t v, size_t a) { return (v + a - 1) / a * a; }
++size_t chunks_for(size_t b) { return (b + CHUNK - 1) / CHUNK; }
++constexpr size_t entries_off() { return (sizeof(Header) + 4095) / 4096 * 4096; }
++constexpr size_t links_off() { return entries_off() + (sizeof(Entry) * MAX_ENTRY + 4095) / 4096 * 4096; }
++
++uint64_t fnv(const int32_t * t, size_t n) {
++    uint64_t h = 1469598103934665603ull;
++    for (size_t i = 0; i < n; ++i) { h ^= (uint32_t) t[i]; h *= 1099511628211ull; }
++    return h;
++}
++
++// open file description locks: a second open() of this process counts as another process, and closing one fd drops only its own
++bool try_lock(int fd, off_t at, short type = F_WRLCK) {
++    struct flock l = {};
++    l.l_type = type; l.l_whence = SEEK_SET; l.l_start = at; l.l_len = 1;
++    return fcntl(fd, F_OFD_SETLK, &l) == 0;
++}
++void unlock(int fd, off_t at) { (void) try_lock(fd, at, F_UNLCK); }
++bool held_by_other(int fd, off_t at) {
++    struct flock l = {};
++    l.l_type = F_WRLCK; l.l_whence = SEEK_SET; l.l_start = at; l.l_len = 1;
++    return fcntl(fd, F_OFD_GETLK, &l) != 0 || l.l_type != F_UNLCK;   // unknown: alive
++}
++
++long long mem_available() {
++    long long kb = -1;
++    if (FILE * f = fopen("/proc/meminfo", "r")) {
++        char line[256];
++        while (fgets(line, sizeof line, f)) if (sscanf(line, "MemAvailable: %lld", &kb) == 1) break;
++        fclose(f);
++    }
++    return kb < 0 ? -1 : kb * 1024;
++}
++
++class Impl final : public SharedArchive {
++public:
++    ~Impl() override {
++        quit_ = true;
++        if (reg_thread_.joinable()) reg_thread_.join();
++        for (size_t p = 0; p < pieces_; ++p) if (reg_[p]) (void) hipHostUnregister(data_ + p * PIECE);
++        for (auto & b : bounce_) { if (b.ev) (void) hipEventDestroy(b.ev); if (b.p) (void) hipHostFree(b.p); }
++        if (slot_ >= 0) { Guard g(*this); if (g.ok) forget(slot_); }
++        if (base_) munmap(base_, bytes_);
++        if (fd_ >= 0) close(fd_);     // drops the locks
++    }
++
++    bool init(const Config & c, std::string & why) {
++        const auto err = [&](const std::string & w) { why = w; return false; };
++        const auto sys = [&](const char * w) { why = std::string(w) + " " + c.path + ": " + strerror(errno); return false; };
++        if (!c.state_bytes) return err("no state size");
++        if (c.ident.size() > sizeof(Header::ident)) return err("ident too long");
++        const size_t size = c.budget / PIECE * PIECE;
++        const size_t most = size / CHUNK, data_off = up(links_off() + most * 4, CHUNK);
++        if (size < data_off + CHUNK) return err("budget too small");
++        const size_t n_chunks = (size - data_off) / CHUNK;
++
++        fd_ = ::open(c.path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);   // chats: for this user only
++        if (fd_ < 0) return sys("cannot open");
++        struct stat st; struct statfs fs;
++        if (fstat(fd_, &st) || fstatfs(fd_, &fs)) return sys("cannot stat");
++        if (!S_ISREG(st.st_mode)) return err(c.path + " is not a file");
++        if (fs.f_type != TMPFS_MAGIC) return err(c.path + " is not on a tmpfs (is the host's directory mounted?)");
++
++        // one process at a time makes or joins the file; making a large one takes seconds
++        const auto t0 = std::chrono::steady_clock::now();
++        while (!try_lock(fd_, LK_INIT)) {
++            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(60)) return err("another process has held " + c.path + " for 60 s");
++            std::this_thread::sleep_for(std::chrono::milliseconds(5));
++        }
++        struct InitLock { int fd; ~InitLock() { unlock(fd, LK_INIT); } } il{fd_};
++        bool live = false;
++        for (int i = 0; i < MAX_PROC; ++i) live |= held_by_other(fd_, LK_PROC + i);
++
++        if (fstat(fd_, &st)) return sys("cannot stat");
++        std::unique_ptr<Header> h(new Header());
++        const bool read = pread(fd_, (void *) h.get(), sizeof(Header), 0) == (ssize_t) sizeof(Header);
++        const bool sane = read && h->magic == MAGIC && h->version == VERSION && h->entry_size == sizeof(Entry) && h->bytes == (uint64_t) st.st_size &&
++                          h->chunks && h->data_off >= links_off() + h->chunks * 4 && h->data_off + h->chunks * CHUNK <= h->bytes;
++        const bool same = sane && h->state_bytes == c.state_bytes && h->ident_len == c.ident.size() && !memcmp(h->ident, c.ident.data(), c.ident.size());
++        if (live && !sane) return err(c.path + " is in use by another version");
++        if (live && !same) return err(c.path + " is in use for another model or setting");
++        if (!same || (!live && h->bytes != size)) {
++            if (!make(c, size, data_off, n_chunks, why)) { (void) !ftruncate(fd_, 0); return false; }
++            h->bytes = size; h->data_off = data_off; h->chunks = n_chunks;
++        }
++        bytes_ = h->bytes; chunks_ = h->chunks; per_ = c.state_bytes;
++        void * m = mmap(nullptr, bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
++        if (m == MAP_FAILED) return sys("cannot map");
++        base_ = (uint8_t *) m;
++        (void) madvise(base_, bytes_, MADV_DONTFORK);   // a child of the server (ffmpeg) must not keep the locks or the pages
++        data_ = base_ + h->data_off;
++        for (int i = 0; i < MAX_PROC && slot_ < 0; ++i) if (try_lock(fd_, LK_PROC + i)) slot_ = i;
++        if (slot_ < 0) return err("more than " + std::to_string(MAX_PROC) + " processes use " + c.path);
++        {
++            Guard g(*this);
++            if (!g.ok) { slot_ = -1; return err("cannot lock " + c.path); }
++            forget(slot_);            // what a dead process left under this number
++        }
++        start_copies();
++        return true;
++    }
++
++    size_t find(const std::vector<int32_t> & T, size_t max_n, Ref & ref) override try {
++        ref = Ref{};
++        if (T.empty()) return 0;
++        const uint64_t th = T.size() >= HASH_N ? fnv(T.data(), HASH_N) : 0;
++        Guard g(*this);
++        if (!g.ok) return 0;
++        size_t best = 0;
++        for (int i = 0; i < MAX_ENTRY; ++i) {
++            Entry & e = entry(i);
++            if (e.state != READY) continue;
++            if (e.n >= HASH_N && (T.size() < HASH_N || e.hash != th)) continue;
++            size_t lcp = SIZE_MAX;    // compared only when a point could win
++            for (uint32_t k = 0; k < e.npt; ++k) {
++                const size_t n = e.pt[k].n;
++                if (n <= best || n > max_n || n > T.size()) continue;
++                if (lcp == SIZE_MAX) lcp = common(e, T);
++                if (n > lcp) continue;
++                best = n; ref.entry = i; ref.gen = e.gen; ref.point = (int) k; ref.n = n;
++            }
++        }
++        if (!best) return 0;
++        Entry & e = entry(ref.entry);
++        e.used = ++head().tick;
++        e.pins[slot_]++;
++        return best;
++    } catch (...) { ref = Ref{}; return 0; }
++
++    void release(Ref & ref) override {
++        const Ref r = ref;
++        ref = Ref{};
++        if (r.entry < 0 || r.entry >= MAX_ENTRY) return;
++        Guard g(*this);
++        if (g.ok) unpin(r.entry, r.gen);
++        else later(r.entry, r.gen, true);
++    }
++
++    bool load(const Ref & ref, const std::vector<StateRegion> & rows, const std::vector<StateRegion> & state, hipStream_t s) override try {
++        if (ref.entry < 0 || ref.entry >= MAX_ENTRY || ref.point < 0) return false;
++        struct Part { std::vector<uint32_t> c; uint64_t n0, n1, use; };
++        std::vector<Part> segs;
++        std::vector<uint32_t> whole, st;
++        std::vector<uint64_t> k, wb;
++        {
++            Guard g(*this);
++            if (!g.ok) return false;
++            const Entry & e = entry(ref.entry);
++            if (e.state != READY || e.gen != ref.gen || !e.pins[slot_] || ref.point >= (int) e.npt || e.pt[ref.point].n != ref.n || rows.size() != e.nreg) return false;
++            k.assign(e.k, e.k + e.nreg); wb.assign(e.wb, e.wb + e.nreg);
++            for (uint32_t i = 0; i < e.nseg; ++i) {
++                segs.push_back({{}, e.seg[i].n0, e.seg[i].n1, e.seg[i].use});
++                if (!chain(e.seg[i].b, segs.back().c)) return false;
++            }
++            if (!chain(e.whole, whole) || !chain(e.pt[ref.point].b, st)) return false;
++            for (size_t i = 0; i < rows.size(); ++i) if (rows[i].bytes > (k[i] ? k[i] * e.n : wb[i])) return false;
++        }
++        size_t sb = 0;
++        for (auto & r : state) sb += r.bytes;
++        if (sb != per_) return false;
++        // the entry is pinned: from here on without the lock
++        Copier cp(*this, false, s, nullptr);
++        bool ok = true;
++        for (auto & g : segs) {
++            size_t off = 0;
++            for (size_t i = 0; i < rows.size() && ok; ++i) {
++                if (!k[i]) continue;
++                const size_t from = k[i] * g.n0, to = std::min<size_t>(k[i] * g.use, rows[i].bytes);
++                if (to > from) ok = cp.add(g.c, off, (uint8_t *) rows[i].dev + from, to - from, rows[i].s);
++                off += k[i] * (g.n1 - g.n0);
++            }
++        }
++        size_t off = 0;
++        for (size_t i = 0; i < rows.size() && ok; ++i) {
++            if (k[i]) continue;
++            ok = cp.add(whole, off, rows[i].dev, rows[i].bytes, rows[i].s);
++            off += wb[i];
++        }
++        off = 0;
++        for (auto & r : state) { ok = ok && cp.add(st, off, r.dev, r.bytes, r.s); off += r.bytes; }
++        return cp.finish() && ok;
++    } catch (...) { return false; }
++
++    bool put(const std::vector<int32_t> & tokens, const std::vector<StateRegion> & rows, const std::vector<Point> & pts_in,
++             const std::vector<StateRegion> & live, hipStream_t s, Origin & origin, const std::function<bool()> & stop) override try {
++        std::vector<Point> pts;       // longest first, each length once
++        for (auto & p : pts_in) if (p.n) pts.push_back(p);
++        std::stable_sort(pts.begin(), pts.end(), [](const Point & a, const Point & b) { return a.n > b.n; });
++        pts.erase(std::unique(pts.begin(), pts.end(), [](const Point & a, const Point & b) { return a.n == b.n; }), pts.end());
++        if (pts.size() > MAX_PT) pts.resize(MAX_PT);
++        if (pts.empty() || rows.empty() || rows.size() > MAX_REG) return false;
++        const size_t n = pts[0].n;
++        if (n > tokens.size()) return false;
++        for (size_t i = 0; i < n; ++i) if (tokens[i] < 0) return false;   // an image: its id says nothing about its content
++        size_t lb = 0;
++        for (auto & r : live) lb += r.bytes;
++        for (auto & p : pts) if (!p.src && lb != per_) return false;
++
++        int id = -1;
++        uint64_t gen = 0;
++        std::vector<uint32_t> fresh, whole;
++        std::vector<std::pair<Point, std::vector<uint32_t>>> states;   // the points to copy
++        std::vector<uint64_t> k(rows.size()), wb(rows.size());
++        size_t from = 0;              // rows [from, n) are copied
++        {
++            Guard g(*this);
++            if (!g.ok) return false;
++            reap();
++            const Entry * b = nullptr;
++            if (origin.entry >= 0 && origin.entry < MAX_ENTRY && origin.n) {
++                const Entry & e = entry(origin.entry);
++                if (e.state == READY && e.gen == origin.gen && origin.n <= e.n && origin.n <= n && e.nreg == rows.size() && common(e, tokens) >= origin.n) b = &e;
++            }
++            // A region is append-only when n tokens are exactly n times the same bytes. Qwen4's pooled keys come in groups of 64
++            // blocks that fill up inside (q4_ipo), so their last group changes later; their size is rounded up to whole groups, and
++            // with power-of-two sizes it is the same multiple of two different n only when both end on a group: complete ones.
++            // That says nothing about an origin.n between them (a way back into the entry): then rows are shared to whole groups only.
++            for (size_t i = 0; i < rows.size(); ++i) {
++                k[i] = rows[i].bytes % n == 0 ? rows[i].bytes / n : 0;
++                if (b && b->k[i] && b->k[i] != k[i]) b = nullptr;
++            }
++            if (b) for (size_t i = 0; i < rows.size(); ++i) k[i] = b->k[i];
++            uint32_t shared = 0;
++            if (b) from = origin.n == b->n ? origin.n : origin.n / WHOLE_GROUPS * WHOLE_GROUPS;
++            if (b) while (shared < b->nseg && b->seg[shared].n0 < from) ++shared;
++            if (shared >= MAX_SEG) { b = nullptr; shared = 0; from = 0; }   // many small pieces: written anew as one
++            size_t per_tok = sizeof(int32_t), wbytes = 0;
++            for (size_t i = 0; i < rows.size(); ++i) { wb[i] = k[i] ? 0 : rows[i].bytes; per_tok += k[i]; wbytes += wb[i]; }
++
++            // states: the base's where it has the point, the caller's otherwise; and older points of the base
++            struct Pt { uint64_t n; Blob b; };
++            std::vector<Pt> pl;
++            for (auto & p : pts) {
++                Blob have;
++                if (b && p.n <= origin.n) for (uint32_t j = 0; j < b->npt; ++j) if (b->pt[j].n == p.n) have = b->pt[j].b;
++                if (have.head == NONE) states.push_back({p, {}});
++                pl.push_back({p.n, have});
++            }
++            if (b && origin.n == n && states.empty()) {   // all of it is there
++                entry(origin.entry).used = ++head().tick;
++                return true;
++            }
++            if (b) for (uint32_t j = 0; j < b->npt && pl.size() < KEEP_PT; ++j)
++                if (b->pt[j].n <= origin.n && std::none_of(pl.begin(), pl.end(), [&](const Pt & x) { return x.n == b->pt[j].n; })) pl.push_back({b->pt[j].n, b->pt[j].b});
++
++            const size_t c_rows = chunks_for((n - from) * per_tok), c_whole = chunks_for(wbytes), c_st = chunks_for(per_);
++            const size_t need = c_rows + c_whole + states.size() * c_st;
++            std::vector<uint8_t> used(chunks_);
++            const auto mine = [&] {   // the base's chunks stay, also when its entry goes
++                size_t got = 0;
++                if (!b) return got;
++                for (uint32_t i = 0; i < shared; ++i) got += mark(segs_[i].b, used);
++                for (auto & p : pl) if (p.b.head != NONE) got += mark(p.b, used);
++                return got;
++            };
++            if (b) segs_.assign(b->seg, b->seg + shared); else segs_.clear();
++            for (auto & x : segs_) x.use = std::min<uint64_t>(x.use, from);
++            // never fits beside what is held: then nothing is thrown out for it
++            size_t busy = mine();
++            for (int i = 0; i < MAX_ENTRY; ++i) if (entry(i).state == WRITING || (entry(i).state == READY && pinned(entry(i)))) busy += mark(entry(i), used);
++            if (busy + need > chunks_) return false;
++            for (;;) {
++                std::fill(used.begin(), used.end(), 0);
++                size_t taken = mine();
++                id = -1;
++                int out = -1; bool out_old = false;
++                for (int i = 0; i < MAX_ENTRY; ++i) {
++                    Entry & e = entry(i);
++                    if (e.state == FREE) { if (id < 0) id = i; continue; }
++                    taken += mark(e, used);
++                    if (e.state != READY || pinned(e)) continue;
++                    const bool old = superseded(e, tokens, n);   // it goes anyway
++                    if (out < 0 || (old && !out_old) || (old == out_old && e.used < entry(out).used)) { out = i; out_old = old; }
++                }
++                if (id >= 0 && taken + need <= chunks_) break;
++                if (out < 0) return false;
++                entry(out).state = FREE;
++            }
++            // chunks: the lowest free ones, so that runs are long and lie in what is registered already
++            uint32_t at = 0;
++            const auto take = [&](size_t cnt, std::vector<uint32_t> & v) {
++                Blob r;
++                for (; v.size() < cnt; ++at) if (!used[at]) { if (!v.empty()) link(v.back()) = at; v.push_back(at); }
++                if (cnt) { r.head = v[0]; r.count = (uint32_t) cnt; link(v.back()) = NONE; }
++                return r;
++            };
++            Entry & e = entry(id);
++            e.owner = slot_; e.gen = gen = ++head().gen; e.used = ++head().tick;
++            e.n = n; e.hash = fnv(tokens.data(), std::min(n, HASH_N));
++            e.nreg = (uint32_t) rows.size(); e.whole_bytes = wbytes;
++            for (auto & p : e.pins) p = 0;
++            std::copy(k.begin(), k.end(), e.k); std::copy(wb.begin(), wb.end(), e.wb);
++            std::copy(segs_.begin(), segs_.end(), e.seg);
++            e.nseg = (uint32_t) segs_.size();
++            if (n > from) e.seg[e.nseg++] = {take(c_rows, fresh), from, n, n};
++            e.whole = take(c_whole, whole);
++            size_t si = 0;
++            for (auto & p : pl) if (p.b.head == NONE) p.b = take(c_st, states[si++].second);
++            e.npt = (uint32_t) pl.size();
++            for (size_t i = 0; i < pl.size(); ++i) { e.pt[i].n = pl[i].n; e.pt[i].b = pl[i].b; }
++            e.state.store(WRITING, std::memory_order_release);
++        }
++
++        struct Drop {                 // given up, or an exception: the entry goes, after the copies have ended
++            Impl & a; int id; uint64_t gen; bool on = true;
++            ~Drop() { if (!on) return; Guard g(a); if (g.ok) a.entry(id).state = FREE; else a.later(id, gen, false); }
++        } drop{*this, id, gen};
++        Copier cp(*this, true, s, &stop);
++        bool ok = true;
++        size_t off = 0;
++        if (n > from) {
++            for (size_t i = 0; i < rows.size() && ok; ++i)
++                if (k[i]) { ok = cp.add(fresh, off, (uint8_t *) rows[i].dev + k[i] * from, k[i] * (n - from), rows[i].s); off += k[i] * (n - from); }
++            if (ok) ok = cp.host(fresh, off, tokens.data() + from, (n - from) * sizeof(int32_t));
++        }
++        off = 0;
++        for (size_t i = 0; i < rows.size() && ok; ++i) if (!k[i]) { ok = cp.add(whole, off, rows[i].dev, rows[i].bytes, rows[i].s); off += rows[i].bytes; }
++        for (auto & st : states) {
++            if (!ok) break;
++            const Point & p = st.first;
++            if (p.src && p.host) ok = cp.host(st.second, 0, p.src, per_);
++            else if (p.src) ok = cp.add(st.second, 0, (void *) p.src, per_, nullptr);
++            else { off = 0; for (auto & r : live) { ok = ok && cp.add(st.second, off, r.dev, r.bytes, r.s); off += r.bytes; } }
++        }
++        if (!cp.finish()) { drop.on = false; return false; }   // a card that may still write: the chunks stay taken until this process ends
++        if (!ok) return false;
++        Guard g(*this);
++        if (!g.ok) return false;
++        drop.on = false;
++        Entry & e = entry(id);
++        e.state.store(READY, std::memory_order_release);
++        for (int i = 0; i < MAX_ENTRY; ++i) if (i != id && entry(i).state == READY && !pinned(entry(i)) && superseded(entry(i), tokens, n)) entry(i).state = FREE;
++        origin.entry = id; origin.gen = gen; origin.n = n;
++        return true;
++    } catch (...) { return false; }
++
++    Stats stats() override {
++        Stats r;
++        r.budget = bytes_;
++        Guard g(*this);
++        if (!g.ok) return r;
++        reap();
++        std::vector<uint8_t> used(chunks_);
++        size_t c = 0;
++        for (int i = 0; i < MAX_ENTRY; ++i) {
++            if (entry(i).state == READY) ++r.entries;
++            if (entry(i).state != FREE) c += mark(entry(i), used);
++        }
++        r.bytes = c * CHUNK;
++        return r;
++    }
++
++private:
++    // ---- the lock: only for table work. No answer within 2 s (a stopped process): the caller goes on without the store.
++    struct Guard {
++        Impl & a; bool ok = false;
++        explicit Guard(Impl & x) : a(x) {
++            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
++            if (!a.mu_.try_lock_until(end)) return;
++            for (int i = 0; !try_lock(a.fd_, LK_TABLE); ++i) {
++                if ((errno != EAGAIN && errno != EACCES && errno != EINTR) || std::chrono::steady_clock::now() > end) { a.mu_.unlock(); return; }
++                if (i < 50) std::this_thread::yield(); else std::this_thread::sleep_for(std::chrono::microseconds(50));
++            }
++            ok = true;
++            std::atomic_thread_fence(std::memory_order_acquire);
++            std::vector<Late> l;
++            { std::lock_guard<std::mutex> lk(a.late_mu_); l.swap(a.late_); }
++            for (auto & x2 : l) {
++                if (x2.pin) a.unpin(x2.entry, x2.gen);
++                else if (a.entry(x2.entry).state == WRITING && a.entry(x2.entry).gen == x2.gen) a.entry(x2.entry).state = FREE;
++            }
++        }
++        ~Guard() { if (ok) { std::atomic_thread_fence(std::memory_order_release); unlock(a.fd_, LK_TABLE); a.mu_.unlock(); } }
++        Guard(const Guard &) = delete;
++    };
++    struct Late { int entry; uint64_t gen; bool pin; };   // what a failed lock left undone; the next Guard does it
++    void later(int entry, uint64_t gen, bool pin) { std::lock_guard<std::mutex> lk(late_mu_); late_.push_back({entry, gen, pin}); }
++
++    // ---- tables (under the lock)
++    Header & head() { return *(Header *) base_; }
++    Entry & entry(int i) { return ((Entry *) (base_ + entries_off()))[i]; }
++    uint32_t & link(uint32_t c) { return ((uint32_t *) (base_ + links_off()))[c]; }
++    static bool pinned(const Entry & e) { for (auto & p : e.pins) if (p) return true; return false; }
++    void unpin(int i, uint64_t gen) { Entry & e = entry(i); if (e.state == READY && e.gen == gen && e.pins[slot_]) e.pins[slot_]--; }
++    void forget(int proc) {
++        for (int i = 0; i < MAX_ENTRY; ++i) {
++            Entry & e = entry(i);
++            if (e.state == WRITING && e.owner == proc) e.state = FREE;
++            else if (e.state == READY && e.pins[proc]) e.pins[proc] = 0;
++        }
++    }
++    void reap() {                     // pins and half-written entries of dead processes
++        uint32_t has = 0;
++        for (int i = 0; i < MAX_ENTRY; ++i) {
++            const Entry & e = entry(i);
++            if (e.state == WRITING && e.owner >= 0 && e.owner < MAX_PROC) has |= 1u << e.owner;
++            if (e.state == READY) for (int p = 0; p < MAX_PROC; ++p) if (e.pins[p]) has |= 1u << p;
++        }
++        for (int p = 0; p < MAX_PROC; ++p) if (p != slot_ && (has >> p & 1) && !held_by_other(fd_, LK_PROC + p)) forget(p);
++    }
++    bool chain(const Blob & b, std::vector<uint32_t> & v) {
++        uint32_t c = b.head;
++        for (uint32_t i = 0; i < b.count; ++i, c = link(c)) { if (c >= chunks_) return false; v.push_back(c); }
++        return true;
++    }
++    size_t mark(const Blob & b, std::vector<uint8_t> & used) {
++        size_t got = 0;
++        uint32_t c = b.head;
++        for (uint32_t i = 0; i < b.count && c < chunks_; ++i, c = link(c)) if (!used[c]) { used[c] = 1; ++got; }
++        return got;
++    }
++    size_t mark(const Entry & e, std::vector<uint8_t> & used) {
++        size_t got = mark(e.whole, used);
++        for (uint32_t i = 0; i < e.nseg && i < MAX_SEG; ++i) got += mark(e.seg[i].b, used);
++        for (uint32_t i = 0; i < e.npt && i < MAX_PT; ++i) got += mark(e.pt[i].b, used);
++        return got;
++    }
++    // how many of the first tokens are the same
++    size_t common(const Entry & e, const std::vector<int32_t> & T) {
++        size_t per_tok = 0, n = 0;
++        for (uint32_t i = 0; i < e.nreg; ++i) per_tok += e.k[i];
++        std::vector<uint32_t> c;
++        for (uint32_t i = 0; i < e.nseg; ++i) {
++            const Seg & g = e.seg[i];
++            c.clear();
++            if (!chain(g.b, c)) return n;
++            size_t off = per_tok * (g.n1 - g.n0), left = std::min<size_t>(g.use, T.size());
++            left = left > g.n0 ? (left - g.n0) * 4 : 0;
++            const uint8_t * t = (const uint8_t *) (T.data() + g.n0);
++            while (left) {            // a token may lie across two chunks
++                const size_t m = std::min(left, CHUNK - off % CHUNK);
++                const uint8_t * q = data_ + c[off / CHUNK] * CHUNK + off % CHUNK;
++                if (memcmp(q, t, m)) { size_t j = 0; while (q[j] == t[j]) ++j; return (size_t) (t + j - (const uint8_t *) T.data()) / 4; }
++                off += m; t += m; left -= m;
++            }
++            n = std::min<size_t>(g.use, T.size());
++            if (n < g.use) break;
++        }
++        return n;
++    }
++    bool superseded(const Entry & e, const std::vector<int32_t> & T, size_t n) {
++        return e.n <= n && (e.n < HASH_N || e.hash == fnv(T.data(), HASH_N)) && common(e, T) >= e.n;
++    }
++
++    bool make(const Config & c, size_t size, size_t data_off, size_t n_chunks, std::string & why) {
++        (void) !ftruncate(fd_, 0);    // nobody else has it: the old pages go first
++        const long long room = mem_available();
++        if (room >= 0 && (long long) size > room) { why = "not enough free RAM for " + std::to_string(size / MB) + " MB"; return false; }
++        if (ftruncate(fd_, (off_t) size)) { why = std::string("cannot size the file: ") + strerror(errno); return false; }
++        // every page now: a tmpfs that is full later kills the process that touches the page (SIGBUS)
++        for (size_t at = 0; at < size; at += PIECE) {
++            int e;
++            while ((e = posix_fallocate(fd_, (off_t) at, (off_t) std::min(PIECE, size - at))) == EINTR) {}
++            if (e) { why = "no room for " + std::to_string(size / MB) + " MB in " + c.path + ": " + strerror(e); return false; }
++        }
++        void * m = mmap(nullptr, sizeof(Header), PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
++        if (m == MAP_FAILED) { why = std::string("cannot map: ") + strerror(errno); return false; }
++        Header & h = *(Header *) m;   // the rest is zero: every entry FREE
++        h.version = VERSION; h.entry_size = sizeof(Entry); h.bytes = size; h.data_off = data_off; h.chunks = n_chunks;
++        h.state_bytes = c.state_bytes; h.ident_len = c.ident.size();
++        memcpy(h.ident, c.ident.data(), c.ident.size());
++        h.magic.store(MAGIC, std::memory_order_release);
++        munmap(m, sizeof(Header));
++        return true;
++    }
++
++    // ---- copies
++    // The file's pages are registered piece by piece on a thread of its own, so neither the start nor a request waits; a piece
++    // that is not registered (yet) goes through the bounce buffers. ROCm maps a shared tmpfs mapping like any host memory
++    // (svm_range or userptr, both by hmm_range_fault), but does not pin it: when Linux swaps or moves such a page, the driver
++    // stops all queues of the process. mlock keeps the pages from being swapped, so without it nothing is registered.
++    // Moving (memory compaction) stays possible: G9_CHAT_SHARE_REGISTER=0 copies through the bounce buffers only.
++    void start_copies() {
++        for (auto & b : bounce_) {
++            if (hipHostMalloc((void **) &b.p, CHUNK) != hipSuccess) { b.p = nullptr; (void) hipGetLastError(); }
++            else if (hipEventCreate(&b.ev) != hipSuccess) { b.ev = nullptr; (void) hipHostFree(b.p); b.p = nullptr; (void) hipGetLastError(); }
++            if (!b.p) { bounce_ok_ = false; break; }
++        }
++        pieces_ = (chunks_ * CHUNK + PIECE - 1) / PIECE;
++        reg_.reset(new std::atomic<uint8_t>[pieces_]);
++        for (size_t p = 0; p < pieces_; ++p) reg_[p] = 0;
++        const char * v = getenv("G9_CHAT_SHARE_REGISTER");
++        if (v && !atoi(v)) return;
++        int dev = 0;
++        (void) hipGetDevice(&dev);
++        reg_thread_ = std::thread([this, dev] {
++            (void) hipSetDevice(dev);
++            for (size_t p = 0; p < pieces_ && !quit_; ++p) {
++                uint8_t * a = data_ + p * PIECE;
++                const size_t n = std::min(PIECE, chunks_ * CHUNK - p * PIECE);
++                const char * what = nullptr;
++                if (mlock(a, n)) what = "mlock (start the container with --ulimit memlock=-1)";
++                else if (hipHostRegister(a, n, hipHostRegisterMapped) != hipSuccess) { what = "hipHostRegister"; (void) hipGetLastError(); (void) munlock(a, n); }
++                if (what) {
++                    fprintf(stderr, "g9 chat share: %s failed after %zu of %zu MB: the rest is copied through a buffer\n", what, p * PIECE / MB, chunks_ * CHUNK / MB);
++                    return;
++                }
++                reg_[p] = 1;
++            }
++        });
++    }
++
++    struct Bounce { uint8_t * p = nullptr; hipEvent_t ev = nullptr; bool busy = false; uint8_t * to = nullptr; size_t n = 0; };
++
++    // Copies of one put or load, in stream order. finish() returns once all of them are done.
++    class Copier {
++    public:
++        Copier(Impl & a, bool out, hipStream_t s, const std::function<bool()> * stop) : a_(a), out_(out), s_(s), stop_(stop && *stop ? stop : nullptr) {}
++        ~Copier() { finish(); }
++        bool add(const std::vector<uint32_t> & c, size_t off, void * dev, size_t bytes, hipStream_t s) {
++            uint8_t * d = (uint8_t *) dev;
++            if (!s) s = s_;
++            if (std::find(streams_.begin(), streams_.end(), s) == streams_.end()) streams_.push_back(s);
++            while (bytes) {
++                if (!pause()) return false;
++                size_t n;
++                uint8_t * p = run(c, off, bytes, n);
++                if (a_.reg_[(size_t) (p - a_.data_) / PIECE]) {
++                    if (hipMemcpyAsync(out_ ? p : d, out_ ? d : p, n, out_ ? hipMemcpyDeviceToHost : hipMemcpyHostToDevice, s) != hipSuccess) return false;
++                } else {
++                    n = std::min(n, CHUNK);
++                    if (!bounce(p, d, n, s)) return false;
++                }
++                d += n; off += n; bytes -= n; flight_ += n;
++            }
++            return true;
++        }
++        bool host(const std::vector<uint32_t> & c, size_t off, const void * src, size_t bytes) {
++            const uint8_t * q = (const uint8_t *) src;
++            while (bytes) {
++                if (stop_ && (*stop_)()) return false;
++                size_t n;
++                uint8_t * p = run(c, off, bytes, n);
++                memcpy(p, q, n);
++                q += n; off += n; bytes -= n;
++            }
++            return true;
++        }
++        bool finish() {
++            const bool ok = settle();
++            if (lk_.owns_lock()) lk_.unlock();
++            return ok && !bad_;
++        }
++    private:
++        // the longest stretch at off that is contiguous and within one registered piece
++        uint8_t * run(const std::vector<uint32_t> & c, size_t off, size_t bytes, size_t & n) {
++            size_t i = off / CHUNK;
++            uint8_t * p = a_.data_ + c[i] * CHUNK + off % CHUNK;
++            n = CHUNK - off % CHUNK;
++            for (; n < bytes && i + 1 < c.size() && c[i + 1] == c[i] + 1 && c[i + 1] % (PIECE / CHUNK); ++i) n += CHUNK;
++            n = std::min(n, bytes);
++            return p;
++        }
++        bool pause() {
++            if (flight_ >= FLIGHT && !settle()) return false;
++            return !(stop_ && (*stop_)());
++        }
++        bool settle() {
++            bool ok = true;
++            for (auto & s : streams_) if (hipStreamSynchronize(s) != hipSuccess) ok = false;
++            if (lk_.owns_lock()) for (auto & b : a_.bounce_) land(b, ok);
++            flight_ = 0;
++            bad_ |= !ok;
++            return ok;
++        }
++        void land(Bounce & b, bool ok) { if (b.busy && b.to && ok) memcpy(b.to, b.p, b.n); b.busy = false; }
++        bool bounce(uint8_t * p, uint8_t * d, size_t n, hipStream_t s) {
++            if (!a_.bounce_ok_) return false;
++            if (!lk_.owns_lock()) lk_ = std::unique_lock<std::mutex>(a_.bounce_mu_);
++            Bounce & b = a_.bounce_[next_++ % N_BOUNCE];
++            if (b.busy) {
++                if (hipEventSynchronize(b.ev) != hipSuccess) return false;
++                land(b, true);
++            }
++            if (!out_) memcpy(b.p, p, n);
++            b.busy = true; b.to = out_ ? p : nullptr; b.n = n;
++            if (hipMemcpyAsync(out_ ? b.p : d, out_ ? d : b.p, n, out_ ? hipMemcpyDeviceToHost : hipMemcpyHostToDevice, s) != hipSuccess ||
++                hipEventRecord(b.ev, s) != hipSuccess) { b.to = nullptr; return false; }
++            return true;
++        }
++        Impl & a_;
++        bool out_, bad_ = false;
++        hipStream_t s_;
++        const std::function<bool()> * stop_;
++        std::vector<hipStream_t> streams_;
++        std::unique_lock<std::mutex> lk_;   // the bounce buffers, once this copy needs them
++        size_t next_ = 0, flight_ = 0;
++    };
++
++    static constexpr int N_BOUNCE = 4;
++    int fd_ = -1, slot_ = -1;
++    uint8_t * base_ = nullptr, * data_ = nullptr;
++    size_t bytes_ = 0, chunks_ = 0, per_ = 0, pieces_ = 0;
++    std::timed_mutex mu_;             // the file lock is one for the whole process
++    std::mutex late_mu_, bounce_mu_;
++    std::vector<Late> late_;
++    std::vector<Seg> segs_;           // put's scratch, under the lock
++    Bounce bounce_[N_BOUNCE];
++    bool bounce_ok_ = true;
++    std::unique_ptr<std::atomic<uint8_t>[]> reg_;
++    std::atomic<bool> quit_{false};
++    std::thread reg_thread_;
++};
++
++} // namespace
++
++std::unique_ptr<SharedArchive> SharedArchive::open(const Config & c, std::string & why) {
++    try {
++        std::unique_ptr<Impl> a(new Impl());
++        if (a->init(c, why)) return a;
++    } catch (const std::exception & e) { why = e.what(); }
++    return nullptr;
++}
++
++} // namespace g9
+diff --git a/src/core/shared_archive.h b/src/core/shared_archive.h
+new file mode 100644
+index 0000000..9c9b65f
+--- /dev/null
++++ b/src/core/shared_archive.h
+@@ -0,0 +1,47 @@
++// Shared chat memory (G9_CHAT_SHARE, off by default): conversations kept in one tmpfs file that several g9-server
++// processes on one host map, so a chat that moves to another card restores there what the first card has read.
++// ConvArchive (ckpt.h) is the same idea inside one process, for conversations a slot lets go.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <string>
++#include <vector>
++#include "ckpt.h"
++
++namespace g9 {
++
++class SharedArchive {
++public:
++    struct Config {
++        std::string path;      // the tmpfs file, the same one in every process; made by the first
++        size_t budget = 0;     // bytes of the whole file, every process's together
++        size_t state_bytes = 0; // CheckpointStore::bytes_per_checkpoint()
++        std::string ident;     // everything the bytes depend on: model and MTP files, KV type, context, layout, build. Another ident: not shared
++    };
++    // Null when the file cannot be used (why: one line for the log). The server then runs as without it.
++    static std::unique_ptr<SharedArchive> open(const Config & c, std::string & why);
++    virtual ~SharedArchive() = default;
++
++    // An entry held for reading: it is neither evicted nor changed until release (or until its process dies).
++    struct Ref { int entry = -1; uint64_t gen = 0; int point = -1; size_t n = 0; };
++    // The longest point n <= max_n whose tokens are a prefix of T, compared token by token (0: none, nothing held).
++    virtual size_t find(const std::vector<int32_t> & T, size_t max_n, Ref & ref) = 0;
++    // The point's state into `state`, rows [0, n) into `rows` (seq regions for n). False: the slot must be treated as cleared.
++    virtual bool load(const Ref & ref, const std::vector<StateRegion> & rows, const std::vector<StateRegion> & state, hipStream_t s) = 0;
++    virtual void release(Ref & ref) = 0;
++
++    // The slot's rows [0, n) are bit for bit those of this entry: put then copies only the rows past n.
++    struct Origin { int entry = -1; uint64_t gen = 0; size_t n = 0; };
++    using Point = ConvArchive::Point;
++    // Keep tokens[0, n) (n = the longest point) with rows [0, n) and the points' states (src null: `live`). `stop` is asked
++    // between copies: true gives up, and nothing half-written is ever visible. True when kept; `origin` then names the entry.
++    virtual bool put(const std::vector<int32_t> & tokens, const std::vector<StateRegion> & rows, const std::vector<Point> & pts,
++                     const std::vector<StateRegion> & live, hipStream_t s, Origin & origin, const std::function<bool()> & stop) = 0;
++
++    struct Stats { size_t entries = 0, bytes = 0, budget = 0; };
++    virtual Stats stats() = 0;
++};
++
++} // namespace g9
+diff --git a/tools/g9-server.cpp b/tools/g9-server.cpp
+index afde93d..2996f4f 100644
+--- a/tools/g9-server.cpp
++++ b/tools/g9-server.cpp
+@@ -43,7 +43,9 @@
+ #include "flint_spec.h"
+ #include "text.h"
+ #include "ckpt.h"
++#include "shared_archive.h"
+ #include "img_ident.h"
++#include "hash/hash.h"
+ #include "vision.h"
+ #include "g9-stream.h"
+ #include "g9-rag.h"   // --embed / --rerank (embeddings and reranking, off by default)
+@@ -77,6 +79,7 @@
+ #include <cstdlib>
+ #include <atomic>
+ #include <sys/stat.h>
++#include <unistd.h>
+ #include <condition_variable>
+ #include <deque>
+ #include <thread>
+@@ -389,6 +392,44 @@ static size_t vision_reserve_extra() {
+     return e ? (size_t) std::max(0, atoi(e)) * ((size_t) 1 << 20) : ((size_t) 512 << 20);
+ }
+ static int chat_resume_min = 512;
++// G9_CHAT_SHARE=FILE (default off), G9_CHAT_SHARE_MB (default 16384, the whole file): conversations in one shared memory file
++// for several servers on this host, a process a card (SharedArchive). A slot stores its conversation once its reply is sent
++// and nothing waits; a chat that comes to another card is restored there instead of read again.
++static std::string chat_share;
++static size_t chat_share_mb = 16384;
++// A file's part of the share's ident: size, time and a hash of its head and of samples through it (not of all its GBs)
++static std::string share_file_ident(const std::string & path) {
++    struct stat st{};
++    FILE * f = path.empty() || stat(path.c_str(), &st) != 0 ? nullptr : fopen(path.c_str(), "rb");
++    if (!f) return path + ":none";
++    uint64_t h = 1469598103934665603ull;
++    std::vector<unsigned char> b((size_t) 1 << 20);
++    auto add = [&](off_t at, size_t n) {
++        if (fseeko(f, at, SEEK_SET) != 0) return;
++        n = fread(b.data(), 1, n, f);
++        for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
++    };
++    add(0, b.size());
++    for (int i = 1; i <= 64; ++i) add((off_t) (st.st_size / 65 * i), 4096);
++    fclose(f);
++    char o[96];
++    snprintf(o, sizeof o, ":%lld:%lld.%09ld:%016llx", (long long) st.st_size, (long long) st.st_mtim.tv_sec, (long) st.st_mtim.tv_nsec, (unsigned long long) h);
++    return path.substr(path.find_last_of('/') + 1) + o;
++}
++// Every G9_ setting but those that cannot change a stored byte: one too many only means not shared, one too few wrong replies
++static std::string share_env_ident() {
++    std::vector<std::string> v;
++    for (char ** e = environ; e && *e; ++e) {
++        const std::string x = *e, k = x.substr(0, x.find('='));
++        if (k.rfind("G9_", 0) != 0 || k.rfind("G9_CHAT_", 0) == 0 || k == "G9_SPEC_TRACE" || k == "G9_SLOW_MS" || k == "G9_CKPT_HOST_MB" ||
++            (k.size() > 4 && k.compare(k.size() - 4, 4, "_LOG") == 0)) continue;
++        v.push_back(x);
++    }
++    std::sort(v.begin(), v.end());
++    std::string o;
++    for (auto & x : v) o += x + "\n";
++    return o;
++}
+ 
+ // Live per-slot telemetry for GET /slots (llama-server compatible, lock-free and per-Engine so --cards does not collide).
+ struct LiveSlot {
+@@ -497,6 +538,7 @@ public:
+                 }
+             } else fprintf(stderr, "g9-server: chat resume off: host KV or a split (the KV rows are not one card's)\n");
+         }
++        if (!chat_share.empty()) open_share(mtp_file, kv_type, dev, replicas);
+         warmup();
+         for (int h : {0, 1}) { pl_ms_[h].assign(n_slots + 1, 0); pl_n_[h].assign(n_slots + 1, 0); }
+         if (mtp_d_ > 0) for (auto & S : S_) S.hb.alloc((size_t) HBC * m_->h_width() * 4);
+@@ -653,6 +695,9 @@ private:
+         bool in_model = false;                    // ph points into the model's h_n rows (until another call)
+         double mt_ms[2] = {0, 0}, mt_tok[2] = {0, 0}; int mt_n[2] = {0, 0};   // MTP cycles (alone, beside the reader): running mean time and tokens, cycles timed
+         size_t mtp_n = 0;                         // leading tokens of cur whose MTP state (MTP KV, pending h) is current
++        SharedArchive::Origin org;                // chat share: rows [0, org.n) are bit for bit that entry's (none: n 0)
++        bool share_due = false;                   // chat share: its reply is sent, its conversation not stored yet
++        size_t sys_n = 0, tool_n = 0;             // where its last prompt's own checkpoints are (GenReq::sys_end, tool_prefix)
+         size_t prompt_n = 0;                      // the length of the prompt the slot read last (cur past it: its reply)
+         bool done = false;
+         int32_t y = -1;                           // the last token emitted, not yet fed
+@@ -769,6 +814,7 @@ private:
+             live_[s].n_prompt_cache.store(S.scope ? 0 : (int) S.cur.size(), std::memory_order_relaxed);
+             live_[s].processing.store(false, std::memory_order_release);
+         }
++        S.share_due = shared_ && !S.scope && !j.r.scope && !S.aside && j.r.imgs.empty() && j.err.empty() && !S.dirty;
+         S.job.reset();
+         S.smp.reset();
+         S.used = ++tick_;
+@@ -829,6 +875,8 @@ private:
+         out.n_prompt = N;
+         gone_check(s);   // before anything of the slot changes
+         S.kept = 0;
++        const bool unshared = S.share_due;   // its last conversation is not stored yet: this request came first
++        S.share_due = false;
+         S.max_new = j.gen0 + std::min(j.r.max_tokens - j.gen0, room_left(n_ctx_, N));
+         if (j.gen0) out.n_prompt = j.n_prompt0;
+         else if (j.r.think_room && j.r.think_end >= 0 && j.r.logprobs < 0) {
+@@ -861,7 +909,7 @@ private:
+             fprintf(stderr, "g9-server: slot %d: reuse: prompt %d, slot holds %zu (last prompt %zu), same for %zu\n", s, N, S.cur.size(), S.prompt_n, L);
+             dump("slot", S.cur); dump("new ", T);
+         }
+-        if (sched_ && S.bl_ok && !S.pt.empty() && m.n_past() == (int) S.cur.size() && ((L == S.cur.size() && L < (size_t) N) || (arch_ && !S.scope))) {
++        if (sched_ && S.bl_ok && !S.pt.empty() && m.n_past() == (int) S.cur.size() && ((L == S.cur.size() && L < (size_t) N) || ((arch_ || shared_) && !S.scope))) {
+             feed_pairs(s, 1, &m);   // the MTP head catches up with the reply; the h of the last token fed waits in hpend
+             G9_CK(hipMemcpyAsync(m.hpend(), S.ph, (size_t) m.h_width() * 4, hipMemcpyDeviceToDevice, st));
+             S.mtp_n = S.cur.size();
+@@ -869,7 +917,7 @@ private:
+         S.bl_ok = false; S.in_model = false; S.pt.clear();
+         // chat resume: the request leaves the slot's conversation, whose rows past L are about to be rewritten
+         std::unique_lock<std::mutex> al(arch_mu_, std::defer_lock);   // the reader and the decoding side share the archive
+-        if (arch_ && (!S.scope || !j.r.scope)) al.lock();
++        if ((arch_ || shared_) && (!S.scope || !j.r.scope)) al.lock();
+         // G9_ARCH_TAIL=0 (default 1 = skip): a prompt that keeps all of the slot's last prompt and leaves it only in the
+         // reply the slot wrote (an agent's next turn whose history re-tokenizes the reply differently) does not archive the
+         // conversation: what it would keep past this prompt is that one reply, which the client has just replaced, and the
+@@ -877,7 +925,9 @@ private:
+         // on this slot still archives this one, as before.
+         static const bool arch_tail = !getenv("G9_ARCH_TAIL") || atoi(getenv("G9_ARCH_TAIL")) != 0;
+         const bool tail_only = arch_tail && S.scope == j.r.scope && S.prompt_n > 0 && L + 1 >= S.prompt_n && L < S.cur.size();
+-        if (arch_ && !S.scope && L < S.cur.size() && !tail_only) archive(s, S, L, m);
++        // a busy card is when chats move: the one this request pushes out is stored now, in place of chat resume's own copy
++        if (unshared && own_m && !S.scope && L < S.cur.size() && !tail_only) share_put(s, S, [] { return false; });
++        if (arch_ && !S.scope && L < S.cur.size() && !tail_only && !share_has(S)) archive(s, S, L, m);
+         g9cache::assign(S, j.r.scope);   // another session's: all of it goes. A request that left before this changed nothing
+         // restore a checkpoint when the state went past the shared prefix, covers all of T, is stale after an error, or
+         // (MTP) the slot decoded plainly past mtp_n: its MTP KV has no rows for those tokens, so prefill them again
+@@ -888,30 +938,41 @@ private:
+         std::vector<int32_t> pre;
+         if (rewind) pre.assign(T.begin(), T.begin() + std::min<size_t>(mtp_stale ? std::min(L, S.mtp_n) : L, N - 1));
+         // chat resume: a kept conversation that covers more of T than this slot can give
+-        bool resumed = false;
+-        if (arch_ && !S.scope && j.r.imgs.empty()) {
++        bool resumed = false, lost = false;
++        auto resume = [&](size_t ak) {   // rows [0, ak) and the state after them have just been copied in
++            m.set_n_past((int) ak);
++            m.restore_checkpoint_prefix(T.data(), (int) ak);
++            m.seq_restored((int) ak);   // text rows: position offset 0, also in the pool positions of a slot that read an image
++            S.ck->clear();   // the slot's checkpoints were taken over the rows just replaced
++            m.prepare_checkpoint();
++            S.ck->save(std::vector<int32_t>(T.begin(), T.begin() + ak), st);
++            S.cur.assign(T.begin(), T.begin() + ak);
++            S.mtp_n = mtp_d_ > 0 ? ak : 0;
++            L = ak;
++            resumed = true;
++        };
++        if (shared_ && !S.scope && j.r.imgs.empty()) {   // first: only when it beats the slot and the archive
++            ConvArchive::Ref ar;
++            const size_t have = std::max(rewind ? S.ck->longest(pre) : L, arch_ ? arch_->find(T, (size_t) N - 1, ar) : 0);
++            const size_t ak = share_restore(s, S, T, have, m, lost);
++            if (ak) resume(ak);
++        }
++        if (arch_ && !resumed && !lost && !S.scope && j.r.imgs.empty()) {
+             ConvArchive::Ref ref;
+             const size_t ak = arch_->find(T, (size_t) N - 1, ref);
+             std::vector<StateRegion> rows;
+             if (ak > (rewind ? S.ck->longest(pre) : L) && !(rows = m.seq_regions((int) ak)).empty()) {
+                 const auto ta = clk::now();
++                S.org = {};   // the rows are the archive's from here on
+                 arch_->load(ref, rows, m.state_regions(), st);
+-                m.set_n_past((int) ak);
+-                m.restore_checkpoint_prefix(T.data(), (int) ak);
+-                m.seq_restored((int) ak);   // text rows: position offset 0, also in the pool positions of a slot that read an image
+-                S.ck->clear();   // the slot's checkpoints were taken over the rows just replaced
+-                m.prepare_checkpoint();
+-                S.ck->save(std::vector<int32_t>(T.begin(), T.begin() + ak), st);
+-                S.cur.assign(T.begin(), T.begin() + ak);
+-                S.mtp_n = mtp_d_ > 0 ? ak : 0;
+-                L = ak;
+-                resumed = true;
++                resume(ak);
+                 fprintf(stderr, "g9-server: slot %d: chat resume: %zu tokens restored from host RAM in %.1f ms\n",
+                         s, ak, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+             }
+         }
+         if (al.owns_lock()) al.unlock();
+-        if (!resumed && rewind) {
++        if (!resumed && (rewind || lost)) {
++            if (lost) pre.clear();   // a restore failed half-way: from a cleared state
+             const size_t rr = S.ck->restore_longest(pre, st);
+             if (rr == 0) m.reset();
+             m.set_n_past((int) rr);
+@@ -924,6 +985,7 @@ private:
+         }
+         out.n_reused = j.gen0 ? j.n_reused0 : (int) L;
+         if (S.scope || ckpt_drop_past()) S.ck->drop_after(L);   // after archive() took what chat resume keeps of them
++        S.org.n = std::min(S.org.n, L);   // every row from L on is written again: by this read, then by the reply
+         S.dirty = true;   // until the prompt is read
+         auto & ls = live_[s];
+         ls.id_task.store(g_live_seq_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+@@ -1010,6 +1072,7 @@ private:
+         if (S.sfx.indexed) S.sfx.reset();
+         if (S.alt_sfx.indexed) S.alt_sfx.reset();
+         S.prompt_n = T.size();
++        S.sys_n = (size_t) std::max(0, j.r.sys_end); S.tool_n = (size_t) std::max(0, j.r.tool_prefix);
+         S.mtp_n = mtp_d_ > 0 ? T.size() : 0;
+         S.dirty = false;
+         const float * row = m.logits_n(nl - 1);
+@@ -1089,6 +1152,142 @@ private:
+                 std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_->entries(), arch_->bytes_used() / 1048576.0);
+     }
+ 
++    // ---- chat share (G9_CHAT_SHARE)
++    void open_share(const std::string & mtp_file, int kv_type, int dev, int replicas) {
++        auto off = [](const std::string & why) { fprintf(stderr, "g9-server: chat share off: %s\n", why.c_str()); };
++        Qwen35 & m = *m_;
++        m.use_slot(0);
++        const auto r1 = m.seq_regions(std::min(256, n_ctx_));
++        bool one = !r1.empty() && !m.kv_host() && !m.split() && !m.tsplit() && !m.rsplit();
++        for (auto & r : m.state_regions()) one = one && !r.s;
++        if (!one) return off("host KV or a split (the KV rows are not one card's)");
++        if (replicas > 1) return off("--cards of two or more: run a server a card");
++        if (!ckpt_drop_past()) return off("G9_CKPT_DROP_PAST=0 keeps checkpoints whose rows are gone");
++        SharedArchive::Config c;
++        c.path = chat_share;
++        c.budget = chat_share_mb << 20;
++        c.state_bytes = S_[0].ck->bytes_per_checkpoint();
++        std::string id;
++        auto num = [&](const char * k, size_t v) { id += std::string(k) + "=" + std::to_string(v) + "\n"; };
++        const std::string first = "-00001-of-";
++        for (int i = 1; i <= f_.n_files(); ++i) {   // a split model: each of its files
++            std::string p = f_.path();
++            if (const size_t at = p.rfind(first); i > 1 && at != std::string::npos) { char b[16]; snprintf(b, sizeof b, "-%05d-of-", i); p.replace(at, first.size(), b); }
++            id += "model " + share_file_ident(p) + "\n";
++        }
++        num("missing", (size_t) f_.n_missing());
++        if (const char * p = getenv("G9_PLE"); p && *p) id += "table " + share_file_ident(p) + "\n";
++        if (const char * p = getenv("G9_ADAPTER"); p && *p) id += "adapter " + share_file_ident(p) + "\n";
++        for (auto & a : adapter_specs) id += "lora " + share_file_ident(a.path) + " " + std::to_string(a.scale) + "\n";
++        id += "mtp " + (mtp_d_ > 0 ? share_file_ident(mtp_file) : std::string("off")) + "\n";
++        id += "dflash " + (dflash_path.empty() ? std::string("off") : share_file_ident(dflash_path)) + "\n";
++        num("mtp_d", (size_t) mtp_d_); num("kv", (size_t) kv_type); num("ctx", (size_t) n_ctx_); num("slots", S_.size());
++        num("chunk", (size_t) std::max(0, m.pchunk()));   // the fit may halve it on a fuller card: other chunks, other last bits
++        for (auto & r : r1) num("row", r.bytes);
++        for (auto & r : m.state_regions()) num("state", r.bytes);
++        hipDeviceProp_t dp{};
++        if (hipGetDeviceProperties(&dp, dev) == hipSuccess) id += std::string("card ") + dp.name + " " + dp.gcnArchName + "\n";
++        id += "exe " + share_file_ident("/proc/self/exe") + "\n";   // the kernels are inside it
++        for (const char * k : {"RUBY_VERSION", "RUBY_COMMIT"}) id += std::string(k) + "=" + (getenv(k) ? getenv(k) : "") + "\n";
++        id += share_env_ident();
++        if (getenv("G9_CHAT_SHARE_LOG")) fprintf(stderr, "g9-server: chat share: ident of\n%s", id.c_str());
++        c.ident = hash_sha256_hex(id.data(), id.size());   // the text itself may be longer than the file has room for
++        std::string why;
++        shared_ = SharedArchive::open(c, why);
++        if (!shared_) return off(why + " (ident " + c.ident.substr(0, 16) + ")");
++        const auto t = shared_->stats();
++        fprintf(stderr, "g9-server: chat share: %s, %.0f MB for every server on it (%.0f MB state a checkpoint); %zu kept, %.0f MB; ident %.16s (servers share only when it is the same)\n",
++                chat_share.c_str(), t.budget / 1048576.0, c.state_bytes / 1048576.0, t.entries, t.bytes / 1048576.0, c.ident.c_str());
++    }
++    // the slot's whole conversation is in the share already: chat resume need not keep it a second time
++    bool share_has(const Slot & S) {
++        if (!shared_ || S.cur.empty()) return false;
++        SharedArchive::Ref ref;
++        const size_t n = shared_->find(S.cur, S.cur.size(), ref);
++        if (n) shared_->release(ref);
++        return n == S.cur.size();
++    }
++    // a shared conversation that covers enough more of T than `have` tokens: its rows and state are copied into slot s (S.org names
++    // it) and its length returned. 0: none; `lost`: a copy failed, the slot holds nothing.
++    size_t share_restore(int s, Slot & S, const std::vector<int32_t> & T, size_t have, Qwen35 & m, bool & lost) {
++        struct Hold { SharedArchive & a; SharedArchive::Ref r; bool on = false; ~Hold() { if (on) a.release(r); } } h{*shared_, {}};
++        const size_t n = shared_->find(T, T.size() - 1, h.r);
++        h.on = n > 0;
++        // the copy brings every row back: for a few tokens more than the slot has, reading those is faster
++        if (n < have + 64 + n / 128) return 0;
++        const auto rows = m.seq_regions((int) n);
++        if (rows.empty()) return 0;
++        const auto ta = clk::now();
++        // the slot's own rows go: whatever happens from here on, nothing may be reused of them
++        S.org = {}; S.cur.clear(); S.ck->clear(); S.mtp_n = 0; S.dirty = true;
++        if (!shared_->load(h.r, rows, m.state_regions(), m.stream())) {
++            lost = true;
++            fprintf(stderr, "g9-server: slot %d: chat share: %zu tokens could not be restored: the prompt is read\n", s, n);
++            return 0;
++        }
++        S.org.entry = h.r.entry; S.org.gen = h.r.gen; S.org.n = n;
++        fprintf(stderr, "g9-server: slot %d: chat share: %zu tokens restored from shared memory in %.1f ms\n",
++                s, n, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
++        return n;
++    }
++    bool share_stop() { std::lock_guard<std::mutex> lk(qm_); return stop_ || !q_.empty(); }
++    // from the loop, before it waits: only with every slot idle, so no reply and no read ever waits for a copy
++    void share_idle() {
++        if (!shared_) return;
++        for (auto & S : S_) if (S.job) return;
++        for (int s = 0; s < (int) S_.size(); ++s) {
++            Slot & S = S_[s];
++            if (!S.share_due) continue;
++            if (share_stop()) return;
++            S.share_due = false;
++            try { share_put(s, S, [this] { return share_stop(); }); }
++            catch (const std::exception & e) {
++                fprintf(stderr, "g9-server: slot %d: chat share: not stored: %s\n", s, e.what());
++                S.org = {}; S.cur.clear(); S.mtp_n = 0; S.bl_ok = S.in_model = false; S.pt.clear();   // as fail(): the state may not hold cur
++            }
++        }
++    }
++    // Stored: the end of the system prompt and tools when that has a checkpoint (new chats with the same opening), the last
++    // prompt's end (a client that sends the reply back changed) and the reply's end (one that sends it back as it was).
++    void share_put(int s, Slot & S, const std::function<bool()> & stop) {
++        Qwen35 & m = *m_;
++        m.use_slot(s);
++        if (S.dirty || S.cur.size() < (size_t) chat_resume_min || m.n_past() != (int) S.cur.size() ||
++            std::any_of(S.cur.begin(), S.cur.end(), [](int32_t t) { return t < 0; })) return;
++        const auto ta = clk::now();
++        if (sched_ && S.bl_ok && !S.pt.empty()) {   // the MTP head's rows up to the reply's end, as read() does for a next turn
++            feed_pairs(s, 1);
++            if (S.ph != m.hpend()) G9_CK(hipMemcpyAsync(m.hpend(), S.ph, (size_t) m.h_width() * 4, hipMemcpyDeviceToDevice, m.stream()));
++            S.mtp_n = S.cur.size();
++        }
++        const bool live = mtp_d_ <= 0 || S.mtp_n == S.cur.size();   // as archive()
++        const size_t lim = mtp_d_ > 0 ? std::min(S.cur.size(), S.mtp_n) : S.cur.size();
++        std::vector<ConvArchive::Point> all, pts;
++        S.ck->each_prefix_of(S.cur, 0, lim, [&](size_t k, const void * p, bool host) { all.push_back({k, p, host}); });
++        std::sort(all.begin(), all.end(), [](const auto & a, const auto & b) { return a.n < b.n; });
++        for (size_t i = 0; i < all.size(); ++i)
++            if (i + 1 == all.size() || all[i].n == S.sys_n || all[i].n == S.tool_n) pts.push_back(all[i]);
++        if (live && lim == S.cur.size() && (pts.empty() || pts.back().n < lim)) {
++            m.prepare_checkpoint();
++            pts.push_back({lim, nullptr, false});
++        }
++        if (pts.empty() || pts.back().n < (size_t) chat_resume_min) return;
++        const size_t n = pts.back().n, from = S.org.n;
++        const auto rows = m.seq_regions((int) n);
++        if (rows.empty()) return;
++        const bool ok = shared_->put(S.cur, rows, pts, m.state_regions(), m.stream(), S.org, stop);
++        const double ms = std::chrono::duration<double, std::milli>(clk::now() - ta).count();
++        if (!ok) {
++            S.share_due = share_stop();   // a request came first: again when idle, unless that request takes this slot
++            fprintf(stderr, "g9-server: slot %d: chat share: %zu tokens not stored after %.1f ms (%s)\n", s, n, ms, S.share_due ? "a request is waiting" : "no room");
++            return;
++        }
++        S.org.n = std::min(S.org.n, n);
++        const auto t = shared_->stats();
++        fprintf(stderr, "g9-server: slot %d: chat share: stored %zu tokens (%zu before, %zu checkpoint%s) in %.1f ms; %zu kept, %.0f MB\n",
++                s, n, from, pts.size(), pts.size() == 1 ? "" : "s", ms, t.entries, t.bytes / 1048576.0);
++    }
++
+     // the long lookup of slot S's tokens then y (nh of them), in those tokens or in the request's numbered lines without
+     // their numbers (Job::alt, lookup_strip): Qwen4's follows its copies (LookupTrail), a dense model's takes the longest match
+     int lk_find(Slot & S, int nh, int32_t * out, int nmax, int & c, SuffixIndex::Match * meta = nullptr) const {
+@@ -2253,6 +2452,7 @@ private:
+ 
+     void loop() {
+         for (;;) {
++            share_idle();
+             {
+                 std::unique_lock<std::mutex> lk(qm_);
+                 auto busy = [&] { for (auto & S : S_) if (S.job) return true; return false; };
+@@ -2310,6 +2510,7 @@ private:
+     std::unique_ptr<Qwen35> m_;
+     std::vector<Slot> S_;
+     std::unique_ptr<ConvArchive> arch_;   // chat resume (G9_CHAT_RESUME_MB), else none
++    std::unique_ptr<SharedArchive> shared_;   // chat share (G9_CHAT_SHARE), else none
+     int mtp_d_, n_ctx_, bmax_;
+     uint64_t tick_ = 0;
+     // ---- scheduler
+@@ -3563,6 +3764,8 @@ static int run(int argc, char ** argv) {
+     if (const char * e = getenv("G9_EDIT_CHECKPOINT")) edit_checkpoint = atoi(e) != 0;   // --edit-checkpoint also turns it on
+     if (const char * e = getenv("G9_SYS_CHECKPOINT")) sys_checkpoint = atoi(e) != 0;     // --sys-checkpoint also turns it on
+     if (const char * e = getenv("G9_CHAT_RESUME_MB")) chat_resume_mb = (size_t) std::max(0, atoi(e));   // --chat-resume MB
++    if (const char * e = getenv("G9_CHAT_SHARE")) chat_share = e;
++    if (const char * e = getenv("G9_CHAT_SHARE_MB")) chat_share_mb = (size_t) std::max(0, atoi(e));
+     if (const char * e = getenv("G9_CHAT_RESUME_MIN")) chat_resume_min = std::max(1, atoi(e));
+     if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-') return g9rag::rag_main(argc, argv);   // no chat model: --embed / --rerank only
+     if (argc < 2) {
+@@ -3723,6 +3926,7 @@ static int run(int argc, char ** argv) {
+             kv_type = 0;
+             if (chat_resume_mb > 0) { fprintf(stderr, "g9-server: %s: --chat-resume is not used\n", nm); chat_resume_mb = 0; }
+         }
++        if (!chat_share.empty() && (arch != Arch::QWEN35 || cascade)) { fprintf(stderr, "g9-server: chat share off: Qwen models only\n"); chat_share.clear(); }
+         if (arch == Arch::QWEN35) kv_type = qwen_kv_type(kv_type);
+         if (!adapter_specs.empty()) {
+             if (arch != Arch::QWEN35) throw std::runtime_error("lora: Qwen models only");
+@@ -3742,7 +3946,7 @@ static int run(int argc, char ** argv) {
+             const char * ad = getenv("G9_ADAPTER");
+             const bool many = cards_arg.find(',') != std::string::npos;
+             std::string not_for = !mmproj.empty() ? "--mmproj" : ad && *ad && strcmp(ad, "off") ? "--adapter" : many ? "--cards of two or more" : !dflash_path.empty() ? "--dflash" :
+-                                  edit_checkpoint ? "--edit-checkpoint" : sys_checkpoint ? "--sys-checkpoint" : chat_resume_mb > 0 ? "--chat-resume" : "";
++                                  edit_checkpoint ? "--edit-checkpoint" : sys_checkpoint ? "--sys-checkpoint" : chat_resume_mb > 0 ? "--chat-resume" : !chat_share.empty() ? "G9_CHAT_SHARE" : "";
+             for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT", "G9_KV_HOST"}) if (const char * e = getenv(v); not_for.empty() && e && *e && strcmp(e, "0")) not_for = v;
+             // The plug-in sees the unmodified GGUF. Only the native engine applies the stack.
+             if (not_for.empty() && !adapter_specs.empty()) not_for = "--lora";
+diff --git a/tools/g9-shared-archive-test.cpp b/tools/g9-shared-archive-test.cpp
+new file mode 100644
+index 0000000..8f9a6c6
+--- /dev/null
++++ b/tools/g9-shared-archive-test.cpp
+@@ -0,0 +1,410 @@
++// SharedArchive with several processes and no GPU: the HIP calls below stand in for the runtime. A copy is only done when its
++// stream or event is waited for, so a put or load that returns too early fails here.
++//   g9-shared-archive-test [directory on a tmpfs, default /dev/shm] [seconds of the kill test, default 15]
++#include "shared_archive.h"
++#include <atomic>
++#include <chrono>
++#include <csignal>
++#include <cstdio>
++#include <map>
++#include <mutex>
++#include <random>
++#include <thread>
++#include <sys/prctl.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++// ---- HIP
++static std::mutex hmu;
++struct Copy { void * d; const void * s; size_t n; };
++static std::vector<Copy> queued;
++static std::map<uintptr_t, size_t> host_mem;       // what the "GPU" may reach on the host
++static std::atomic<size_t> registered{0}, direct{0}, bounced{0};
++static std::map<uintptr_t, bool> is_bounce;
++static bool fail_register = false;
++static void run_all() { std::lock_guard<std::mutex> lk(hmu); for (auto & c : queued) memcpy(c.d, c.s, c.n); queued.clear(); }
++static bool reachable(const void * p, size_t n, bool & b) {
++    auto it = host_mem.upper_bound((uintptr_t) p);
++    if (it == host_mem.begin()) return false;
++    --it;
++    b = is_bounce[it->first];
++    return (uintptr_t) p + n <= it->first + it->second;
++}
++extern "C" {
++hipError_t hipMemcpyAsync(void * d, const void * s, size_t n, hipMemcpyKind k, hipStream_t) {
++    std::lock_guard<std::mutex> lk(hmu);
++    bool b = false;
++    if (!reachable(k == hipMemcpyDeviceToHost ? d : s, n, b)) { fprintf(stderr, "FAIL: a copy outside registered memory\n"); _exit(3); }
++    (b ? bounced : direct) += n;
++    queued.push_back({d, s, n});
++    return hipSuccess;
++}
++hipError_t hipStreamSynchronize(hipStream_t) { run_all(); return hipSuccess; }
++hipError_t hipEventCreate(hipEvent_t * e) { *e = (hipEvent_t) 1; return hipSuccess; }
++hipError_t hipEventDestroy(hipEvent_t) { return hipSuccess; }
++hipError_t hipEventRecord(hipEvent_t, hipStream_t) { return hipSuccess; }
++hipError_t hipEventSynchronize(hipEvent_t) { run_all(); return hipSuccess; }
++hipError_t hipHostMalloc(void ** p, size_t n, unsigned) { *p = malloc(n); std::lock_guard<std::mutex> lk(hmu); host_mem[(uintptr_t) *p] = n; is_bounce[(uintptr_t) *p] = true; return hipSuccess; }
++hipError_t hipHostFree(void * p) { { std::lock_guard<std::mutex> lk(hmu); host_mem.erase((uintptr_t) p); is_bounce.erase((uintptr_t) p); } free(p); return hipSuccess; }
++hipError_t hipHostRegister(void * p, size_t n, unsigned) {
++    if (fail_register) return hipErrorInvalidValue;
++    std::lock_guard<std::mutex> lk(hmu);
++    host_mem[(uintptr_t) p] = n; registered += n;
++    return hipSuccess;
++}
++hipError_t hipHostUnregister(void * p) { std::lock_guard<std::mutex> lk(hmu); host_mem.erase((uintptr_t) p); return hipSuccess; }
++hipError_t hipGetDevice(int * d) { *d = 0; return hipSuccess; }
++hipError_t hipSetDevice(int) { return hipSuccess; }
++hipError_t hipGetLastError() { return hipSuccess; }
++const char * hipGetErrorString(hipError_t) { return "stub"; }
++}
++
++using namespace g9;
++#define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); _exit(1); } } while (0)
++
++// ---- a slot of a model with 3 append-only regions (4 KB a token) and one that fills up inside groups of 256 tokens (q4_ipo)
++constexpr size_t K[3] = {2048, 1536, 512}, STATE = 5 << 20, CTX = 40000, GROUP = 256;
++constexpr size_t MB = 1 << 20;
++static uint64_t mix(uint64_t x) { x ^= x >> 31; x *= 0x9E3779B97F4A7C15ull; x ^= x >> 29; x *= 0xBF58476D1CE4E5B9ull; return x ^ x >> 32; }
++struct Slot {
++    std::vector<int32_t> tok;
++    std::vector<uint64_t> r[3], g, st;
++    uint64_t bits = 0;                 // the same tokens read in other chunks: other last bits
++    Slot() { for (int i = 0; i < 3; ++i) r[i].assign(CTX * K[i] / 8, 0); g.assign((CTX / GROUP + 1) * GROUP * 8, 0); st.assign(STATE / 8, 0); }
++    static uint64_t val(uint64_t bits, int reg, size_t row, int32_t t, size_t j) { return mix(bits * 1000003 + reg * 7919 + row * 131071 + (uint64_t) t * 65537 + j); }
++    static size_t gpos(size_t row, size_t j) { return row / GROUP * GROUP * 8 + j * GROUP + row % GROUP; }   // 8 words a row, word-major in its group
++    void row(size_t n, bool check) {
++        for (int i = 0; i < 3; ++i) for (size_t j = 0; j < K[i] / 8; ++j) {
++            uint64_t & x = r[i][n * (K[i] / 8) + j]; const uint64_t v = val(bits, i, n, tok[n], j);
++            if (check) CHECK(x == v); else x = v;
++        }
++        for (size_t j = 0; j < 8; ++j) { uint64_t & x = g[gpos(n, j)]; const uint64_t v = val(bits, 3, n, tok[n], j); if (check) CHECK(x == v); else x = v; }
++    }
++    uint64_t state_seed(size_t n) const { uint64_t h = bits; for (size_t i = 0; i < n; ++i) h = mix(h + tok[i]); return h; }
++    void state(size_t n, bool check) { const uint64_t h = state_seed(n); for (size_t j = 0; j < st.size(); ++j) { if (check) CHECK(st[j] == h + j); else st[j] = h + j; } }
++    void read_to(const std::vector<int32_t> & T, size_t from) { tok = T; for (size_t i = from; i < T.size(); ++i) row(i, false); state(T.size(), false); }
++    void verify(size_t n) { for (size_t i = 0; i < n; ++i) row(i, true); state(n, true); }
++    void wipe() { for (auto & v : r) std::fill(v.begin(), v.end(), 0xEE); std::fill(g.begin(), g.end(), 0xEE); std::fill(st.begin(), st.end(), 0xEE); }
++    std::vector<StateRegion> rows(size_t n) {
++        return {{r[0].data(), n * K[0]}, {g.data(), (n + GROUP - 1) / GROUP * GROUP * 64}, {r[1].data(), n * K[1]}, {r[2].data(), n * K[2]}};
++    }
++    std::vector<StateRegion> live() { return {{st.data(), 1 * MB}, {(uint8_t *) st.data() + MB, STATE - MB}}; }
++};
++static const std::function<bool()> go_on = [] { return false; };
++static bool put(SharedArchive & a, Slot & s, SharedArchive::Origin & o, const std::function<bool()> & stop = go_on) {
++    return a.put(s.tok, s.rows(s.tok.size()), {{s.tok.size(), nullptr, false}}, s.live(), nullptr, o, stop);
++}
++static std::vector<int32_t> chat(int id, size_t n) { std::vector<int32_t> t(n); for (size_t i = 0; i < n; ++i) t[i] = i < 100 ? (int) i : (int) (mix(id * 1000003ull + i) % 100000); return t; }
++
++static std::string path;
++static SharedArchive::Config cfg(size_t mb = 384, const char * ident = "model A") { return {path, mb * MB, STATE, ident}; }
++static std::unique_ptr<SharedArchive> must_open(const SharedArchive::Config & c) {
++    std::string why;
++    auto a = SharedArchive::open(c, why);
++    if (!a) { fprintf(stderr, "FAIL: open: %s\n", why.c_str()); _exit(1); }
++    return a;
++}
++template<class F> static pid_t child(F f) { fflush(stdout); const pid_t p = fork(); if (!p) { prctl(PR_SET_PDEATHSIG, SIGKILL); f(); fflush(stdout); _exit(0); } return p; }
++static void join(pid_t p) { int st = 0; waitpid(p, &st, 0); CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0); }
++struct Gate { int f[2]; Gate() { CHECK(!pipe(f)); } void open() { CHECK(write(f[1], "x", 1) == 1); } void wait() { char c; CHECK(read(f[0], &c, 1) == 1); } };
++
++static void t_race() {
++    std::vector<pid_t> p;
++    for (int i = 0; i < 8; ++i) p.push_back(child([] { auto a = must_open(cfg()); usleep(200000); CHECK(a->stats().entries == 0); }));
++    for (pid_t x : p) join(x);
++    puts("ok  8 processes make the file at once");
++}
++
++static void t_across(bool reg) {
++    unlink(path.c_str());
++    fail_register = !reg;
++    const auto T = chat(1, 3000);
++    join(child([&] { auto a = must_open(cfg()); if (reg) usleep(500000); Slot s; s.read_to(T, 0); SharedArchive::Origin o; CHECK(put(*a, s, o) && o.n == 3000); s.wipe(); }));
++    join(child([&] {
++        auto a = must_open(cfg());
++        if (reg) usleep(500000);
++        auto L = T; L.resize(5000, 7);
++        SharedArchive::Ref r;
++        CHECK(a->find(T, 2999, r) == 0);                     // the only point is at 3000
++        auto X = L; X[2990] ^= 1;
++        CHECK(a->find(X, 5000, r) == 0);                     // one token off: not the same chat
++        CHECK(a->find(L, 5000, r) == 3000);
++        Slot s; s.wipe(); s.tok = T;
++        CHECK(a->load(r, s.rows(3000), s.live(), nullptr));
++        s.verify(3000);
++        a->release(r);
++        printf("ok  put in one process, exact load in another (%zu MB direct, %zu MB by buffer)\n", (size_t) direct / MB, (size_t) bounced / MB);
++        if (!reg) CHECK(direct == 0);
++    }));
++    fail_register = false;
++}
++
++static void t_extend() {
++    unlink(path.c_str());
++    join(child([] {
++        auto a = must_open(cfg());
++        const auto T = chat(2, 6000);
++        Slot s;
++        SharedArchive::Origin o;
++        s.read_to({T.begin(), T.begin() + 5000}, 0);
++        CHECK(put(*a, s, o));
++        const size_t before = a->stats().bytes;
++        s.read_to(T, 5000);                                   // 5000 is inside a group of the fourth region
++        const size_t moved = direct + bounced;
++        CHECK(put(*a, s, o));
++        const size_t copied = direct + bounced - moved, more = a->stats().bytes - before;
++        CHECK(copied < 10 * MB && more <= 16 * MB);           // 1000 rows (4 MB), the grouped region, one state; not 6000 rows (23 MB)
++        CHECK(a->stats().entries == 1);                       // it took the place of the one it extends
++        SharedArchive::Ref r;
++        for (size_t n : {(size_t) 6000, (size_t) 5000}) {     // the earlier point came along
++            CHECK(a->find(T, n, r) == n);
++            Slot l; l.wipe(); l.tok = T;
++            CHECK(a->load(r, l.rows(n), l.live(), nullptr));
++            l.verify(n);
++            a->release(r);
++        }
++        // the same tokens read in other chunks, no origin: nothing of the first may show up in it
++        Slot q; q.bits = 9; q.read_to(T, 0);
++        SharedArchive::Origin none;
++        CHECK(put(*a, q, none));
++        CHECK(a->find(T, 6000, r) == 6000);
++        Slot l; l.wipe(); l.tok = T; l.bits = 9;
++        CHECK(a->load(r, l.rows(6000), l.live(), nullptr));
++        l.verify(6000);
++        a->release(r);
++        // the slot went another way at 5500: shares the rows below only
++        auto U = T; for (size_t i = 5500; i < U.size(); ++i) U[i] ^= 1;
++        q.read_to(U, 5500);
++        none.n = 5500;
++        CHECK(put(*a, q, none) && a->stats().entries == 2);
++        CHECK(a->find(U, 6000, r) == 6000);
++        l.wipe(); l.tok = U;
++        CHECK(a->load(r, l.rows(6000), l.live(), nullptr));
++        l.verify(6000);
++        a->release(r);
++        // both ends on a group, the way back in the middle of one: the grouped region looks append-only and is not
++        const auto G = chat(4, 5120);
++        Slot h; h.read_to(G, 0);
++        SharedArchive::Origin go;
++        CHECK(put(*a, h, go));
++        auto H = G; for (size_t i = 4700; i < H.size(); ++i) H[i] ^= 1;
++        h.read_to(H, 4700);
++        go.n = 4700;
++        CHECK(put(*a, h, go) && a->find(H, 5120, r) == 5120);
++        l.wipe(); l.tok = H; l.bits = 0;
++        CHECK(a->load(r, l.rows(5120), l.live(), nullptr));
++        l.verify(5120);
++        a->release(r);
++        // given up half-way: nothing to see, nothing lost
++        const auto S = a->stats();
++        int asked = 0;
++        Slot w; w.read_to(chat(3, 6000), 0);
++        SharedArchive::Origin wo;
++        CHECK(!put(*a, w, wo, [&] { return ++asked > 3; }));
++        CHECK(wo.entry < 0 && a->find(w.tok, 6000, r) == 0 && a->stats().bytes == S.bytes && a->stats().entries == S.entries);
++        printf("ok  extension: %zu KB copied, %zu MB more kept, older point kept, other bits not mixed, stop leaves nothing\n", copied / 1024, more / MB);
++    }));
++}
++
++// another process looks while a put is under way, and the writer dies at each step of it
++static void t_half() {
++    unlink(path.c_str());
++    setenv("G9_CHAT_SHARE_REGISTER", "0", 1);                // no thread in the process that forks
++    auto a = must_open(cfg());
++    size_t looked = 0;
++    for (int at = 1; at <= 12; ++at) {
++        const auto T = chat(3, 6000);
++        SharedArchive::Ref r;
++        const pid_t p = child([&] {
++            auto b = must_open(cfg());
++            Slot w; w.read_to(T, 0);
++            SharedArchive::Origin o;
++            int asked = 0;
++            (void) put(*b, w, o, [&] {
++                SharedArchive::Ref x;
++                auto c = must_open(cfg());
++                CHECK(c->find(T, 6000, x) == 0);
++                if (++asked == at) kill(getpid(), SIGKILL);
++                return false;
++            });
++        });
++        int st = 0; waitpid(p, &st, 0);
++        if (WIFEXITED(st)) { CHECK(WEXITSTATUS(st) == 0); break; }   // the put has fewer steps
++        CHECK(WTERMSIG(st) == SIGKILL);
++        ++looked;
++        CHECK(a->find(T, 6000, r) == 0 && a->stats().bytes == 0);
++    }
++    unsetenv("G9_CHAT_SHARE_REGISTER");
++    CHECK(looked >= 5);
++    printf("ok  a put killed at each of its %zu steps: never visible, its chunks free at once\n", looked);
++}
++
++// small chats, so that the processes are in the tables most of the time: two that take the same chunk read each other's bytes
++static void t_crowd() {
++    unlink(path.c_str());
++    std::vector<pid_t> p;
++    for (int w = 0; w < 6; ++w) p.push_back(child([w] {
++        auto c = cfg(128); c.state_bytes = 4096;
++        auto a = must_open(c);
++        std::vector<uint64_t> row(100 * 8), st(512);
++        size_t kept = 0;
++        const auto fill = [&](uint64_t v) { for (auto & x : row) x = v; for (auto & x : st) x = ~v; };
++        for (int i = 0; i < 1500; ++i) {
++            const uint64_t v = mix(w * 100000 + i);
++            const auto T = chat(1000 + w * 100000 + i, 200);
++            const std::vector<int32_t> t(T.end() - 100, T.end());
++            const std::vector<StateRegion> rows{{row.data(), row.size() * 8}}, live{{st.data(), 4096}};
++            fill(v);
++            SharedArchive::Origin o;
++            if (!a->put(t, rows, {{100, nullptr, false}}, live, nullptr, o, go_on)) continue;
++            SharedArchive::Ref r;
++            if (!a->find(t, 100, r)) continue;               // pushed out by the others
++            fill(0);
++            CHECK(a->load(r, rows, live, nullptr));
++            for (auto x : row) CHECK(x == v);
++            for (auto x : st) CHECK(x == ~v);
++            a->release(r);
++            ++kept;
++        }
++        CHECK(kept > 100);
++    }));
++    for (pid_t x : p) join(x);
++    puts("ok  6 processes in the tables at once: every chat reads back its own bytes");
++}
++
++static void t_evict() {
++    unlink(path.c_str());
++    Gate pinned, done;
++    const pid_t reader = child([&] {
++        auto a = must_open(cfg(256));
++        Slot s; s.read_to(chat(10, 4000), 0);
++        SharedArchive::Origin o;
++        CHECK(put(*a, s, o));
++        SharedArchive::Ref r;
++        CHECK(a->find(s.tok, 4000, r) == 4000);
++        pinned.open(); done.wait();
++        s.wipe();
++        CHECK(a->load(r, s.rows(4000), s.live(), nullptr));   // 30 chats later it is still whole
++        s.verify(4000);
++        a->release(r);
++    });
++    join(child([&] {
++        auto a = must_open(cfg(256));
++        pinned.wait();
++        Slot s;
++        SharedArchive::Ref r;
++        for (int i = 0; i < 30; ++i) {
++            s.read_to(chat(11 + i, 4000), 0);
++            SharedArchive::Origin o;
++            CHECK(put(*a, s, o));
++            CHECK(a->find(chat(11, 4000), 4000, r) == 4000);   // used after every put: never the oldest
++            a->release(r);
++        }
++        CHECK(a->find(chat(12, 4000), 4000, r) == 0 && a->find(chat(40, 4000), 4000, r) == 4000);
++        CHECK(a->stats().bytes <= 256 * MB);
++        // everything pinned: "not kept", and nothing is thrown out
++        std::vector<SharedArchive::Ref> all;
++        for (int i = 0; i < 31; ++i) { SharedArchive::Ref x; if (a->find(chat(10 + i, 4000), 4000, x)) all.push_back(x); }
++        const size_t e = a->stats().entries;
++        s.read_to(chat(99, 9000), 0);
++        SharedArchive::Origin o;
++        CHECK(!put(*a, s, o) && a->stats().entries == e);
++        done.open();
++        printf("ok  eviction: least recently used first, %zu entries kept, pinned ones stay\n", e);
++    }));
++    join(reader);
++}
++
++static void worker(unsigned seed) {
++    std::mt19937 g(seed);
++    auto a = must_open(cfg(320));
++    std::thread([&a] { for (;;) (void) a->stats(); }).detach();   // so that many kills fall inside the lock
++    Slot s;
++    SharedArchive::Origin o;
++    for (;;) {
++        const int id = 200 + g() % 12;
++        const auto T = chat(id, 1000 + g() % 40 * 100 + g() % 100);
++        SharedArchive::Ref r;
++        size_t n = a->find(T, T.size(), r);
++        o = {};
++        if (n) {
++            s.wipe(); s.tok = T;
++            CHECK(a->load(r, s.rows(n), s.live(), nullptr));
++            s.verify(n);
++            o = {r.entry, r.gen, r.n};
++            a->release(r);
++        }
++        s.read_to(T, n);
++        (void) put(*a, s, o, [&] { return g() % 400 == 0; });
++    }
++}
++
++static void t_kill(int secs) {
++    unlink(path.c_str());
++    std::mt19937 g(1);
++    pid_t p[4];
++    unsigned seed = 1;
++    for (auto & x : p) x = child([&] { worker(seed); }), ++seed;
++    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(secs);
++    int kills = 0;
++    while (std::chrono::steady_clock::now() < end) {
++        usleep(20000 + g() % 150000);
++        pid_t & x = p[g() % 4];
++        int st = 0;
++        kill(x, SIGKILL); waitpid(x, &st, 0);
++        CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);    // not a failed check of its own
++        ++kills; ++seed;
++        x = child([&] { worker(seed); });
++    }
++    sleep(1);
++    for (auto & x : p) { int st = 0; CHECK(waitpid(x, &st, WNOHANG) == 0); kill(x, SIGKILL); waitpid(x, &st, 0); }
++    join(child([&] {
++        auto a = must_open(cfg(320));
++        const auto S = a->stats();
++        Slot s; size_t whole = 0;
++        for (int id = 200; id < 212; ++id) {
++            const auto T = chat(id, 5000);
++            SharedArchive::Ref r;
++            if (const size_t n = a->find(T, 5000, r)) { s.wipe(); s.tok = T; CHECK(a->load(r, s.rows(n), s.live(), nullptr)); s.verify(n); a->release(r); ++whole; }
++        }
++        CHECK(whole > 0);
++        // no chunk or pin is lost: one chat may have nearly the whole file
++        s.read_to(chat(500, CTX), 0);
++        SharedArchive::Origin o;
++        size_t big = 0;
++        for (int i = 0; i < 2; ++i) { s.bits = i; s.read_to(chat(500 + i, CTX), 0); o = {}; big += put(*a, s, o); }
++        CHECK(big == 2 && a->stats().entries == 1);
++        printf("ok  %d kills in %d s: %zu chats of %zu entries read back exact, the whole file free again\n", kills, secs, whole, S.entries);
++    }));
++}
++
++static void t_ident() {
++    unlink(path.c_str());
++    Gate up, done;
++    const pid_t p = child([&] { auto a = must_open(cfg()); Slot s; s.read_to(chat(1, 500), 0); SharedArchive::Origin o; CHECK(put(*a, s, o)); up.open(); done.wait(); });
++    up.wait();
++    std::string why;
++    join(child([&] { CHECK(!SharedArchive::open(cfg(384, "model B"), why) && !why.empty()); printf("ok  other model while in use: \"%s\"\n", why.c_str()); }));
++    done.open(); join(p);
++    join(child([] { SharedArchive::Ref r; auto a = must_open(cfg()); CHECK(a->find(chat(1, 500), 500, r) == 500); a->release(r); }));   // a restart keeps the chats
++    join(child([] { SharedArchive::Ref r; auto a = must_open(cfg(384, "model B")); CHECK(a->find(chat(1, 500), 500, r) == 0); }));
++    FILE * f = fopen(path.c_str(), "w"); fputs("not ours", f); fclose(f);
++    join(child([] { (void) must_open(cfg()); }));
++    puts("ok  same model after a restart: chats kept; other model or a broken file with nobody on it: made anew");
++}
++
++int main(int argc, char ** argv) {
++    path = std::string(argc > 1 ? argv[1] : "/dev/shm") + "/g9-shared-archive-test." + std::to_string(getpid());
++    struct Clean { ~Clean() { unlink(path.c_str()); } } clean;
++    t_race();
++    t_across(true);
++    t_across(false);
++    t_extend();
++    t_half();
++    t_crowd();
++    t_evict();
++    t_ident();
++    t_kill(argc > 2 ? atoi(argv[2]) : 15);
++    puts("all passed");
++    return 0;
++}
