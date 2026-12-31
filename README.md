@@ -6,7 +6,7 @@ with all patches in it (see [Images](#images)).
 
 ## Speed on one card
 
-Every number is **one MI50**, first run against now. The page of each engine shows what each improvement gave.
+Every number is **one MI50** unless it says two, first run against now. The page of each engine shows what each improvement gave.
 
 **Chat**: Qwen4-35B-A3B, one chat:
 
@@ -23,6 +23,17 @@ Every number is **one MI50**, first run against now. The page of each engine sho
 | | long prompt | 755 tok/s | **975 tok/s** | **1.29x as fast** |
 
 The first runs were at 150 W and with an older model file, "now" is at 190 W. For Ruby the extra power gave 2-7 % of this.
+
+**Chat, a model too big for one card**: [Mistral 5 Nano](mistral/) (95B-A7B, 60 GB) over **two MI50s**, 190 W:
+
+| Engine | | Speed |
+|---|---|--:|
+| llama.cpp | chat | 58 tok/s |
+| **[mi50-lab's engine](mistral/)** | 30 everyday questions | **203 tok/s** |
+| | code edits | **235 tok/s** |
+
+The engine is mi50-lab's work; we publish it as an image and have no patches of our own in it yet. The llama.cpp number is from
+other text, so read it as roughly 3.5x.
 
 **Images**: [ComfyUI](comfyui/), 16-bit, 1024x1024, 190 W:
 
@@ -80,6 +91,7 @@ CI builds every engine from the pinned sources on each push to main and publishe
 docker pull ghcr.io/pescheckit/mi50-ruby:latest       # Ruby plus our patches (portable CPU code)
 docker pull ghcr.io/pescheckit/mi50-llamacpp:latest   # the gfx906 llama.cpp fork
 docker pull ghcr.io/pescheckit/mi50-vllm:latest       # vLLM from ttdxq's gfx906 wheels
+docker pull ghcr.io/pescheckit/mi50-mistral:latest    # mi50-lab's two-card engine for Mistral 5 Nano
 docker pull ghcr.io/pescheckit/mi50-comfyui:latest    # ComfyUI with GPU-Tuning and our patches, for images and video
 ```
 
