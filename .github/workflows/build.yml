@@ -1,5 +1,5 @@
 # Checks that every engine still builds from its pinned upstream source (sources.env) plus our patches.
-# Compiles for gfx906 without a GPU, and on main publishes the images to ghcr.io/pescheckit/mi50-{ruby,llamacpp,vllm,comfyui}.
+# Compiles for gfx906 without a GPU, and on main publishes the images to ghcr.io/pescheckit/mi50-{ruby,llamacpp,vllm,comfyui,mistral}.
 name: build
 on:
   push:
@@ -102,6 +102,28 @@ jobs:
             --label org.opencontainers.image.revision=${{ github.sha }} \
             -t $IMG:src-${{ steps.key.outputs.key }} -t $IMG:${LLAMACPP_REF::7} -t $IMG:latest llamacpp
           docker run --rm --entrypoint sh $IMG:latest -c 'ls -la /src/build/bin/llama-server'
+          if [ "$PUSH" = true ]; then for i in 1 2 3; do docker push -a $IMG && break; [ $i = 3 ] && exit 1; sleep 30; done; fi
+
+  mistral:
+    runs-on: ubuntu-latest
+    env:
+      ENGINE: mistral
+      IMG: ghcr.io/pescheckit/mi50-mistral
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - *key
+      - *free
+      - *login
+      - name: Build mi50-lab's engine for Mistral 5 Nano (mistral/Dockerfile at the pinned commit)
+        if: steps.key.outputs.skip != 'true'
+        run: |
+          . ./sources.env
+          docker build --build-arg REPO=$MISTRAL_REPO --build-arg REF=$MISTRAL_REF --build-arg JOBS=4 \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            --label org.opencontainers.image.revision=${{ github.sha }} \
+            -t $IMG:src-${{ steps.key.outputs.key }} -t $IMG:$MISTRAL_REF-${GITHUB_SHA::7} -t $IMG:latest mistral
+          docker run --rm --entrypoint sh $IMG:latest -c 'ls -la build/libquartz-nano.so && sha256sum -c --quiet build/BUILD.sha256 2>/dev/null || (cd build && sha256sum -c --quiet BUILD.sha256)'
           if [ "$PUSH" = true ]; then for i in 1 2 3; do docker push -a $IMG && break; [ $i = 3 ] && exit 1; sleep 30; done; fi
 
   vllm-image:
