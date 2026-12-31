@@ -13,13 +13,13 @@ Chat: Qwen4-35B-A3B, one full copy of the model per card, one chat at a time on 
 | [vllm/](vllm/) | vLLM, [gfx906 wheels](https://github.com/ttdxq/gfx906-vllm) | 190 W: chat 76, code 97, file edit 108, programming 100 tok/s; prompts 960-980 tok/s (2026-12-18) |
 
 Images and video: [comfyui/](comfyui/), ComfyUI 0.49 on PyTorch 2.15 + triton for gfx906 with the GPU-Tuning node,
-fourteen patches and twenty small custom nodes of our own. All models in 16-bit (computed in fp16), warm (models loaded),
+sixteen patches and twenty small custom nodes of our own. All models in 16-bit (computed in fp16), warm (models loaded),
 190 W per card unless noted:
 
 | Model | What | Cards | Time |
 |---|---|---|---|
 | Z-Image Turbo | image 1024x1024, 8 steps | 4 | **13-15 s** (20 s on two, 29.5 s on one) |
-| Qwen-Image 2.1 | image 1024x1024, 25 steps | 2 | **60 s** (97 s on one) |
+| Qwen-Image 2.1 | image 1024x1024, 25 steps | 4 | **35 s** (60 s on two, 97 s on one) |
 | LTX-2.5 22B | video from an image, 1024x768, 5 s at 24 fps with audio (`ltx-i2v-4cards.json`) | 4 | **1 min 26 s** (1 min 57 s on two, `ltx-i2v-fast.json`) |
 | SeedVR2 7B | video upscale, 21 frames to 1536x1152, everything | 2 | **108 s** |
 | SeedVR2 7B | sampling 41 frames at 1536x1152 | 2 | **23 s** (42 s on one) |

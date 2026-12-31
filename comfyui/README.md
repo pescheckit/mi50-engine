@@ -19,7 +19,7 @@ for gfx906 **with triton 3.9** on ROCm 10.1 libraries, and adds, all pinned:
   loaders do not on ComfyUI v0.49 (see the log). It also replaces ComfyUI's global model loader, which broke every
   model larger than its card until our patch 03.
 
-Twelve patches make the pinned pieces work together on v0.49 or faster. Each is one file in [patches/](patches/), with
+Fourteen patches make the pinned pieces work together on v0.49 or faster. Each is one file in [patches/](patches/), with
 the reason at the top, and the Dockerfile runs them in order. Each asserts that the code it replaces is still there,
 so a version bump fails the build instead of silently doing nothing:
 
@@ -37,6 +37,8 @@ so a version bump fails the build instead of silently doing nothing:
 | `11` SaveVideo converts frames to 8-bit 16 at a time | three fresh 5 MB tensors per frame: 5.5 -> 3.0 s per 121-frame clip, the mp4 byte-identical |
 | `12` `comfy.ops` cast-buffer retry tries every offload stream | `--async-offload` with more than 2 streams crashed (`'NoneType' object has no attribute 'dim'`) |
 | `13` GPU-Tuning fp16 GEMM: a second kernel for 1024 rows and up, x in SGPRs, 32 rows x 128 columns a wave, no LDS in the k loop (the idea of Ruby's `k_mmq_sg`) | the GEMM is ~83 % of an image step and spends its power on LDS reads: 8.6 TMAC/s at 190 W against 9.6-10.4. 14-22 % less time at every Z-Image and Qwen-Image shape, repacking included, bitwise equal; Z-Image 33.1 -> 29.5 s, Qwen-Image 112.1 -> 97.1 s on one card. `F16_GEMM_SG=0` goes back |
+| `16` GPU-Tuning fp16 attention: a second kernel for head dim 128, 1024 rows and 512 keys and up, k and v in SGPRs, four waves share 128 rows and a 64-key tile | the stock kernel fills 55 % of its issue slots (counters), waiting for LDS. 4096 rows x 4160 keys x 32 heads 24.1 -> 17.9 ms, 1024 rows 6.5 -> 4.9 ms, bitwise equal on 14 shapes ([attn_equal.py](../bench/comfyui/attn_equal.py)); a Qwen-Image step on one card 3.30 -> 3.13 s. `ATTN_SG=0` goes back |
+| `17` `partially_unload` does not pin weights that live in their file; loads read with 8 threads through 512 MB | Qwen-Image's text encoder and transformer swap places at every new prompt; pinning 13-17 GB on the way out cost 1.3-5 s, and the next load read the file again anyway. New prompt, 8 steps, four cards: 20.3 -> 16.0 s. `MI50_UNLOAD_PIN=1` pins as before |
 
 Our own custom nodes, one file each in [nodes/](nodes/):
 
@@ -126,7 +128,7 @@ Our own custom nodes, one file each in [nodes/](nodes/):
   management: 5 full clips with the split, no crash, identical.
 - `image_split2.py` (off unless `IMAGE_SPLIT_DEVICE=cuda:1`): every Z-Image and Qwen-Image step computed on two cards at
   once, half of the image rows each, pixel-identical to one card: Z-Image 29.5 -> 20.0 s, Qwen-Image 97 -> 60 s at
-  1024x1024. The second card streams its weights from RAM and lets go of them when ComfyUI drops the model, so video
+  1024x1024; with three helper cards 13-15 s and 35 s. The second card streams its weights from RAM and lets go of them when ComfyUI drops the model, so video
   fits after an image in the same instance.
 - `ltx_split2.py` (off unless `LTX_SPLIT_DEVICE=cuda:1`): every LTX-2.5 model call computed on two cards at once, split
   by video frames; the second card (which holds Gemma and the VAEs and idles during sampling) takes the second half
@@ -254,6 +256,13 @@ by eye and by pixels.
 | fp16 GEMM with x in SGPRs (patch 13, 2026-12-30), one MI50 at 190 W, M 4096, N 10240, K 3840; rows x columns a wave | stock 8.56 TMAC/s. 16x64: 8.6-9.3, 32x64: 8.6-9.0, 16x128: 9.3-10.2, 16x256: 9.9-10.3, 32x128: 9.0-10.4 by waves a group (1x2 best). Without x loads 10.7, without w loads 9.8, without both 12.6. Repacking row blocks first cost 13.5 ms on Qwen-Image's 24576x4096 weight (one memory channel), column tiles first 0.55 ms | used: 32x128, two waves a group |
 | `image_split2` in the instance that also makes video (2026-12-30) | LTX after a Qwen-Image picture ran out of memory: the helper kept the unloaded model's 13 GB on the card. With weak references Qwen, LTX, Z-Image, LTX full size, Qwen, Z-Image, LTX in a row all ran. With patch 13: Z-Image 20.0 s, Qwen-Image 60.1 s on two cards, pixel-identical to one card and the stock kernel | used |
 | Four cards per step, fast loading (2026-12-31), 190 W, cards 4-7 (`bench/comfyui/workflows/ltx-i2v-4cards.json` shows the card layout), measured in the live instance, against two cards a step in the same layout | Z-Image 1024x1024, loaded: 19-21 -> 13-15 s, right after a clip 23-25 -> 15 s. Clip after an image 110 -> 86 s (large step 16 -> 9.5 s; the small first stage gains nothing from four cards), first clip after a start 205 -> 151 s. First image after a start without a warm-up, in a test container: 46 -> 29-31 s. Six reference images, three clips and two images compared: identical | used |
+| Qwen-Image 2.1 on four cards (2026-12-31), 190 W, 1024x1024, 25 steps: patches 16 and 17, the first step split too (`IMAGE_SPLIT_FIRST`), patch 13's column groups dispatched four per row block | same prompt 39.7 -> 35.3 s, new prompt 53.0 -> 37.1 s. The split first step alone gives 2.2-3.3 s. Seven pictures of 25 steps compared: identical | used |
+| Every other picture 0.17 s a step slower on four cards (2026-12-31) | the calculation took the same time, the swap 330 or 500 ms a step. HIP 10.1 gives a stream one of the card's two copy engines, for both directions, and hands them all out again after a device synchronize, in turns once there are more streams than engines (`AMD_LOG_LEVEL=4 AMD_LOG_MASK=256` shows it). The helpers had three: default, weights, compute with the swap. In every other picture the swap queued behind 13 GB of weights. With the weights on the default stream every picture takes 1.35 s a step, identical | used, in both split nodes |
+| Dispatch order of patch 13: four column groups of one row block next to each other (2026-12-31) | L2 misses of the GEMM halve, 0.6-2.8 % less time from 2304 rows, nothing at 1024; bitwise equal on 12 shapes. Padding the last group to four cost 7 % | used |
+| What limits patch 13's kernel (2026-12-31, counters, 190 W) | 96 % of the issue slots filled at 1.42 GHz; without any loads 11.8 against 10.6 TMAC/s, so moving x and w costs ~11 %. 48 rows a wave +1 to +2 % on one shape and slower on others, three or four columns, w through LDS or through L1, dwordx8 loads, other operand banks: no gain or slower | power-bound |
+| Qwen-Image weights kept on the helper cards instead of streamed at every step (2026-12-31) | 1.40-1.55 against 1.39-1.40 s a step, 13 GB more per card | not used |
+| K and V repacked contiguously for the stock attention kernel (2026-12-31) | 24.5 against 24.3 ms | not used |
+| Zero or duplicate rows and columns in Qwen-Image 2.1's weights (2026-12-31) | none, also after bf16 -> fp16 (`gate_up` and `modulation` not checked for duplicates) | nothing to skip |
 | HBM at 800 instead of 1000 MHz at the same 190 W, for patch 13's kernel | 10.07 against 10.15-10.22 TMAC/s | no gain |
 | Patch 13 with more columns a wave (2026-12-30), same shape and card | 32x128 10.4 TMAC/s, 32x192 10.3-10.4, 32x256 9.3 | no gain |
 | One step after patch 13, 1024x1024, one card (torch profiler, 2026-12-30) | Z-Image 3.14 s: GEMM 72 %, attention 23 %, repacking 1.6 %. Qwen-Image 3.74 s: GEMM 75 %, attention 21 %, repacking 1.6 %, bf16 to fp16 1 %. The card is busy the whole step | attention is next |
@@ -270,7 +279,7 @@ Images, warm, 1024x1024, 190 W, bf16 files computed in fp16, with patch 13 (2026
 | Model | Steps | One card | Two cards (`image_split2`) | Four cards | Before patch 13, one card |
 |---|---|---|---|---|---|
 | Z-Image Turbo | 8 | 29.5 s | 20.0 s | **13-15 s** | 33.1 s |
-| Qwen-Image 2.1 | 25 | 97.1 s | **60.1 s** | not measured | 112.1 s |
+| Qwen-Image 2.1 | 25 | 97.1 s | 60.1 s | **35 s** (new prompt 37 s; patches 16, 17) | 112.1 s |
 
 The first measurements, one card at 190 W (2026-12-21, before most patches and nodes):
 

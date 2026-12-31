@@ -285,7 +285,8 @@ class _Helper:
         try:
             torch.cuda.set_device(self.dev)
             if self.copy_stream is None:
-                self.copy_stream = torch.cuda.Stream(self.dev)
+                # the default stream, so that weights and swap each have a copy engine (see image_split2)
+                self.copy_stream = torch.cuda.default_stream(self.dev)
                 self.compute_stream = torch.cuda.Stream(self.dev)
             _tls.ex, _tls.rank = ex, self.rank
             vx, ax, kw = args

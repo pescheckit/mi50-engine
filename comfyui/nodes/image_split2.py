@@ -9,7 +9,8 @@ in the original order, so every row gets the same arithmetic as on one card (che
 
 - Qwen-Image 2.1: with the prefix K/V cache (on by default) every step after the first runs the target image tokens
   only and attends over [cached text/reference prefix K/V, image K/V]; the image rows are split and rank 0 also sends
-  the cached prefix K/V of the block. The first step (which fills the cache) runs on one card. Edits work the same way.
+  the cached prefix K/V of the block. In the first step rank 0 also runs the prefix rows, which fill the cache
+  (IMAGE_SPLIT_FIRST=0: that step on one card). Edits work the same way.
 - Z-Image (Lumina NextDiT): the main layers run one joint sequence [caption, image] without a mask, so the whole
   sequence is split by rows (the context and noise refiners stay on one card).
 
@@ -71,6 +72,7 @@ HELPER_CARD = os.environ.get("IMAGE_SPLIT_HELPER_CARD", "")
 _SHA_FORWARD = os.environ.get("IMAGE_SPLIT_SHA", "34501230a11a")
 _SHA_Z = os.environ.get("IMAGE_SPLIT_SHA_Z", "6a3085ffc0c3")
 RELEASE = os.environ.get("IMAGE_SPLIT_RELEASE", "1") == "1"
+SPLIT_FIRST = os.environ.get("IMAGE_SPLIT_FIRST", "1") == "1"   # the step that fills Qwen-Image's prefix cache too
 _tls = threading.local()
 _stats = {"calls": 0, "single": 0}
 
@@ -328,7 +330,10 @@ class _Helper:
         try:
             torch.cuda.set_device(self.dev)
             if self.copy_stream is None:
-                self.copy_stream = torch.cuda.Stream(self.dev)
+                # Weights on the card's default stream: two streams for the card's two copy engines. HIP gives a stream
+                # one engine and hands them all out again after every device synchronize; with a third stream the
+                # swap shared an engine with the weights in every other picture (+0.17 s a Qwen-Image step).
+                self.copy_stream = torch.cuda.default_stream(self.dev)
                 self.compute_stream = torch.cuda.Stream(self.dev)
             x, call, topts = args
             nb = len(self.shadows)
@@ -547,7 +552,7 @@ def _install_own_lock():
 
 # --- the split forward ---------------------------------------------------------------------------------------------
 
-def _split_blocks(self, hidden_states, mod, pe, cache, x, dtype, B, transformer_options):
+def _split_blocks(self, hidden_states, mod, pe, cache, x, dtype, B, transformer_options, prefix=None):
     """The cached-prefix block loop over two cards. Returns the image hidden states, or None to run on one card."""
     helper = _helper_for(self, self.transformer_blocks)
     if not helper.ok(x.device):
@@ -559,10 +564,10 @@ def _split_blocks(self, hidden_states, mod, pe, cache, x, dtype, B, transformer_
         if not got:
             _stats["single"] += 1
             return None
-        return _split_inner(self, helper, hidden_states, mod, pe, cache, x, dtype, B, transformer_options)
+        return _split_inner(self, helper, hidden_states, mod, pe, cache, x, dtype, B, transformer_options, prefix)
 
 
-def _split_inner(self, helper, hidden_states, mod, pe, cache, x, dtype, B, transformer_options):
+def _split_inner(self, helper, hidden_states, mod, pe, cache, x, dtype, B, transformer_options, prefix=None):
     t0 = time.perf_counter()
     helper.prepare()
     n = hidden_states.shape[1]
@@ -581,8 +586,13 @@ def _split_inner(self, helper, hidden_states, mod, pe, cache, x, dtype, B, trans
         x0, pe0 = hidden_states[:, :cuts[1]].contiguous(), pe[:, :cuts[1]]
         for i, block in enumerate(self.transformer_blocks):
             transformer_options["block_index"] = i
+            if prefix is not None:
+                # the first step: the text and reference rows of this block fill the cache, as in the stock loop
+                states, prefix_pe, segments = prefix
+                fill = qm.block_causal_attention(segments, transformer_options, cache, i, states.shape[1])
+                prefix[0] = block(states, mod, prefix_pe, fill, states.shape[1], transformer_options)
             prefix_k, prefix_v = cache.take(i, x.device, dtype, B).unbind(1)
-            if not isinstance(cache, qm.PrefixCache):
+            if prefix is None and not isinstance(cache, qm.PrefixCache):
                 cache.prefetch(i + 1, x.device, dtype)
             x0 = block(x0, mod, pe0, _split_attention(0, ex, prefix_k, prefix_v, transformer_options), 0, transformer_options)
         return x0
@@ -621,10 +631,11 @@ def _forward(self, x, timesteps, context, ref_latents=None, image_slots=None, tr
         elif options.get("device", "auto") in ("cpu", "gpu") or not self.current_patcher.is_dynamic():
             cache_bytes = 2 * len(self.transformer_blocks) * B * prefix_len * self.inner_dim * hidden_states.element_size()
             cache, cached = self.select_prefix_cache(key, cache_bytes, x.device, options)
-        if cached and not isinstance(cache, qm.PrefixCache):
+        if cache is not None and not isinstance(cache, qm.PrefixCache) and (cached or SPLIT_FIRST):
             transformer_options["total_blocks"] = len(self.transformer_blocks)
             transformer_options["block_type"] = "single"
-            out = _split_blocks(self, hidden_states[:, prefix_len:], mod, pe[:, prefix_len:], cache, x, dtype, B, transformer_options)
+            out = _split_blocks(self, hidden_states[:, prefix_len:], mod, pe[:, prefix_len:], cache, x, dtype, B, transformer_options,
+                                None if cached else [hidden_states[:, :prefix_len], pe[:, :prefix_len], segments[:-1]])
             if out is not None:
                 output = self.norm_out(out, temb[:-1])
                 output = self.proj_out(output)

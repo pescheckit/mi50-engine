@@ -74,7 +74,10 @@ __global__ void __launch_bounds__(256) pack_w(const uint4* __restrict__ w, uint4
 __global__ void __launch_bounds__(64 * MW * NW)
 sg_kernel(const uint32_t* px, const uint32_t* pw, const __half* bias, __half* out, int M, int N, int loops, int KSx, int KSw, int tm) {
     const int lane = threadIdx.x & 63, wv = threadIdx.x >> 6;
-    const int g = (blockIdx.x % tm) * MW + wv % MW, b = (blockIdx.x / tm) * NW + wv / MW;
+    // Four column groups per row block next to each other, so the waves running together share x lines too, not only w: half
+    // the L2 misses, 1-3 % less time from 2304 rows. The last chunk is narrower: empty groups would unbalance the SIMDs (-7 %).
+    const int id = blockIdx.x, tn = (N + 64 * C * NW - 1) / (64 * C * NW), ch = id / (4 * tm), rs = id - ch * 4 * tm, bw = min(4, tn - ch * 4);
+    const int g = (rs / bw) * MW + wv % MW, b = (ch * 4 + rs % bw) * NW + wv / MW;
     if (g * R >= M || b * 64 * C >= N) return;
     uint64_t xa = (uint64_t)(px + (int64_t)g * KSx * R), wa = (uint64_t)(pw + (int64_t)b * KSw * 256 * C);
     int xl = __builtin_amdgcn_readfirstlane((int)xa), xh = __builtin_amdgcn_readfirstlane((int)(xa >> 32));
