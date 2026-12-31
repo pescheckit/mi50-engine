@@ -9,7 +9,7 @@ One MI50, 16-bit, 190 W, 1024x1024, model already loaded:
 
 | Model | First run | Now | Improvement |
 |---|---|---|---|
-| Qwen-Image 2.1, 25 steps | 122 s | **93.5 s** | **1.30x as fast** (23 % less time) |
+| Qwen-Image 2.1, 25 steps | 122 s | **79.3 s** | **1.54x as fast** (35 % less time) |
 | Z-Image Turbo, 8 steps | 32.5 s | **29.5 s** | **1.10x as fast** (9 % less time) |
 
 Z-Image has not been timed on one card since our attention kernel of 31 December.
@@ -45,6 +45,8 @@ Every improvement on one card, from the first run until now, in 16-bit with iden
 | | | one attention call | 17.8 ms | 16.9 ms | -5 % |
 | | | Qwen-Image, 12 steps, same card | 43.0 s | **41.1 s** | **-4.5 %** |
 | 31 Dec | Photo edits skip the unused negative prompt and remember the photo | Qwen-Image edit, 6 steps, 190 W | 38.6 s | **35.1 s** | **-9 %** |
+| 31 Dec | **Weights stay repacked on the card, q, k and v in one multiplication** (18), smaller last rounds in both kernels, models stay on the card, PNG on 8 threads (19), 190 W | Qwen-Image, whole image, new prompt | 85.0 s | **79.3 s** | **-6.7 %** |
+| | | Qwen-Image, 1328x768, 4 steps | 16.5 s | 14.3 s | -13 % |
 
 ## More detail
 

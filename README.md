@@ -39,7 +39,7 @@ other text, so read it as roughly 3.5x.
 
 | Model | First run | Now | Improvement |
 |---|--:|--:|--:|
-| Qwen-Image 2.1, 25 steps | 122 s | **93.5 s** | **1.30x as fast** |
+| Qwen-Image 2.1, 25 steps | 122 s | **79.3 s** | **1.54x as fast** |
 | Z-Image Turbo, 8 steps | 32.5 s | **29.5 s** | **1.10x as fast** |
 
 Images are pixel for pixel what the stock kernels make ([quality.py](bench/comfyui/quality.py)). 225 W

@@ -19,6 +19,12 @@ We got the same number of tokens as mi50-lab on the 30 questions (47,473). 190 W
 **Tried and left off:** copying repeated text (`QZ_TP2_NACHSCHLAG=7`, in the source but not in the project's docs). Edits
 235 -> 241 tok/s, questions 203 -> 204, but one of three greedy edits came out with a different text.
 
+## Without refusals
+
+`OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored` differs from Mistral's release in 72 dense tensors; the 4-bit experts are the
+same bytes. Replacing those 72 in the GGUF gives a file this engine loads as it is. GGUFs of it made by others use
+another layout and were not tried.
+
 ## Run
 
 The model is `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (59.9 GB) from ggml-org at the revision in the project's

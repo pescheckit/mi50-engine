@@ -38,11 +38,18 @@ so a version bump fails the build instead of silently doing nothing:
 | `13` GPU-Tuning fp16 GEMM: a second kernel for 1024 rows and up, x in SGPRs, 32 rows x 128 columns a wave, no LDS in the k loop (the idea of Ruby's `k_mmq_sg`) | the GEMM is ~83 % of an image step and spends its power on LDS reads: 8.6 TMAC/s at 190 W against 9.6-10.4. 14-22 % less time at every Z-Image and Qwen-Image shape, repacking included, bitwise equal; Z-Image 33.1 -> 29.5 s, Qwen-Image 112.1 -> 97.1 s on one card. `F16_GEMM_SG=0` goes back |
 | `16` GPU-Tuning fp16 attention: a second kernel for head dim 128, 1024 rows and 512 keys and up, k and v in SGPRs, four waves share 128 rows and a 64-key tile | the stock kernel fills 55 % of its issue slots (counters), waiting for LDS. 4096 rows x 4160 keys x 32 heads 24.1 -> 17.9 ms, 1024 rows 6.5 -> 4.9 ms, bitwise equal on 14 shapes ([attn_equal.py](../../bench/comfyui/attn_equal.py)); Qwen-Image on one card, 8 steps 32.0 -> 30.4 s, 25 steps 97.1 -> 93.5 s. `ATTN_SG=0` goes back |
 | `17` `partially_unload` does not pin weights that live in their file; loads read with 8 threads through 512 MB | Qwen-Image's text encoder and transformer swap places at every new prompt; pinning 13-17 GB on the way out cost 1.3-5 s, and the next load read the file again anyway. New prompt, 8 steps, four cards: 20.3 -> 16.0 s. `MI50_UNLOAD_PIN=1` pins as before |
+| `18` entries next to patch 13's GEMM for `nodes/packed_weights.py`: repack a weight once (bf16 converted on the way), and q, k and v in one dispatch | every call converted and repacked the same weights again: about 0.08 s of a 3.2 s Qwen-Image step. Same bits |
+| `19` PNGs are written with 8 threads (`lib/mi50_fast_png.py`), `FAST_PNG=0` turns it off | 0.14-0.28 -> 0.07-0.10 s a picture; same pixels and text chunks, files 1-5 % larger |
 
 ## Nodes
 
 Our own custom nodes, one file each in [nodes/](../nodes/):
 
+- `packed_weights.py`: Qwen-Image 2.1's weights stay on the card in the layout patch 13 reads, and q, k and v share one
+  dispatch (`PACKED_WEIGHTS=0`, `FUSED_QKV=0`; both are off when a picture is split over cards). Any bf16 weight is converted
+  while it is repacked (`PACK_CONVERT=0`).
+- `qwen_te_stay.py`: Qwen-Image's text encoder, model and VAE stay on one 32 GB card together, so a new prompt moves nothing
+  (`QWEN_TE_STAY=0`). A decode that runs out of memory is repeated without the text encoder.
 - `SeedVR2 Multi-GPU VAE Encode/Decode` (`seedvr2_multigpu_vae.py`): ComfyUI's own `tiled_vae` plans and blends the
   tiles, one thread per card runs them, with a VAE copy per extra card. Give it `cuda:0,cuda:1`. Bit-identical to one
   card (0 of 111 M values differ on the test clip); 54 s instead of 76 s for 21 frames at 1536x1152 on two MI50s.
