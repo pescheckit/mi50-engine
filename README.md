@@ -4,29 +4,36 @@ Fast chat, images and video on AMD Instinct MI50 32 GB (gfx906) cards: the engin
 each, a model file that runs faster, and the benchmarks behind every choice. Every engine is published as an image
 with all patches in it (see [Images](#images)).
 
-Chat: Qwen4-35B-A3B, one full copy of the model per card, one chat at a time on each.
+## Speed on one card
 
-| Folder | Engine | One chat on one MI50, UD-Q4_K_XL file, all improvements on |
-|---|---|---|
-| [ruby/](ruby/) | [Ruby](https://github.com/G0ldd1/ruby-gfx906), written for gfx906 | **190 W: chat 225, code 292, file edit 363, programming 307 tok/s; prompts 2420-2730 tok/s** (2.2.2 with patches 02-31, 2026-12-27) |
-| [llamacpp/](llamacpp/) | llama.cpp, [gfx906 fork](https://github.com/sixvolts/llamacpp-gfx906-furnace) | 190 W: chat 73, code 94, file edit 104, programming 96 tok/s; prompts 990-1150 tok/s (2026-12-18) |
-| [vllm/](vllm/) | vLLM, [gfx906 wheels](https://github.com/ttdxq/gfx906-vllm) | 190 W: chat 76, code 97, file edit 108, programming 100 tok/s; prompts 960-980 tok/s (2026-12-18) |
+Every number is **one MI50**, first run against now. The page of each engine shows what each improvement gave.
 
-Images and video: [comfyui/](comfyui/), ComfyUI 0.49 on PyTorch 2.15 + triton for gfx906 with the GPU-Tuning node,
-sixteen patches and twenty small custom nodes of our own. All models in 16-bit (computed in fp16), warm (models loaded),
-190 W per card unless noted:
+**Chat**: Qwen4-35B-A3B, one chat:
 
-| Model | What | First run | Now, one card |
-|---|---|---|---|
-| Qwen-Image 2.1 | image 1024x1024, 25 steps | 122 s | **93.5 s** (1.30x as fast) |
-| Z-Image Turbo | image 1024x1024, 8 steps | 32.5 s | **29.5 s** (1.10x as fast) |
+| Engine | | First run | Now | Improvement |
+|---|---|--:|--:|--:|
+| **[Ruby](ruby/)** | chat | 98.7 tok/s | **225 tok/s** | **2.3x as fast** |
+| | code | 130 tok/s | **292 tok/s** | **2.2x as fast** |
+| | long prompt | 1192 tok/s | **2474 tok/s** | **2.1x as fast** |
+| **[llama.cpp](llamacpp/)** | chat | 62 tok/s | **73 tok/s** | **1.18x as fast** |
+| | code | 77 tok/s | **94 tok/s** | **1.22x as fast** |
+| | prompt | 961 tok/s | **1108 tok/s** | **1.15x as fast** |
+| **[vLLM](vllm/)** | chat | 66.9 tok/s | **75.5 tok/s** | **1.13x as fast** |
+| | code | 87.7 tok/s | **97.4 tok/s** | **1.11x as fast** |
+| | long prompt | 755 tok/s | **975 tok/s** | **1.29x as fast** |
+
+The first runs were at 150 W and with an older model file, "now" is at 190 W. For Ruby the extra power gave 2-7 % of this.
+
+**Images**: [ComfyUI](comfyui/), 16-bit, 1024x1024, 190 W:
+
+| Model | First run | Now | Improvement |
+|---|--:|--:|--:|
+| Qwen-Image 2.1, 25 steps | 122 s | **93.5 s** | **1.30x as fast** |
+| Z-Image Turbo, 8 steps | 32.5 s | **29.5 s** | **1.10x as fast** |
 
 Images are pixel for pixel what the stock kernels make ([quality.py](bench/comfyui/quality.py)). 225 W
 instead of 190 W was 5-6 % faster before patch 13 ([power](comfyui/docs/measured.md#power)); what was tried and what it gave is in
 [the log](comfyui/docs/log.md).
-
-At 190 W, each with its best settings, Ruby (2.1.3, 2026-12-18; 307 tok/s now) wrote 236 tok/s on the programming tasks (`bench/chat/code.py`), llama.cpp 96
-and vLLM 100.
 
 The three side by side, and how they were measured: [RESULTS.md](RESULTS.md). Each engine's folder has its build,
 the improvements that apply to it and its own measurements.
@@ -54,7 +61,7 @@ Shared by every engine:
     `ab-free.sh`: the same on a free card; `load.py`: two cards busy at once, and a router in front of them;
   - `compare.sh`: the three engines at once, one card each.
   - `upstream-gate.sh`: upstream Ruby's CONTRIBUTING.md gates (KLD against llama.cpp, `--check-n`, MTP lossless, cold
-    prompt, `bench.sh` + pp8192) for one Ruby build on one card; see [ruby/README.md](ruby/README.md#upstreams-gates-benchchatupstream-gatesh).
+    prompt, `bench.sh` + pp8192) for one Ruby build on one card; see [upstream's gates](ruby/docs/upstream-gates.md).
 - [bench/comfyui/](bench/comfyui/): image and video benchmarks for ComfyUI: `run.py` runs a workflow and times it, with the
   cards' power and clock; `ab.sh` runs each arm in its own test container on its own card(s), all at once;
   `compare.py` says whether two outputs (images, videos, latents) are identical; `workflows/` has Z-Image,

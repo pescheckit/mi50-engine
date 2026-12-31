@@ -139,4 +139,4 @@ kernels cached the second start took 237 s.
 ## Before all of this
 
 The llama.cpp fork with the plain Q4_K_M file and none of these improvements, same card: chat 62, code 77, edit 93 T/s, 5K prompt 961 T/s (`bench/chat/bench.py`). The step-by-step Ruby measurements are in
-[ruby/README.md](ruby/README.md).
+[ruby/docs/measured.md](ruby/docs/measured.md).

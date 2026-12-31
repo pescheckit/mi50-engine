@@ -1,0 +1,187 @@
+# Ruby measurements
+
+Every number is one MI50, one chat unless noted. Overview: [README](../README.md).
+
+## Patch 04: three upstream PRs on 2.2.2 (2026-12-25)
+
+One card at 190 W, two rounds back to back against 2.2.2 with the fast kernels (tok/s):
+
+| | 2.2.2 | + patch 04, all four switches |
+|---|---|---|
+| chat | 192.0 / 191.1 | 212.7 / 212.7 |
+| Dutch | 178.6 / 178.3 | 198.4 / 198.0 |
+| code | 258.3 / 258.2 | 277.8 / 276.3 |
+| file edit | 342.9 / 342.3 | 349.1 / 349.6 |
+| thinking | 173.9 / 172.7 | 192.4 / 192.6 |
+| programming (`code.py`) | 275.7 / 276.0 | 292.4 / 292.9 |
+| prompts 10.5K / 42K / 84K | 1937 / 1851 / 1775 | 1936 / 1853 / 1794 |
+
+R25+R27 alone gave +3-7 %, R23_CODE about 3.5 % more. Where a 2.2.2 decode cycle (MTP, ~2 tokens, 10.0 ms) goes:
+HC mixer 19.5 % (latency-bound), dense Q8_0 18 %, experts 26 % (Q6_K down 7.7 %), router 6 %, lm_head 6 %, GDN 5 %;
+~450 launches at ~1.4 us. With the patch the mixer goes 23 -> 17.4 us and the Q6_K down 31.9 -> 22.5 us.
+Not kept: `G9_PCHUNK` 1024/3072/4096 (changes the greedy text after long prompts; 2048 is fastest anyway), MTP gap 3/5
+and draft vocab 98304 (noise), draft vocab 0 (-3 %), `G9_SPEC_ADAPT=1` (-7 to -12 %), HIP/CLR launch env
+(`HIP_FORCE_DEV_KERNARG`, `ROC_SKIP_KERNEL_ARG_COPY`, `AMD_DIRECT_DISPATCH`: no change; the MI50's 16 GB BAR keeps
+kernel arguments in host memory), `G9_HC_FN=2`, `G9_HC_UH=4`, `G9_ROUTER_B=0` (noise).
+
+## Ruby 2.2.2 with its fast kernels (2026-12-24)
+
+One MI50, production settings (`G9_PCHUNK=2048`, `G9_MOE_DEV=1`, `G9_SYS_CHECKPOINT=1`, 128K context, MTP 1207 head),
+2.1.3 with `G9_TUNE` against 2.2.2 with patches 02 and 03 (ported) and the 18 switches. All 5 `seeds.py`, 5 greedy and
+6 `code.py` hashes identical; `answers.py` passes (tool calls, image, 59K needle); 30 minutes of `code.py` + `seeds.py`
+loops without a stall.
+
+| tok/s | 190 W: 2.1.3 | 190 W: 2.2.2 fast | 225 W: 2.1.3 | 225 W: 2.2.2 fast |
+|---|---|---|---|---|
+| chat | 167.8 | 192.3 | 167.9 | 192.1 |
+| code | 219.6 | 258.3 | 219.5 | 259.8 |
+| file edit | 299.3 | 342.0 | 300.4 | 340.7 |
+| programming (`code.py`) | 235.6 | 273.6 | 235.3 | 277.9 |
+| prompts 10.5K / 42K / 84K | 1780 / 1694 / 1662 | 1933 / 1847 / 1789 | 1834 / 1762 / 1708 | 2007 / 1912 / 1838 |
+
+2.2.2 with `G9_FAST=0` is as fast as 2.1.3: the gain is the kernels. Not used: the kernel table on top (prompts -6 %),
+`G9_R5_ROUTER`/`G9_R6_HC` (within noise; upstream leaves them off after a stall), MTP depth 3 or 5 (-9 %).
+v2.2.2's own Dockerfile does not build: its CMakeLists.txt needs `tests/fast-test.cpp`, which the Dockerfile and
+`.dockerignore` leave out, so CI and `build.sh` add it.
+
+## Ruby 2.1.3 with patches 02 and 03 (2026-12-18)
+
+One MI50 at 150 W, UD-Q4_K_XL file, `bench/chat/suite.py` (`prefill.py`, `seeds.py` and `code.py`, six programming tasks as a
+coding agent sends them). Every arm wrote the same text (same hashes), so only speed differs. Two rounds:
+
+| tok/s | 2.1.2-p1 | 2.1.3 | 2.1.3 + 02 | **2.1.3 + 03, 02 off** |
+|---|--:|--:|--:|--:|
+| prompt 6.5K / 26K / 52K | 1549 / 1481 / 1446 | | | **1648 / 1598 / 1565** |
+| new agent session, 20K tokens | 13.8 s | | | **12.8 s** |
+| chat / code / edit | 163.5 / 212.7 / 281.7 | 163.9 / 213.1 / 281.7 | 154.6 / 205.7 / 268.3 | **164.0 / 213.5 / 285.5** |
+| programming, all six / tool-call edit | 230.0 / 305.6 | 230.7 / 305.5 | 225.8 / 308.1 | 229.1 / **312.1** |
+
+The 2.1.3 column is patch 03 with its switches off (`G9_LOOKUP_ANCHOR=0 G9_LOOKUP_SUBST=0 G9_LOOKUP_TIE=0
+G9_LOOKUP_STRIP=1`), which drafts as 2.1.3 does. The MTP head's own settings stay best: a draft vocabulary of 32K or 98K
+and patch 02's thresholds (`G9_MTP_PMIN` 0.4 / 0.6) gave 220-230 against 229-231 for programming.
+
+## 190 W, and where a cycle's time goes (2026-12-18)
+
+With both power supplies fed the cards run at 190 W (`rocm-smi --setpoweroverdrive 190`), the power Ruby's own figures are at. At
+150 W the card sat at its cap while decoding (1386-1485 MHz of 1725). Card 7, production settings, same text:
+
+| | 150 W | **190 W** | |
+|---|--:|--:|--:|
+| prompt 26K / 52K tokens | 1598 / 1565 | **1712 / 1674** | +7 % |
+| new agent session, 20K tokens | 12.8 s | **12.0 s** | |
+| chat / Dutch / thinking | 163.8 / 151.0 / 149.2 | **167.8 / 154.8 / 152.5** | +2-3 % |
+| code / edit / tool-call edit | 213.1 / 285.7 / 312.2 | **220.0 / 298.9 / 326.1** | +3-5 % |
+| programming, all six | 229.0 | **236.9** | +3 % |
+
+`bench/chat/profile-cycle.sh` (g9-gen `G9_MTP_PROF` and rocprofv3, 150 W): an MTP cycle is 11.4 ms, of which the verify
+pass is 9.8, the drafts 0.8 and host work 0.2; GPU time is the wall time, so host work and launch gaps (hipGraph) have
+little to give. A token reads about 3 GB of weights (dense Q8_0 1.9 GB, 8 experts a layer 0.64, lm head 0.4) at about
+385 GB/s. By kernel: dense Q8_0 matvecs 21 % of GPU time (~610 GB/s by our estimate), the hc mixers `k_hcfn` 16 %
+(~190 GB/s), expert gate/up/down 28 %, the router 5 % (15 us for 2.1 MB), GDN 9 %, the lm head 7 %.
+
+Tried after that, one card at 150 W (`bench/chat/ab.sh`), none kept:
+
+| | programming | chat / code / edit | text |
+|---|--:|--:|---|
+| production | 229.0 | 163.8 / 213.1 / 285.7 | |
+| `G9_GU_GMIN=4` / `2` (experts grouped from fewer columns) | 230.1 / - | 164.4 / 215.9 / 285.8, 162.4 / 214.7 / 286.0 | same |
+| `G9_RS_HC=1 G9_RS_HC_FN=1` (Ruby's streamed hc mixers, off unless set) | 222.1 | 151.0 / 205.4 / 285.1 | **changed** |
+| `tried/04-wider-lookup-verify.patch` (gfx900 fork 10427ff: lookup verify up to 16 columns) | 226.8 | 164.8 / 213.6 / **262.7** | same |
+
+Then at 190 W (`bench/chat/ab.sh`, same text in every arm):
+
+| | prompt 26K / 52K | programming | chat / code / edit |
+|---|--:|--:|--:|
+| production, 190 W | 1710 / 1674 | 236.2 | 167.6 / 219.7 / 298.6 |
+| 225 W (the card's own limit) | 1767 / 1728 | 237.7 | 167.9 / 220.6 / 300.6 |
+| clock level forced `high` | 1714 / 1675 | 237.0 | 167.5 / 219.7 / 298.6 |
+| **`G9_MOE_DEV=1`** (kept) | **1721 / 1686** | - | 167.5 / 219.8 / 298.6 |
+| rewritten router (`tried/04-faster-router.patch`, `G9_ROUTER_V2=1` / `2`) | - | 235.3 / 234.8 | 166.4 / 219.2 / 296.5 |
+
+225 W gives prompts another 3 % and replies nothing: at 190 W decode no longer sits at the cap. Kept at 190 W. The
+router rewrite (one wave a block, every load issued before the first sum) left the replies where they were: the
+router is about 5 % of a cycle and most of its 15 us is one fixed pass over its 2.1 MB plus the hand-off.
+
+The 16-column verify costs more than the longer lookup runs gain on one MI50 (edits -8 %, tool-call edits -9 %); the
+fork measured its gain on two MI25s with the row split.
+
+## Measured
+
+One MI50 at 150 W, a Q4_K_M GGUF of Qwen4-35B-A3B (an uncensored fine-tune, same architecture and size), sampling
+at temperature 1.0, top_p 0.95, top_k 20, one chat, 2026-12-16/17. `../../bench/chat/bench.py`, same card and session for every row:
+
+| tok/s | llama.cpp (gfx906 fork) | llama.cpp, new MTP head and `-bs` | **Ruby** |
+|---|--:|--:|--:|
+| chat | 62 | 68 | **93** (+50 %) |
+| code | 77 | 83 | **117** (+52 %) |
+| file edit | 93 | 99 | **169** (+82 %) |
+| prompt of 5K tokens | 961 | 952 | **1200** (+25 %) |
+
+Ruby with 8 chats on one card (`SLOTS=8`): 117 tok/s in total at 2, 156 at 4, 179 at 8. Slower per chat than
+a card each, so with eight cards we run one chat per card.
+
+`../../bench/chat/answers.py` passes on Ruby: maths, Dutch, effort off, a tool call and its result, a streamed tool call,
+an image, and a needle in a 59K-token prompt.
+
+## Prompt reading and the model file (2026-12-17)
+
+`../../bench/chat/prefill.py` on one card: fresh prompts of several lengths, and a coding agent starting three new conversations
+with the same 20K-token system prompt and tools. Each change on top of the row above it; base ran twice, 1-2 % apart.
+
+| | 1.6K | 6.5K | 26K | 52K tokens | new agent chat, first token |
+|---|--:|--:|--:|--:|--:|
+| Ruby 2.1.2 with the head and table above | 1278 | 1218 | 1192 | 1176 | 17.0 s |
+| + `G9_SYS_CHECKPOINT=1` | 1258 | 1218 | 1192 | 1176 | **0.4 s** (first one 17 s) |
+| + `G9_PCHUNK=2048` | 1352 | 1304 | 1283 | 1257 | 0.4 s |
+| + Q8-dense model file | **1464** | **1420** | **1390** | **1363** | 0.4 s |
+| (`G9_PCHUNK=4096` instead) | 1363 | 1307 | 1293 | 1278 | 0.4 s |
+
+**Q8-dense file** (`../../model/hybrid.py`): our Q4_K_M file with its dense weights (attention, GDN out, shared expert;
+220 tensors) copied raw from the Q8_0 file of the same repo; the experts are byte-identical. Ruby's prefill GEMMs
+read Q8_0 directly and convert other types to int8 again for every chunk, and its decode matvecs are faster on
+Q8_0 too. +0.6 GB VRAM, more precise dense weights. Replies with `../../bench/chat/seeds.py`, same settings otherwise:
+
+| tok/s | chat | Dutch | code | edit | thinking |
+|---|--:|--:|--:|--:|--:|
+| Q4_K_M file | 100.8 | 88.9 | 131.4 | 167.4 | 94.5 |
+| **Q8-dense file** | **116.5** | **105.9** | **157.0** | **214.4** | **109.0** |
+
+`../../bench/chat/answers.py`: all pass on the Q8-dense file.
+
+**UD-Q4_K_XL file** (`../../model/udxl.sh`, served since 2026-12-17): Unsloth's UD-Q4_K_XL recipe, read from the tensor
+types in their GGUF headers (gate/up experts Q4_K in layers 0-23 and Q5_K above, down experts Q5_K/Q6_K, dense
+weights Q8_0, embeddings IQ4_NL), applied to the uncensored Q8_0 file with Unsloth's importance matrix, plus Ruby's
+`Qwen4-35B-A3B-UD-Q4_K_XL.tune`. 35.6 GB. Same seeds, two rotated rounds each, identical results in both:
+
+| tok/s | chat | Dutch | code | edit | thinking | prompt 1.6K | 6.5K | 26K |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| Q8-dense file | 116.5 | 106.0 | 157.0 | 214.5 | 109.0 | 1483 | 1423 | 1392 |
+| **UD-Q4_K_XL file** | **163.9** | **150.9** | **213.2** | **281.7** | **149.3** | **1623** | **1548** | **1478** |
+
+Tried in the same session, not deployed: `G9_LOOKUP_RUN=0` (Ruby issue #24: same speed here), `G9_EDIT_CHECKPOINT=1`
+(about 2 % slower replies).
+
+## What we tried on top (bench/chat/seeds.py, fixed seeds: identical text in every arm)
+
+| tok/s | chat | Dutch | code | edit | thinking |
+|---|--:|--:|--:|--:|--:|
+| Ruby 2.1.2 as released | 98.7 | 87.1 | 130.1 | 162.4 | 93.4 |
+| + kernel table for our file (`G9_TUNE`) | 101.0 | 88.8 | 131.5 | 162.2 | 94.5 |
+| + drafts from the sampler's draw, margin 1 | 90.3 | 79.5 | 124.2 | 171.5 | 85.7 |
+| + drafts from the sampler's draw, Ruby's depth | 98.1 | 87.7 | 128.6 | 164.2 | 92.6 |
+| `G9_MTP_GAP=2` / `6` | 98.9 / 100.2 | 84.2 / 90.2 | 130.8 / 128.4 | 169.3 / 169.3 | 91.7 / 94.3 |
+| `G9_PLE_PF=0` | 98.1 | 88.0 | 128.8 | 164.2 | 92.7 |
+
+Run-to-run noise is about 2-3 %, so only the drafting row with margin 1 is a real change, and it trades chat for
+edits. Ruby as released is already at its best for one chat on our card.
+
+- **Kernel table.** Ruby picks its tuned kernel choices by file name, and our file's name does not match
+  Unsloth's. The image points `G9_TUNE` at the table for the same quant. Within noise, kept because it is
+  what Ruby measured best.
+- **Drafting with the sampler's draw** (patch 01, until 2.1.2-p1). At temperature 1 the
+  reply is a random draw from the model's top tokens, and Ruby's MTP head drafts its top-1, so a draft only
+  survives when the draw lands on it. Ruby's draw is a counter draw (seed and position), so the draft can make
+  the very same draw on the head's distribution. Drafts are then kept more often (0.78 -> 0.93 a cycle on chat),
+  and the text stays byte-identical, as the verify is unchanged. But each cycle costs more (19 -> 23 ms: a top-20
+  on every draft, and the margin rule drafts deeper), which eats the gain, and with Ruby's own depth rule it is
+  even. Dropped with 2.1.3 (it was off, `G9_DRAFT_SEED=0`); the patch is in this repo's history.

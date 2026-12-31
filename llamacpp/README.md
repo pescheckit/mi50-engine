@@ -1,10 +1,23 @@
-# llama.cpp
+# llama.cpp on the MI50
 
-llama.cpp for gfx906, with the improvements that apply to it. On one MI50 at 190 W it is 2.3-2.9x slower than
-[../ruby](../ruby) at replies, 2.4x at programming and 1.6-1.7x at prompts ([../RESULTS.md](../RESULTS.md)).
+llama.cpp for gfx906, from the fork [sixvolts/llamacpp-gfx906-furnace](https://github.com/sixvolts/llamacpp-gfx906-furnace):
+stock llama.cpp aborts on this card under ROCm 7. `Dockerfile` builds it (`--build-arg REF=<commit>`, about 15 minutes).
 
-The fork is [sixvolts/llamacpp-gfx906-furnace](https://github.com/sixvolts/llamacpp-gfx906-furnace): stock
-llama.cpp aborts on gfx906 under ROCm 7. `Dockerfile` builds it (`--build-arg REF=<commit>`, about 15 minutes).
+## Speed on one card
+
+One chat on one MI50, Qwen4-35B-A3B:
+
+| | First run (16 Dec) | Now (18 Dec) | Improvement |
+|---|--:|--:|--:|
+| Chat | 62 tok/s | **73 tok/s** | **1.18x as fast** |
+| Code | 77 tok/s | **94 tok/s** | **1.22x as fast** |
+| File edit | 93 tok/s | **104 tok/s** | **1.11x as fast** |
+| Reading a prompt (5K, now 6.5K tokens) | 961 tok/s | **1108 tok/s** | **1.15x as fast** |
+| Programming tasks | not measured | **96 tok/s** | |
+
+"First run" is the fork with a Q4_K_M model file, without our settings, at 150 W and with a slightly different test
+(`bench.py`). "Now" has every setting below and the UD-Q4_K_XL file, at 190 W. [Ruby](../ruby/) is 2.3-2.9x as fast at
+replies in the same test ([RESULTS.md](../RESULTS.md)), and has become faster since.
 
 ## Our improvements for llama.cpp
 

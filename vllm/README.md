@@ -1,9 +1,26 @@
-# vLLM
+# vLLM on the MI50
 
-[ttdxq/gfx906-vllm](https://github.com/ttdxq/gfx906-vllm) keeps vLLM running on gfx906 with prebuilt wheels and
-runs Qwen4 GGUF on one MI50. Here it replies a little faster than llama.cpp, reads short prompts slower, and is
-2.2-2.8x slower than Ruby at replies and 1.7-1.9x at prompts ([../RESULTS.md](../RESULTS.md)); its strength is many
-chats per card.
+[ttdxq/gfx906-vllm](https://github.com/ttdxq/gfx906-vllm) keeps vLLM running on gfx906 with prebuilt wheels, and runs
+Qwen4 GGUF files. Its strength is many chats per card; the numbers here are for one chat.
+
+## Speed on one card
+
+One chat on one MI50, Qwen4-35B-A3B:
+
+| | First run (17 Dec) | Now (18 Dec) | Improvement |
+|---|--:|--:|--:|
+| Chat | 66.9 tok/s | **75.5 tok/s** | **1.13x as fast** |
+| Code | 87.7 tok/s | **97.4 tok/s** | **1.11x as fast** |
+| File edit | 101.3 tok/s | **107.8 tok/s** | **1.06x as fast** |
+| Reading a prompt, 1.6K tokens | 632 tok/s | **968 tok/s** | **1.53x as fast** |
+| Reading a prompt, 26K tokens | 755 tok/s | **975 tok/s** | **1.29x as fast** |
+| Programming tasks | 91.2 tok/s | **99.9 tok/s** | **1.10x as fast** |
+
+"First run" is at 150 W with the Q8-dense model file (programming: 18 December, UD-Q4_K_XL file). "Now" is at 190 W with
+the UD-Q4_K_XL file. Almost all of the gain is one setting: running each step as one prepared graph (`FULL_DECODE_ONLY`).
+[Ruby](../ruby/) is 2.2-2.8x as fast at replies in the same test ([RESULTS.md](../RESULTS.md)), and has become faster since.
+
+## Build and start
 
 `Dockerfile` builds `mi50/vllm:ttdxq-1211`: Ubuntu 26.04 (the wheels need glibc 2.43), ROCm 10.1 with
 gfx906 kernels copied from mixa3607/rocm-gfx906, and the wheels from ttdxq's releases in a `wheels/` folder of the
