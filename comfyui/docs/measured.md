@@ -2,12 +2,12 @@
 
 The history behind the times in the [README](../README.md).
 
-Images, warm, 1024x1024, 190 W, bf16 files computed in fp16, with patch 13 (2026-12-30; four cards 2026-12-31):
+Images on one card, warm, 1024x1024, 190 W, bf16 files computed in fp16:
 
-| Model | Steps | One card | Two cards (`image_split2`) | Four cards | Before patch 13, one card |
-|---|---|---|---|---|---|
-| Z-Image Turbo | 8 | 29.5 s | 20.0 s | **13-15 s** | 33.1 s |
-| Qwen-Image 2.1 | 25 | 93.5 s (2026-12-31, with patch 16; 97.1 s before) | 60.1 s | **35 s** (new prompt 37 s; patches 16, 17) | 112.1 s |
+| Model | Steps | Before patch 13 | With patch 13 (2026-12-30) | With patch 16 too (2026-12-31) |
+|---|---|---|---|---|
+| Z-Image Turbo | 8 | 33.1 s | 29.5 s | not measured |
+| Qwen-Image 2.1 | 25 | 112.1 s | 97.1 s | **93.5 s** |
 
 The first measurements, one card at 190 W (2026-12-21, before most patches and nodes):
 
@@ -24,8 +24,8 @@ Ming drew four apples where the prompt asked for three. Several cards running on
 not slow each other down.
 
 Video, LTX-2.5 22B distilled image-to-video, bf16 weights computed in fp16, ComfyUI's own two-stage graph
-(`video_ltx2_5_i2v`), 1024x768, 5 s at 24 fps (121 frames) with audio, on two MI50s (transformer and text encoder on
-one, VAEs on the other):
+(`video_ltx2_5_i2v`), 1024x768, 5 s at 24 fps (121 frames) with audio, every step on one MI50 (a second one
+only held the VAEs):
 
 | Part | Time |
 |---|---|
@@ -33,17 +33,14 @@ one, VAEs on the other):
 | stage 2, 1024x768, 3 steps | 110 s (36.6 s a step) |
 | whole clip, including the text encoder and loading | 6 min 23 s |
 
-Now, with four cards on every step (`ltx-i2v-4cards.json`, 190 W, 2026-12-31): **86 s** with the models loaded, 151 s for
-the first clip after a start. Two cards (`ltx-i2v-fast.json`, 2026-12-30): 117 s. The table and the times below are from before that.
-
 At 225 W with the attention grid swap: stage 2 30.9 s a step (36.6 s without it, same output), the whole clip
 including the decode in 5 min 41 s.
 
 The same clip generated directly at 1536x1152 (stage 1 at 768x576): stage 1 at 6.8 s a step, stage 2 at 144.7 s a step,
 13 min 22 s in all.
 
-SeedVR2 7B, 21 frames to 1536x1152, with the VAE patch: 108 s for everything with the fp16 fix (plain fp16: black; fp32: 178 s), encode+decode 200 s cold on one card,
-76 s warm tiled on one card, 54 s warm over two. Sampling 41 frames: 42 s on one card, 23 s on two with the chunk node.
+SeedVR2 7B on one card, with the VAE patch: encode and decode of 21 frames at 1536x1152 200 s cold, 76 s warm and tiled;
+sampling 41 frames 42 s.
 
 ### Power
 
@@ -64,7 +61,7 @@ The whole box then draws at most 8 x 190 = 1520 W for the GPUs.
 ## Other video models, measured (2026-12-22)
 
 Image-to-video, one clip of 5 s at about 850x480, the start frame and prompt of `bench/comfyui/workflows/*-small.json`,
-two MI50s at 225 W, 16-bit weights computed in fp16. Warm: models already loaded; cold: the first run, with loading.
+every step on one MI50 at 225 W (a second one held other parts), 16-bit weights computed in fp16. Warm: models already loaded; cold: the first run, with loading.
 
 | Model | Steps | Per step | Clip, warm | Clip, cold | Sound |
 |---|---|---|---|---|---|
