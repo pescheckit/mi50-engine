@@ -41,6 +41,7 @@ Every improvement on one card, from the first run until now, in 16-bit with iden
 | 31 Dec | **Our own attention kernel** (16), 190 W | one attention call | 24.1 ms | 17.9 ms | **-26 %** |
 | | | Qwen-Image, 8 steps | 32.0 s | 30.4 s | -5 % |
 | | | Qwen-Image, whole image | 97.1 s | **93.5 s** | -4 % |
+| 31 Dec | Photo edits skip the unused negative prompt and remember the photo | Qwen-Image edit, 6 steps, 190 W | 38.6 s | **35.1 s** | **-9 %** |
 
 ## More detail
 

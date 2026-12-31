@@ -127,6 +127,11 @@ Our own custom nodes, one file each in [nodes/](../nodes/):
   model and the prompt worker thread died). Now one RLock wraps every model-management entry point, re-applied
   outermost on each call so MultiGPU's patched `load_models_gpu` sits inside, and the worker never enters model
   management: 5 full clips with the split, no crash, identical.
+- `qwen_edit_encode.py`: `TextEncodeQwenImage21` encodes the negative prompt too, with a second pass of the vision
+  tower and the language model over the photo, and at cfg 1 the sampler never reads it. Here it is encoded only when
+  something reads it. The vision features and VAE latents of the last 4 photos are remembered (`QWEN_EDIT_MEMO`), so
+  another prompt for the same photo skips both. An edit on one card, 6 steps: 38.5 -> 34.9 and 38.7 -> 35.2 s, both
+  pictures identical. `QWEN_EDIT_ENCODE=0` disables.
 - `image_split2.py` (off unless `IMAGE_SPLIT_DEVICE=cuda:1`): every Z-Image and Qwen-Image step computed on two cards at
   once, half of the image rows each, pixel-identical to one card: Z-Image 29.5 -> 20.0 s, Qwen-Image 97 -> 60 s at
   1024x1024; with three helper cards 13-15 s and 35 s. The second card streams its weights from RAM and lets go of them when ComfyUI drops the model, so video
