@@ -7,6 +7,9 @@ and V through SGPRs:
   64-key tile: a wave scores 16 of the keys, then sums 32 of the 128 dims. LDS only passes the maxima, the sums and P on.
 - the 4 dot2 on one score or sum run back to back, as in patch 13 (-3.1 % a call); the last pass over the dims fetches V
   and the last pairs fetch the next tile's K and Q, instead of loads nobody uses and a cold start (-1.7 %).
+- shorter softmax (2026-12-31): the maximum is taken over the raw scores with v_max3 and scaled once, a score's first dot2
+  adds to an inline 0, and P's second half is converted in place through SDWA: 17.65 -> 17.38 ms a call (4096 x 4143, 32
+  heads, 190 W). Chains of 8 dot2 on the V side: 17.34. The scale has to be positive, as it always is here.
 - k, v and q are repacked first (0.3 ms of 18), so the loads are contiguous.
 - 122 VGPRs, two waves a SIMD. One tile is one asm block, printed by gen() below; left to the compiler, the softmax took
   148 VGPRs, one wave a SIMD and twice the time of the stock kernel.
@@ -20,7 +23,7 @@ ROOT = "/comfyui/custom_nodes/ComfyUI-GPU-Tuning/"
 R=range
 def sload(base,slot,off): return [f"s_load_dwordx16 s[{36+32*slot+16*q}:{36+32*slot+16*q+15}], s[{base}:{base+1}], {off+64*q}" for q in R(2)]
 def qload(buf,off): return [f"global_load_dwordx4 v[{96+8*buf+4*h}:{99+8*buf+4*h}], v112, s[22:23]"+(f" offset:{off+1024*h}" if off+h else "") for h in R(2)]
-def qpass(last):
+def qpass(last,first=False):             # first: a score's first dot2 adds to 0 instead of a cleared register
     o=[]
     for b in R(4):                       # a slot: 4 dim pairs x 8 keys, so the 4 dot2 on one score run back to back
         slot=b&1; o.append("s_waitcnt lgkmcnt(0)")
@@ -32,11 +35,11 @@ def qpass(last):
             elif not last: o+=["s_add_u32 s22, s22, 4096","s_addc_u32 s23, s23, 0"]+qload(0,0)
         for k in R(8):
             for h in R(2):
-                for d in R(4): a=16*h+8*(b&1)+k; o.append(f"v_dot2_f32_f16 v{a}, s{36+32*slot+8*d+k}, v{96+8*buf+4*h+d}, v{a}")
+                for d in R(4): a=16*h+8*(b&1)+k; o.append(f"v_dot2_f32_f16 v{a}, s{36+32*slot+8*d+k}, v{96+8*buf+4*h+d}, "+("0" if first and b<2 and d==0 else f"v{a}"))
     return o
 def qk():                                # K slot 0 and Q chunk 0 are there already: gen() or the tile before fetched them
-    o=["s_mov_b32 s24, 7"]+[f"v_mov_b32 v{i}, 0" for i in R(32)]+["1:"]+qpass(False)
-    o+=["s_add_u32 s20, s20, 512","s_addc_u32 s21, s21, 0","s_sub_u32 s24, s24, 1","s_cmp_lg_u32 s24, 0","s_cbranch_scc1 1b"]
+    adv=["s_add_u32 s20, s20, 512","s_addc_u32 s21, s21, 0"]
+    o=["s_mov_b32 s24, 6"]+qpass(False,True)+adv+["1:"]+qpass(False)+adv+["s_sub_u32 s24, s24, 1","s_cmp_lg_u32 s24, 0","s_cbranch_scc1 1b"]
     return o+qpass(True)+["s_sub_u32 s22, s22, 28672","s_subb_u32 s23, s23, 0"]
 # LDS: P [8 groups of 4 pairs][128 rows][16 B] 16 KB; max [wave][128] at 16384; sums [wave][128] at 18432
 # v112 lane*16; v113 base+lane*16; v114 base+lane*4; v115 = v113+wave*4096; v116 = v114+wave*512; v117/118 m_run; v119/120 l_run
@@ -46,8 +49,10 @@ def soft():
     for c in R(15,-1,-1): e(f"s_cmp_gt_i32 s28, {c}"); e("s_cbranch_scc1 2f"); e(f"v_mov_b32 v{c}, s27"); e(f"v_mov_b32 v{16+c}, s27")
     e("2:")
     for h in R(2):
-        e(f"v_mul_f32 v{96+h}, s25, v{16*h}")
-        for c in R(1,16): e(f"v_mul_f32 v98, s25, v{16*h+c}"); e(f"v_max_f32 v{96+h}, v{96+h}, v98")
+        m=96+h; r=16*h                   # the largest raw score; scaled once, after the four waves' maxima
+        e(f"v_max3_f32 v{m}, v{r}, v{r+1}, v{r+2}")
+        for c in R(3,15,2): e(f"v_max3_f32 v{m}, v{m}, v{r+c}, v{r+c+1}")
+        e(f"v_max_f32 v{m}, v{m}, v{r+15}")
         e(f"ds_write_b32 v116, v{96+h} offset:{16384+256*h}")
     e("s_waitcnt lgkmcnt(0)"); e("s_barrier")
     for h in R(2):
@@ -55,7 +60,7 @@ def soft():
     e("s_waitcnt lgkmcnt(0)")
     for h in R(2):
         x=98+4*h; m=96+h
-        e(f"v_max_f32 v{x}, v{x}, v{x+1}"); e(f"v_max_f32 v{x+2}, v{x+2}, v{x+3}"); e(f"v_max_f32 v{m}, v{x}, v{x+2}")
+        e(f"v_max3_f32 v{m}, v{x}, v{x+1}, v{x+2}"); e(f"v_max_f32 v{m}, v{m}, v{x+3}"); e(f"v_mul_f32 v{m}, s25, v{m}")
     # a -> v106+h, beta -> v108+h
     for h in R(2):
         m=96+h; mr=117+h
@@ -71,34 +76,35 @@ def soft():
                     else: e(f"v_mul_f32 v{t}, s25, v{r}"); e(f"v_sub_f32 v{t}, v{t}, v{96+h}")
                     e(f"v_mul_f32 v{t}, s26, v{t}")
                 for q in (0,1): e(f"v_exp_f32 v{98+q}, v{98+q}")
-                for q in (0,1): e(f"v_mul_f32 v{98+q}, v{108+h}, v{98+q}"); e(f"v_cvt_f16_f32 v{100+q}, v{98+q}")
-                e("v_add_f32 v102, v98, v99"); e(f"v_lshl_or_b32 v{16*h+i//2}, v101, 16, v100")
-                e(f"v_mov_b32 v{103+j}, v102" if c==0 else f"v_add_f32 v{103+j}, v{103+j}, v102")
+                for q in (0,1): e(f"v_mul_f32 v{98+q}, v{108+h}, v{98+q}")
+                d=16*h+i//2              # a score already used: the pair of P goes there, the second half through SDWA
+                e(f"v_cvt_f16_f32 v{d}, v98"); e(f"v_cvt_f16_f32_sdwa v{d}, v99 dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:DWORD")
+                if c==0: e(f"v_add_f32 v{103+j}, v98, v99")
+                else: e("v_add_f32 v102, v98, v99"); e(f"v_add_f32 v{103+j}, v{103+j}, v102")
         e("v_add_f32 v103, v103, v104"); e(f"ds_write_b32 v116, v103 offset:{18432+256*h}")
         for j in R(2): e(f"ds_write_b128 v115, v[{16*h+4*j}:{16*h+4*j+3}] offset:{2048*j+1024*h}")
     e("s_waitcnt lgkmcnt(0)"); e("s_barrier")
     for h in R(2):
-        for w in R(4): e(f"ds_read_b32 v{4*h+w}, v114 offset:{18432+512*w+256*h}")
+        for w in R(4): e(f"ds_read_b32 v{96+4*h+w}, v114 offset:{18432+512*w+256*h}")
     o.extend(pload(0,0))
     for h in R(2):
         for i in R(32): e(f"v_mul_f32 v{32+32*h+i}, v{32+32*h+i}, v{106+h}")
     e("s_waitcnt lgkmcnt(0)")
     for h in R(2):
-        x=4*h; e(f"v_add_f32 v{x}, v{x}, v{x+1}"); e(f"v_add_f32 v{x+2}, v{x+2}, v{x+3}"); e(f"v_add_f32 v{x}, v{x}, v{x+2}"); e(f"v_fma_f32 v{119+h}, v{119+h}, v{106+h}, v{x}")
+        x=96+4*h; e(f"v_add_f32 v{x}, v{x}, v{x+1}"); e(f"v_add_f32 v{x+2}, v{x+2}, v{x+3}"); e(f"v_add_f32 v{x}, v{x}, v{x+2}"); e(f"v_fma_f32 v{119+h}, v{119+h}, v{106+h}, v{x}")
     return o
-PB=[8,16]                                # P buffers live where the scores were
-def pload(buf,j): return [f"ds_read_b128 v[{PB[buf]+4*h}:{PB[buf]+4*h+3}], v113 offset:{2048*j+1024*h}" for h in R(2)]
-def pv():
+def pload(buf,j): return [f"ds_read_b128 v[{16*buf+8*h+4*u}:{16*buf+8*h+4*u+3}], v113 offset:{2048*(2*j+u)+1024*h}" for h in R(2) for u in R(2)]
+def pv():                                # the P buffers live where the scores were, 8 key pairs each
     o=[]
-    for p in R(32):                      # a slot: 4 key pairs x 8 dims
-        slot=p&1; j=p//4; buf=j&1
+    for p in R(32):                      # a slot: 8 key pairs x 4 dims, so the 8 dot2 on one sum run back to back
+        slot=p&1; j=p//8; buf=j&1
         if p: o.append("s_waitcnt lgkmcnt(0)")
-        if p%4==0 and j<7: o+=pload(buf^1,j+1)
+        if p%8==0 and j<3: o+=pload(buf^1,j+1)
         if p==28: o+=qload(0,0)
         o+=sload(30,slot^1,(p+1)*128) if p<31 else sload(20,0,16384-7*512)    # the next tile's first K
-        for i in R(8):
+        for i in R(4):
             for h in R(2):
-                for q in R(4): a=32+32*h+8*(p%4)+i; o.append(f"v_dot2_f32_f16 v{a}, v{PB[buf]+4*h+q}, s{36+32*slot+8*q+i}, v{a}")
+                for q in R(8): a=32+32*h+4*(p%8)+i; o.append(f"v_dot2_f32_f16 v{a}, v{16*buf+8*h+q}, s{36+32*slot+4*q+i}, v{a}")
     return o
 
 
@@ -111,8 +117,8 @@ def gen():
 
 
 CU = r'''// ---- SGPR kernel (mi50-engine patch 16) ----
-// k -> [B*H][64-key tile][4 waves][16 chunks][2 x 8 keys][4 pairs of dims][8 keys] dwords; v -> [B*H][tile][4 waves][8 chunks]
-// [4 x 8 dims][4 key pairs][8 dims] dwords
+// k -> [B*H][64-key tile][4 waves][16 chunks][2 x 8 keys][4 pairs of dims][8 keys] dwords; v -> [B*H][tile][4 waves][4 chunks]
+// [8 x 4 dims][8 key pairs][4 dims] dwords
 __global__ void __launch_bounds__(256) sg_pack_kv(const u4* __restrict__ k, const u4* __restrict__ v, u4* __restrict__ pk, u4* __restrict__ pv, int SK, int H, int NT_) {
     __shared__ __align__(16) uint32_t Lk[64][64]; __shared__ __align__(16) uint32_t Lv[64][64];
     const int t = threadIdx.x, bh = blockIdx.x, kt = blockIdx.y, b = bh / H, h = bh - b * H;
@@ -127,7 +133,7 @@ __global__ void __launch_bounds__(256) sg_pack_kv(const u4* __restrict__ k, cons
     for (int i = 0; i < 4; ++i) {
         const int o = t + 256 * i, w = o >> 8;
         { const int d = ((o >> 4) & 15) * 4 + ((o >> 1) & 3), k0 = ((o >> 3) & 1) * 8 + (o & 1) * 4 + w * 16; pk[base + o] = make_uint4(Lk[k0][d], Lk[k0 + 1][d], Lk[k0 + 2][d], Lk[k0 + 3][d]); }
-        { const int p = ((o >> 5) & 7) * 4 + ((o >> 1) & 3), dd = (((o >> 3) & 3) * 8 + (o & 1) * 4 + w * 32) / 2; const uint32_t a0 = Lv[2 * p][dd], a1 = Lv[2 * p][dd + 1], b0 = Lv[2 * p + 1][dd], b1 = Lv[2 * p + 1][dd + 1];
+        { const int p = ((o >> 6) & 3) * 8 + (o & 7), dd = (((o >> 3) & 7) * 4 + w * 32) / 2; const uint32_t a0 = Lv[2 * p][dd], a1 = Lv[2 * p][dd + 1], b0 = Lv[2 * p + 1][dd], b1 = Lv[2 * p + 1][dd + 1];
           pv[base + o] = make_uint4(pk_lo(a0, b0), pk_hi(a0, b0), pk_lo(a1, b1), pk_hi(a1, b1)); }
     }
 }

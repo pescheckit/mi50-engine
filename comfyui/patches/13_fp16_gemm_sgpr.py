@@ -11,6 +11,11 @@ This one uses no LDS in the k loop (the idea of Ruby's k_mmq_sg, for fp16):
   instead of the register file: +4.7 to +5.0 % at 190 W (2026-12-31). Without loads, chains of 1, 2, 4 and 8 give 12.1,
   12.5, 12.8 and 13.0 TMAC/s; 8 needs a w buffer more, which leaves two waves a SIMD. Idea: github.com/fsword73/SGEMM_on_VEGA.
 - both operands are double-buffered; the k loop is one asm block, printed by gen() below.
+- waves that are left after the last full round over the 240 SIMDs run on alone: 16 of the 4096 at 4096 rows x 4096
+  columns. Up to 120 of them are done as twice as many 16-row tiles from the same packed x (tail() below, 2026-12-31).
+  Same bits, MI50 at 190 W, K 4096: 4096 x 4096 6.79 -> 6.53 ms (-3.8 %), 1024 rows -12 %, 4143 rows -3.4 %, 4096 x 12288
+  -1.1 %, K 12288 -4 %; 3840, 4320, 6889 rows and N 24576 unchanged (no waves left, too many, or too long a call to show).
+  8-row tiles won no more and lost sooner. The small tiles read w ahead, hence 16 KB more in gfx906_f16_gemm_sg_w_bytes.
 - repacking goes through LDS tiles, column tiles first. With row blocks first, all groups in flight read one column, and
   4096-wide matrices (Qwen-Image) put that in one memory channel: 13.5 ms instead of 0.55 for a 24576x4096 weight.
 Every output sums the same products in the same order with the same instruction: bitwise equal on every shape tried.
@@ -47,8 +52,32 @@ def gen(R,C):
       +'\n#define KLOOP_CLOB "scc","memory",'+",".join(f'"s{i}"' for i in range(S0,100))+","+",".join(f'"v{i}"' for i in range(W0,W0+8*C))+"\n")
 
 
+def tail(R,C,T):
+    # The k loop of a T-row tile, from the same packed x: 8-row groups T/8 at a time out of the R/8 of a chunk. A chunk is short
+    # here, so w is fetched NB - 1 chunks ahead, into the registers of the accumulators a small tile does not have.
+    S0=36; G=T//8; ACC=T*C; LO=R*C+2; W0=(LO+4)//4*4; o=[]; e=o.append
+    B=[W0,W0+4*C]+list(range(ACC,R*C,4*C)); NB=len(B)
+    def sload(n):
+        for q in range(2): e(f"s_load_dwordx16 s[{S0+32*(n&1)+16*q}:{S0+32*(n&1)+16*q+15}], s[20:21], {n//G*16*R+(n%G)*128+q*64}")
+    def wload(b):
+        for j in range(C): e(f"global_load_dwordx4 v[{B[b]+4*j}:{B[b]+4*j+3}], v{LO}, s[22:23]"+(f" offset:{1024*j}" if j else ""))
+        e(f"s_add_u32 s22, s22, {1024*C}"); e("s_addc_u32 s23, s23, 0")
+    e("s_waitcnt vmcnt(0) lgkmcnt(0)"); sload(0)
+    for b in range(NB-1): wload(b)
+    e("1:")
+    for c in range(NB):
+        for g in range(G):
+            n=c*G+g; e("s_waitcnt lgkmcnt(0)"); sload(n+1)
+            if g==0: wload((c-1)%NB); e(f"s_waitcnt vmcnt({C*(NB-1)})")
+            for r in range(8):
+                for j in range(C):
+                    for p in range(4): a=(g*8+r)*C+j; e(f"v_dot2_f32_f16 v{a}, s{S0+32*(n&1)+p*8+r}, v{B[c]+4*j+p}, v{a}")
+        if c&1: e("s_sub_u32 s24, s24, 1"); e("s_cmp_eq_u32 s24, 0"); e("s_cbranch_scc1 2f")
+    e(f"s_add_u32 s20, s20, {16*R*NB}"); e("s_addc_u32 s21, s21, 0"); e("s_branch 1b"); e("2:"); e("s_waitcnt vmcnt(0) lgkmcnt(0)")
+    return f"#define T {T}\n#define TAIL_ASM \\\n"+" \\\n".join(f'  "{x}\\n"' for x in o)+"\n"
+
+
 CU = r'''// ---- SGPR kernel (mi50-engine patch 13) ----
-#define MW 1
 #define NW 2
 @KLOOP@// x [M,K] -> [M/R][K/2 padded][R] dwords, 4 k pairs of 8 rows together. A block: R rows x 32 pairs through LDS, so reads are 128 contiguous bytes a
 // row (strides like K=4096 hit few memory channels with one dword a row) and writes 4 KB runs.
@@ -79,29 +108,30 @@ __global__ void __launch_bounds__(256) pack_w(const uint4* __restrict__ w, uint4
         if (c0 + c < KS) p[(((int64_t)(b / C) * KS + c0 + c) * C + b % C) * 64 + l] = L[c][l];
     }
 }
-__global__ void __launch_bounds__(64 * MW * NW)
-sg_kernel(const uint32_t* px, const uint32_t* pw, const __half* bias, __half* out, int M, int N, int loops, int KSx, int KSw, int tm) {
+__global__ void __launch_bounds__(64 * NW)
+sg_kernel(const uint32_t* px, const uint32_t* pw, const __half* bias, __half* out, int M, int N, int loops, int KSx, int KSw, int tm) {   // tm: full row blocks; the rest as T-row tiles
     const int lane = threadIdx.x & 63, wv = threadIdx.x >> 6;
     // Four column groups per row block next to each other, so the waves running together share x lines too, not only w: half
     // the L2 misses, 1-3 % less time from 2304 rows. The last chunk is narrower: empty groups would unbalance the SIMDs (-7 %).
-    const int id = blockIdx.x, tn = (N + 64 * C * NW - 1) / (64 * C * NW), ch = id / (4 * tm), rs = id - ch * 4 * tm, bw = min(4, tn - ch * 4);
-    const int g = (rs / bw) * MW + wv % MW, b = (ch * 4 + rs % bw) * NW + wv / MW;
-    if (g * R >= M || b * 64 * C >= N) return;
-    uint64_t xa = (uint64_t)(px + (int64_t)g * KSx * R), wa = (uint64_t)(pw + (int64_t)b * KSw * 256 * C);
+    const int id = blockIdx.x, tn = (N + 64 * C * NW - 1) / (64 * C * NW), ch = id / max(4 * tm, 1), rs = id - ch * 4 * tm, bw = min(4, tn - ch * 4);
+    const int nt = (cdiv(M, R) - tm) * (R / T), id2 = id - tm * tn; const bool small = id2 >= 0;
+    const int g = small ? tm + id2 % nt / (R / T) : rs / bw, h = small ? id2 % nt % (R / T) : 0, b = (small ? id2 / nt : ch * 4 + rs % bw) * NW + wv;
+    if (g * R + h * T >= M || b * 64 * C >= N) return;
+    uint64_t xa = (uint64_t)(px + (int64_t)g * KSx * R + h * T * 4), wa = (uint64_t)(pw + (int64_t)b * KSw * 256 * C);
     int xl = __builtin_amdgcn_readfirstlane((int)xa), xh = __builtin_amdgcn_readfirstlane((int)(xa >> 32));
     int wl = __builtin_amdgcn_readfirstlane((int)wa), wh = __builtin_amdgcn_readfirstlane((int)(wa >> 32));
     register int r20 asm("s20") = xl; register int r21 asm("s21") = xh; register int r22 asm("s22") = wl; register int r23 asm("s23") = wh;
     register int r24 asm("s24") = __builtin_amdgcn_readfirstlane(loops); register int lo asm(LO_REG) = lane * 16;
 DECL_ACC
-    asm volatile(KLOOP_ASM : OUT_ACC, "+s"(r20), "+s"(r21), "+s"(r22), "+s"(r23), "+s"(r24)
-        : "v"(lo) : KLOOP_CLOB);
+    if (small) asm volatile(TAIL_ASM : OUT_ACC, "+s"(r20), "+s"(r21), "+s"(r22), "+s"(r23), "+s"(r24) : "v"(lo) : KLOOP_CLOB);
+    else asm volatile(KLOOP_ASM : OUT_ACC, "+s"(r20), "+s"(r21), "+s"(r22), "+s"(r23), "+s"(r24) : "v"(lo) : KLOOP_CLOB);
     const float acc[R * C] = {LIST_ACC};
 #pragma unroll
     for (int j = 0; j < C; ++j) {
         const int n = (b * C + j) * 64 + lane; if (n >= N) continue;
         const float bv = bias ? __half2float(bias[n]) : 0.f;
 #pragma unroll
-        for (int i = 0; i < R; ++i) { int m = g * R + i; if (m < M) out[(int64_t)m * N + n] = __float2half(bias ? acc[i * C + j] + bv : acc[i * C + j]); }
+        for (int i = 0; i < R; ++i) { int m = g * R + h * T + i; if (m < M && (i < T || !small)) out[(int64_t)m * N + n] = __float2half(bias ? acc[i * C + j] + bv : acc[i * C + j]); }
     }
 }
 
@@ -111,15 +141,18 @@ static SgDims sg_dims(int M, int N, int K) {
     d.G = cdiv(M, R); d.B = cdiv(N, 64 * C) * C; return d;
 }
 extern "C" int64_t gfx906_f16_gemm_sg_x_bytes(int M, int N, int K) { auto d = sg_dims(M, N, K); return (int64_t)d.G * d.KSx * 4 * R; }
-extern "C" int64_t gfx906_f16_gemm_sg_w_bytes(int M, int N, int K) { auto d = sg_dims(M, N, K); return (int64_t)d.B * d.KSw * 1024; }
+extern "C" int64_t gfx906_f16_gemm_sg_w_bytes(int M, int N, int K) { auto d = sg_dims(M, N, K); return (int64_t)d.B * d.KSw * 1024 + 16384; }   // the small tiles read ahead
+// The waves left after the last full round over the MI50's 240 SIMDs: as half tiles they take half as long, if at most one
+// SIMD in two gets one. With more there is nothing to win (measured with 1 to 5 row blocks at 16 row counts).
+static int tail_blocks(int G, int tn) { const int w = tn * NW, u = (int)((int64_t)G * w % 240); return u && u <= 120 ? min(G, cdiv(u, w)) : 0; }
 // px, pw: scratch of the sizes above, free again once the stream has run this
 extern "C" int gfx906_f16_gemm_sg(const void* x, const void* w, const void* bias, void* out, void* px, void* pw, int M, int N, int K, void* stream) {
     if (M <= 0 || N <= 0 || K <= 0 || N % 64 || K % 8) return -2;
     auto d = sg_dims(M, N, K); auto st = (hipStream_t)stream;
-    const int tm = cdiv(d.G, MW), tn = cdiv(d.B, C * NW);
+    const int tn = cdiv(d.B, C * NW), s = tail_blocks(d.G, tn), tm = d.G - s;
     pack_x<<<dim3(cdiv(d.KSx, 32), d.G), 256, 0, st>>>((const uint4*)x, (uint4*)px, M, d.KC, d.KSx);
     pack_w<<<dim3(cdiv(d.KSw, 8), d.B), 256, 0, st>>>((const uint4*)w, (uint4*)pw, N, d.KC, d.KSw);
-    sg_kernel<<<tm * tn, 64 * MW * NW, 0, st>>>((const uint32_t*)px, (const uint32_t*)pw, (const __half*)bias, (__half*)out, M, N, d.loops, d.KSx, d.KSw, tm);
+    sg_kernel<<<(tm + s * (R / T)) * tn, 64 * NW, 0, st>>>((const uint32_t*)px, (const uint32_t*)pw, (const __half*)bias, (__half*)out, M, N, d.loops, d.KSx, d.KSw, tm);
     hipError_t e = hipGetLastError(); return e == hipSuccess ? 0 : (int)e;
 }
 '''
@@ -138,7 +171,7 @@ PY = [
 p = ROOT + "arch/gfx906/kernels/fp16_gemm.cu"
 s = open(p).read()
 assert s.count("static void launch_f16(") == 1 and "gfx906_f16_gemm_sg" not in s
-open(p, "w").write(s + "\n" + CU.replace("@KLOOP@", gen(32, 2)))
+open(p, "w").write(s + "\n" + CU.replace("@KLOOP@", gen(32, 2) + tail(32, 2, 16)))
 
 p = ROOT + "kernels/hip/f16_gemm.py"
 s = open(p).read()

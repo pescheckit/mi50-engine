@@ -27,7 +27,7 @@ RUN git clone -q https://github.com/Comfy-Org/ComfyUI . && git checkout -q "$COM
     && python -c "import torch, triton; print('torch', torch.__version__, 'triton', triton.__version__)"
 # Our patches, in order, each asserting the code it changes; the HIP kernels are built after them (01 edits one).
 COPY patches/ /tmp/patches/
-COPY lib/mi50_fast_load.py /comfyui/comfy/
+COPY lib/mi50_fast_load.py lib/mi50_fast_png.py /comfyui/comfy/
 RUN cd /tmp/patches \
     && python 01_hip_attn_heads_fastest.py \
     && python 02_gpu_tuning_attention_mask.py \
@@ -45,10 +45,12 @@ RUN cd /tmp/patches \
     && python 15_fast_load_from_file.py \
     && python 16_attention_sgpr.py \
     && python 17_reload_without_pinning.py \
+    && python 18_packed_gemm.py \
+    && python 19_fast_png.py \
     && cd /comfyui/custom_nodes/ComfyUI-GPU-Tuning && python tools/build_hip_attn.py --force --arch gfx906 \
     && rm -rf /tmp/patches
 # Our custom nodes: SeedVR2 VAE and sampling over several cards, fused Z-Image kernels (COMFY_FUSED_LUMINA=1).
-COPY nodes/seedvr2_multigpu_vae.py nodes/seedvr2_multigpu_chunks.py nodes/fused_lumina.py nodes/distorch_pin.py nodes/ltx_text_projection_threads.py nodes/text_encoder_deterministic.py nodes/resident_small_params.py nodes/ltx_vae_pipeline.py nodes/rms_rope_rows.py nodes/memory_estimates.py nodes/conv2d_split_large.py nodes/split_t_conv3d_fast.py nodes/lanczos_threads.py nodes/fast_weight_cast.py nodes/fused_silu_gate.py nodes/ltx_text_projection_gpu.py nodes/ltx_audio_decode_async.py nodes/ltx_split2.py nodes/pinned_offload.py nodes/image_split2.py nodes/qwen_edit_encode.py /comfyui/custom_nodes/
+COPY nodes/seedvr2_multigpu_vae.py nodes/seedvr2_multigpu_chunks.py nodes/fused_lumina.py nodes/distorch_pin.py nodes/ltx_text_projection_threads.py nodes/text_encoder_deterministic.py nodes/resident_small_params.py nodes/ltx_vae_pipeline.py nodes/rms_rope_rows.py nodes/memory_estimates.py nodes/conv2d_split_large.py nodes/split_t_conv3d_fast.py nodes/lanczos_threads.py nodes/fast_weight_cast.py nodes/fused_silu_gate.py nodes/ltx_text_projection_gpu.py nodes/ltx_audio_decode_async.py nodes/ltx_split2.py nodes/pinned_offload.py nodes/image_split2.py nodes/qwen_edit_encode.py nodes/packed_weights.py nodes/qwen_te_stay.py /comfyui/custom_nodes/
 # Compile caches on the /data volume; SIGINT because TunableOp saves only on a clean exit and ComfyUI ignores SIGTERM.
 ENV TRITON_CACHE_DIR=/data/cache/triton MIOPEN_USER_DB_PATH=/data/cache/miopen MIOPEN_CUSTOM_CACHE_DIR=/data/cache/miopen \
     PYTORCH_TUNABLEOP_ENABLED=1 PYTORCH_TUNABLEOP_TUNING=0 PYTORCH_TUNABLEOP_HIPBLASLT_ENABLED=0 \
