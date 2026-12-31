@@ -1,4 +1,4 @@
-# ComfyUI for the MI50 (gfx906) on our vLLM image's PyTorch 2.15 + triton; why and what was measured: README.md.
+# ComfyUI for the MI50 (gfx906) on our vLLM image's PyTorch 2.15 + triton; why and what was measured: docs/.
 # Build: docker build -t mi50/comfyui comfyui/   (--build-arg BASE=<local vLLM image> to skip the pull)
 ARG BASE=ghcr.io/pescheckit/mi50-vllm:ttdxq-1211
 FROM ${BASE}
@@ -57,6 +57,6 @@ ENV TRITON_CACHE_DIR=/data/cache/triton MIOPEN_USER_DB_PATH=/data/cache/miopen M
     HF_HUB_OFFLINE=0
 STOPSIGNAL SIGINT
 ENTRYPOINT ["python", "/comfyui/main.py"]
-# Flags and why: README.md, "Defaults, and why". Arguments to docker run replace these, so repeat them when adding.
+# Flags and why: docs/defaults.md. Arguments to docker run replace these, so repeat them when adding.
 CMD ["--disable-dynamic-vram", "--use-split-cross-attention", "--output-directory", "/data/output", \
      "--input-directory", "/data/input", "--user-directory", "/data/user", "--listen", "0.0.0.0", "--port", "8188"]

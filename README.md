@@ -19,14 +19,14 @@ sixteen patches and twenty small custom nodes of our own. All models in 16-bit (
 | Model | What | Cards | Time |
 |---|---|---|---|
 | Z-Image Turbo | image 1024x1024, 8 steps | 4 | **13-15 s** (20 s on two, 29.5 s on one) |
-| Qwen-Image 2.1 | image 1024x1024, 25 steps | 4 | **35 s** (60 s on two, 97 s on one) |
+| Qwen-Image 2.1 | image 1024x1024, 25 steps | 4 | **35 s** (60 s on two, 93.5 s on one) |
 | LTX-2.5 22B | video from an image, 1024x768, 5 s at 24 fps with audio (`ltx-i2v-4cards.json`) | 4 | **1 min 26 s** (1 min 57 s on two, `ltx-i2v-fast.json`) |
 | SeedVR2 7B | video upscale, 21 frames to 1536x1152, everything | 2 | **108 s** |
 | SeedVR2 7B | sampling 41 frames at 1536x1152 | 2 | **23 s** (42 s on one) |
 
 Images are pixel for pixel what one card and the stock kernels make ([quality.py](bench/comfyui/quality.py)). 225 W
-instead of 190 W was 5-6 % faster before patch 13 ([power](comfyui/README.md#power)); what was tried and what it gave is in
-[comfyui/README.md](comfyui/README.md#what-we-tried-and-what-happened).
+instead of 190 W was 5-6 % faster before patch 13 ([power](comfyui/docs/measured.md#power)); what was tried and what it gave is in
+[the log](comfyui/docs/log.md).
 
 At 190 W, each with its best settings, Ruby (2.1.3, 2026-12-18; 307 tok/s now) wrote 236 tok/s on the programming tasks (`bench/chat/code.py`), llama.cpp 96
 and vLLM 100.
