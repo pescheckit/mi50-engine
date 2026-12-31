@@ -14,31 +14,33 @@ One MI50, 16-bit, 190 W, 1024x1024, model already loaded:
 
 Z-Image has not been timed on one card since our attention kernel of 31 December.
 
-## How Qwen-Image got faster
+## The whole history
 
-| Date (2026) | What we did | Time per image | Gain |
-|---|---|---|---|
-| 21 Dec | First run in 16-bit | 122 s | |
-| 22 Dec | Next version; attention reads memory in a better order (about 1 % of this) | 117.5 s | -4 % |
-| 25 Dec | Faster norms, position encoding, weight conversion and SwiGLU | 112.1 s | -5 % |
-| 30 Dec | Our own matrix multiplication kernel | 97.1 s | **-13 %** |
-| 31 Dec | Our own attention kernel | **93.5 s** | -4 % |
+Every improvement on one card, from the first run until now, in 16-bit with identical output. "Whole image" is
+1024x1024. Until 25 December most tests ran at 225 W; from 30 December everything runs at 190 W.
 
-## What each improvement gives
-
-Measured before and after on one card, with identical output:
-
-| Improvement | Measured on | Before | After | Gain |
-|---|---|---|---|---|
-| Matrix multiplication kernel (patch 13) | Qwen-Image, whole image | 112.1 s | 97.1 s | **-13 %** |
-| | Z-Image, whole image | 33.1 s | 29.5 s | **-11 %** |
-| Attention kernel (patch 16) | one attention call, Qwen-Image size | 24.1 ms | 17.9 ms | **-26 %** |
-| | Qwen-Image, one step | 3.30 s | 3.13 s | -5 % |
-| Attention memory order (patch 01) | one attention call, LTX-2.5 video size | 2913 ms | 1398 ms | **-52 %** |
-| | LTX-2.5, one step at 1024x768 | 36.6 s | 30.9 s | **-16 %** |
-| Norms and position encoding (`rms_rope_rows`) | Qwen-Image, whole image, 225 W | 108.5 s | 106.2 s | -2 % |
-| Weight conversion and SwiGLU | Qwen-Image, whole image, 225 W | 106.9 s | 104.5 s | -2 % |
-| Text model on and off the card (`pinned_offload`) | Qwen-Image, new prompt, 225 W | 114.3 s | 109.4 s | -4 % |
+| Date (2026) | What we did | Measured on | Before | After | Gain |
+|---|---|---|--:|--:|--:|
+| 21 Dec | **First 16-bit run: Qwen-Image** | whole image, 190 W | | 122 s | |
+| 21 Dec | **First 16-bit run: Z-Image** | whole image, 190 W | | 32.5 s | |
+| 22 Dec | Attention walks memory in a better order (patch 01) | one attention call, video size | 2913 ms | 1398 ms | **-52 %** |
+| | | LTX-2.5, one step at 1024x768 | 36.6 s | 30.9 s | **-16 %** |
+| | | Qwen-Image and Z-Image | | | -1 % |
+| 23 Dec | Text part of LTX-2.5 over all CPU cores | per new prompt | 90 s | 12 s | **-87 %** |
+| 23 Dec | Weights in pinned memory | LTX-2.5, one small step | 5.8 s | 4.9 s | -16 % |
+| 24 Dec | Faster norms and position encoding | Qwen-Image, whole image | 108.5 s | 106.2 s | -2 % |
+| 24 Dec | The same, and models stay on the card | Z-Image, whole image | 31.7 s | 29.0 s | -9 % |
+| | | Z-Image, new prompt | 35.7 s | 29.2 s | **-18 %** |
+| 24 Dec | Fewer copies per block (09), weights stored in fp16 (10) | LTX-2.5, one large step | | | -0.5 s |
+| 24 Dec | Video frames converted in groups (11) | saving one clip | 5.5 s | 3.0 s | **-45 %** |
+| 25 Dec | Faster weight conversion and SwiGLU | Qwen-Image, whole image | 106.9 s | 104.5 s | -2 % |
+| 25 Dec | Text model goes on and off the card faster | Qwen-Image, new prompt | 114.3 s | 109.4 s | -4 % |
+| 25 Dec | Text part of LTX-2.5 on the card | per new prompt | 9 s | 2.6 s | **-71 %** |
+| 30 Dec | **Our own matrix multiplication kernel** (13), 190 W | Qwen-Image, whole image | 112.1 s | 97.1 s | **-13 %** |
+| | | Z-Image, whole image | 33.1 s | 29.5 s | **-11 %** |
+| 31 Dec | **Our own attention kernel** (16), 190 W | one attention call | 24.1 ms | 17.9 ms | **-26 %** |
+| | | Qwen-Image, 8 steps | 32.0 s | 30.4 s | -5 % |
+| | | Qwen-Image, whole image | 97.1 s | **93.5 s** | -4 % |
 
 ## More detail
 

@@ -20,6 +20,20 @@ One chat on one MI50, Qwen4-35B-A3B:
 the UD-Q4_K_XL file. Almost all of the gain is one setting: running each step as one prepared graph (`FULL_DECODE_ONLY`).
 [Ruby](../ruby/) is 2.2-2.8x as fast at replies in the same test ([RESULTS.md](../RESULTS.md)), and has become faster since.
 
+## The whole history
+
+From the first run until now, one chat on one card, tok/s:
+
+| Date (2026) | What we did | Power | Chat | Code | File edit | Prompt, 26K tokens |
+|---|---|--:|--:|--:|--:|--:|
+| 17 Dec | Start hung; fixed with `--no-enable-extensible-kv-cache` | 150 W | | | | |
+| 17 Dec | **First full run**, Q8-dense file, draft model, prefix cache | 150 W | 66.9 | 87.7 | 101.3 | 755 |
+| 18 Dec | UD-Q4_K_XL file | 150 W | 65.9 | 87.3 | 98.8 | 716 |
+| 18 Dec | 190 W instead of 150 W | 190 W | 68.5 | 90.5 | 102.6 | 753 |
+| 18 Dec | Each step as one prepared graph, **now** | 190 W | **75.5** | **97.4** | **107.8** | **975** |
+
+Starting went from 534 s the first time to 202 s with the kernels cached. There are no newer measurements.
+
 ## Build and start
 
 `Dockerfile` builds `mi50/vllm:ttdxq-1211`: Ubuntu 26.04 (the wheels need glibc 2.43), ROCm 10.1 with

@@ -12,9 +12,9 @@ Every number is **one MI50**, first run against now. The page of each engine sho
 
 | Engine | | First run | Now | Improvement |
 |---|---|--:|--:|--:|
-| **[Ruby](ruby/)** | chat | 98.7 tok/s | **225 tok/s** | **2.3x as fast** |
-| | code | 130 tok/s | **292 tok/s** | **2.2x as fast** |
-| | long prompt | 1192 tok/s | **2474 tok/s** | **2.1x as fast** |
+| **[Ruby](ruby/)** | chat | 98.7 tok/s | **222 tok/s** | **2.2x as fast** |
+| | code | 130 tok/s | **289 tok/s** | **2.2x as fast** |
+| | long prompt | 1192 tok/s | **2534 tok/s** | **2.1x as fast** |
 | **[llama.cpp](llamacpp/)** | chat | 62 tok/s | **73 tok/s** | **1.18x as fast** |
 | | code | 77 tok/s | **94 tok/s** | **1.22x as fast** |
 | | prompt | 961 tok/s | **1108 tok/s** | **1.15x as fast** |

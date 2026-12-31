@@ -19,6 +19,21 @@ One chat on one MI50, Qwen4-35B-A3B:
 (`bench.py`). "Now" has every setting below and the UD-Q4_K_XL file, at 190 W. [Ruby](../ruby/) is 2.3-2.9x as fast at
 replies in the same test ([RESULTS.md](../RESULTS.md)), and has become faster since.
 
+## The whole history
+
+From the first run until now, one chat on one card, tok/s:
+
+| Date (2026) | What we did | Power | Chat | Code | File edit | Prompt, 6.5K tokens |
+|---|---|--:|--:|--:|--:|--:|
+| 16 Dec | **First run**: the fork with a Q4_K_M file | 150 W | 62 | 77 | 93 | 961 (5K) |
+| 16 Dec | Qwen's newer draft model, sampling on the card | 150 W | 68 | 83 | 99 | 952 (5K) |
+| 17 Dec | Q8-dense file, prompt batches of 2048 | 150 W | 68.2 | 86.8 | 97.4 | 1010 |
+| 18 Dec | UD-Q4_K_XL file, newer build of the fork | 150 W | 72.3 | 92.7 | 102.4 | 1050 |
+| 18 Dec | 190 W instead of 150 W | 190 W | 72.5 | 93.6 | 101.8 | |
+| 18 Dec | More matrix work per launch, **now** | 190 W | **73.0** | **93.9** | **103.5** | **1108** |
+
+The first two rows are from another test (`bench.py`) than the rest. There are no newer measurements.
+
 ## Our improvements for llama.cpp
 
 | Improvement | Flag | Measured on one card |

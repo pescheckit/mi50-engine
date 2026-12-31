@@ -8,49 +8,85 @@ as llama-server.
 
 One chat on one MI50, Qwen4-35B-A3B:
 
-| | First run (17 Dec) | Now (27 Dec) | Improvement |
+| | First run (17 Dec) | Now (31 Dec) | Improvement |
 |---|--:|--:|--:|
-| Chat | 98.7 tok/s | **225 tok/s** | **2.3x as fast** |
-| Code | 130 tok/s | **292 tok/s** | **2.2x as fast** |
-| File edit | 162 tok/s | **363 tok/s** | **2.2x as fast** |
-| Reading a long prompt (26K, now 32K tokens) | 1192 tok/s | **2474 tok/s** | **2.1x as fast** |
+| Chat | 98.7 tok/s | **222 tok/s** | **2.2x as fast** |
+| Code | 130 tok/s | **289 tok/s** | **2.2x as fast** |
+| File edit | 162 tok/s | **367 tok/s** | **2.3x as fast** |
+| Reading a long prompt (26K tokens) | 1192 tok/s | **2534 tok/s** | **2.1x as fast** |
 | New coding-agent chat (20K tokens), first word | 17.0 s | **8.1 s** | **2.1x as fast** |
 
-"First run" is Ruby 2.1.2 as released, with a Q4_K_M model file at 150 W. "Now" is Ruby 2.2.2 with our patches and the
-UD-Q4_K_XL file at 190 W. The extra power itself gave 2-5 % on replies and 7 % on prompts. Ruby 2.2.4, which the image
-has since 30 December, has not been timed yet.
+"First run" is Ruby 2.1.2 as released, with a Q4_K_M model file at 150 W. "Now" is Ruby 2.2.4 with our patches and the
+UD-Q4_K_XL file at 190 W. The extra power itself gave 2-5 % on replies and 7 % on prompts.
 
-## How replies got faster
+## Ruby versions
 
-| Date (2026) | What we did | Chat | Code | File edit | Gain on chat |
-|---|---|--:|--:|--:|--:|
-| 17 Dec | Ruby 2.1.2 as released | 98.7 | 130.1 | 162.4 | |
-| 17 Dec | Our model file with Q8 dense weights | 116.5 | 157.0 | 214.4 | +18 % |
-| 17 Dec | UD-Q4_K_XL model file with its kernel table | 163.9 | 213.2 | 281.7 | **+41 %** |
-| 18 Dec | Ruby 2.1.3 with our edit-lookup patch | 164.0 | 213.5 | 285.5 | |
-| 18 Dec | 190 W instead of 150 W | 167.8 | 220.0 | 298.9 | +2 % |
-| 24 Dec | Ruby 2.2.2 with its fast kernels switched on | 192.3 | 258.3 | 342.0 | **+15 %** |
-| 25 Dec | Three upstream pull requests ported (patch 04) | 212.7 | 277.8 | 349.1 | **+11 %** |
-| 25 Dec | Launch arguments in the card's memory (patch 06) | 226.6 | 294.9 | 367.7 | +6 % |
-| 27 Dec | Now, with every patch up to 31 | **225** | **292** | **363** | |
+Every version we ran, one card, tok/s:
 
-All in tok/s. The patches of 26 and 27 December were for prompts and long chats; the last row was measured with another test
-(`ab.py`), so the small drop in it is not a slowdown we know of.
+| Version | Date (2026) | Power | Chat | Code | File edit | Long prompt (tokens read) |
+|---|---|--:|--:|--:|--:|--:|
+| 2.1.2 as released, Q4_K_M file | 17 Dec | 150 W | 98.7 | 130 | 162 | 1192 (26K) |
+| 2.1.2 with our settings, UD-Q4_K_XL file | 17 Dec | 150 W | 163.9 | 213 | 282 | 1478 (26K) |
+| 2.1.3 with our patch 03 | 18 Dec | 150 W | 164.0 | 214 | 286 | 1598 (26K) |
+| 2.1.3, same build | 18 Dec | 190 W | 167.8 | 220 | 299 | 1712 (26K) |
+| 2.2.2 with its fast kernels | 24 Dec | 190 W | 192.3 | 258 | 342 | 1847 (42K) |
+| 2.2.2 with patches up to 06 | 25 Dec | 190 W | 226.6 | 295 | 368 | 2053 (65K) |
+| 2.2.2 with patches up to 31 | 27 Dec | 190 W | 225 | 292 | 363 | 2474 (32K) |
+| **2.2.4 with patches 08, 12, 19, 31, 40 (runs now)** | 31 Dec | 190 W | **222** | **289** | **367** | **2534 (26K)** |
 
-## How prompts got faster
+2.2.2 and 2.2.4 were run back to back on one card on 31 December, one round: every reply identical, chat -1.6 %, code
++2.7 %, file edits +5.7 %, prompts the same. Differences of 1-3 % are about the usual noise.
 
-| Date (2026) | What we did | Measured on | Before | After | Gain |
+## The whole history
+
+Every improvement we kept, from the first run until now. "Replies" is writing, "prompts" is reading.
+
+| Date (2026) | What we did | Helps | Before | After | Gain |
 |---|---|---|--:|--:|--:|
-| 17 Dec | Prompt pieces of 2048 tokens | 26K tokens | 1192 | 1283 | +8 % |
-| 17 Dec | Our model file with Q8 dense weights | 26K tokens | 1283 | 1390 | +8 % |
-| 17 Dec | UD-Q4_K_XL model file | 26K tokens | 1392 | 1478 | +6 % |
-| 18 Dec | Ruby 2.1.3 with our patch | 26K tokens | 1481 | 1598 | +8 % |
-| 18 Dec | 190 W instead of 150 W | 26K tokens | 1598 | 1712 | +7 % |
-| 24 Dec | Ruby 2.2.2 with its fast kernels | 42K tokens | 1694 | 1847 | +9 % |
-| 25 Dec | Better memory order, shorter GDN scan (patch 05) | 16K tokens | 1981 | 2165 | +9 % |
-| 27 Dec | GDN scan, matrix kernel and swiglu (patches 27, 28, 31) | 32K tokens | 2283 | 2474 | **+8 %** |
+| 17 Dec | **First run: Ruby 2.1.2 as released** | | | 98.7 tok/s chat | |
+| 17 Dec | Qwen's newer draft model (MTP head of 7 December) | replies | | | better drafts |
+| 17 Dec | Remember the system prompt | new agent chat, first word | 17 s | 0.4 s | **-98 %** |
+| 17 Dec | Prompt pieces of 2048 tokens | prompts, 26K | 1192 tok/s | 1283 tok/s | +8 % |
+| 17 Dec | Model file with Q8 dense weights | chat | 100.8 tok/s | 116.5 tok/s | +16 % |
+| | | prompts, 26K | 1283 tok/s | 1390 tok/s | +8 % |
+| 17 Dec | UD-Q4_K_XL model file with its kernel table | chat | 116.5 tok/s | 163.9 tok/s | **+41 %** |
+| | | prompts, 26K | 1392 tok/s | 1478 tok/s | +6 % |
+| 18 Dec | Ruby 2.1.3 | prompts, 26K | 1481 tok/s | 1598 tok/s | +8 % |
+| 18 Dec | Better lookups for file edits (patch 03) | file edit | 281.7 tok/s | 285.5 tok/s | +1 % |
+| 18 Dec | 190 W instead of 150 W | chat | 163.8 tok/s | 167.8 tok/s | +2 % |
+| | | prompts, 26K | 1598 tok/s | 1712 tok/s | +7 % |
+| 18 Dec | Expert routing on the card | prompts, 26K | 1710 tok/s | 1721 tok/s | +0.7 % |
+| 24 Dec | Ruby 2.2.2 with its fast kernels | chat | 167.8 tok/s | 192.3 tok/s | **+15 %** |
+| | | prompts, 42K | 1694 tok/s | 1847 tok/s | +9 % |
+| 25 Dec | Three upstream pull requests (patch 04) | chat | 192 tok/s | 212.7 tok/s | **+11 %** |
+| 25 Dec | Matrix kernel walks memory in a better order | prompts, 8K | 2121 tok/s | 2295 tok/s | +8 % |
+| 25 Dec | GDN scan in fewer instructions (05) | prompts | | | +1.7 % |
+| 25 Dec | Launch arguments in the card's memory (06) | chat | 213.2 tok/s | 226.6 tok/s | +6 % |
+| 26 Dec | Faster attention selection (07) | replies in a 50-65K chat | 230.2 tok/s | 235.3 tok/s | +2 % |
+| 26 Dec | Attention index for long chats (08) | 2K new tokens in a 98K chat | 1.064 s | 0.992 s | -7 % |
+| 26 Dec | No copy of a replaced answer (09) | next message in a 90K chat | 1.32 s | 1.00 s | -24 % |
+| 26 Dec | Less preparation per message (10) | work before the first word, 98K | 264-290 ms | 82 ms | **-70 %** |
+| 26 Dec | Draft model reads only what it needs (11) | next message in a 64K chat | 1802 tok/s | 1864 tok/s | +3 % |
+| 26 Dec | Returning chats prepared ahead (12) | first switch to a 64K chat | 208 ms | 67 ms | **-68 %** |
+| 26 Dec | Attention in smaller blocks (13) | replies in a 79K chat | 218 tok/s | 220 tok/s | +1 % |
+| 26 Dec | GDN weights read once (14) | next message in a 64K chat | 1864 tok/s | 1884 tok/s | +1 % |
+| 26 Dec | Only new text is split into tokens (15) | work before a 64-98K message | 82 ms | 30 ms | **-63 %** |
+| 26 Dec | Chat template rendered twice, not three times (16) | same | 30 ms | 25 ms | -17 % |
+| 26 Dec | Mixers write the next input directly (17) | prompts, 2-23K | 2127 tok/s | 2169 tok/s | +2 % |
+| 26 Dec | Attention index laid out better (18) | new tokens in a 98K chat | | | +2.4 % |
+| 26 Dec | Word table locked in the background (19) | first prompt after a start | 10837 ms | 10741 ms | -1 % |
+| 26 Dec | Matrix kernel scheduled by hand (20) | prompts, 1-32K | | | +1.6-2.7 % |
+| 26 Dec | Expert kernels share their input (21) | prompts, 4-32K | | | +2.3 % |
+| 26 Dec | Prompt attention in assembly (22) | prompts, 4-32K | | | +1.5 % |
+| 26 Dec | Faster expert routing (23) | prompts | | | +0.8 % |
+| 26 Dec | Mixers load first (25) | prompts | | | +0.5-0.9 % |
+| 27 Dec | GDN scan in assembly (27) | prompts | | | +2.7-3.2 % |
+| 27 Dec | **Our own matrix kernel for prompts** (28) | prompts | | | **+4.2-4.7 %** |
+| 27 Dec | Two expert steps in one (31) | prompts | | | +0.4-0.9 % |
+| 30 Dec | Ruby 2.2.4: most of our patches are now in Ruby itself | | | | see the versions above |
+| 31 Dec | Chats shared by all cards (40) | a 60K chat that moves to another card | 27.5 s | 0.25 s | **-99 %** |
 
-In tok/s. About fifteen smaller patches of 26 December are in [every change](docs/changes.md).
+From 18 December on, every change kept the replies the same, word for word.
 
 ## More detail
 
