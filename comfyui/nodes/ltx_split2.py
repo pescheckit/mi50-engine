@@ -281,13 +281,18 @@ class _Helper:
             self.kept_bytes += size
         return loaded, ev
 
+    def copies(self):
+        """The stream for everything that goes to this card except the swap: the weights and the step's inputs. HIP gives
+        a stream one of the card's two copy engines; with the inputs on the default stream there were three streams, and
+        the swap shared an engine with the weights in some clips (large step 9.7 instead of 8.9 s, see image_split2)."""
+        if self.copy_stream is None:
+            self.copy_stream = torch.cuda.Stream(self.dev)
+            self.compute_stream = torch.cuda.Stream(self.dev)
+        return torch.cuda.stream(self.copy_stream)
+
     def run(self, args, ex, result):
         try:
             torch.cuda.set_device(self.dev)
-            if self.copy_stream is None:
-                # the default stream, so that weights and swap each have a copy engine (see image_split2)
-                self.copy_stream = torch.cuda.default_stream(self.dev)
-                self.compute_stream = torch.cuda.Stream(self.dev)
             _tls.ex, _tls.rank = ex, self.rank
             vx, ax, kw = args
             nb = len(self.shadows)
@@ -432,7 +437,9 @@ def _make_room(helpers):
     for h in helpers:
         need = WORK_BYTES + h.keep_bytes - h.kept_bytes
         if mm.get_free_memory(h.dev) < need:
-            _orig_free_memory(need, h.dev)
+            # 2 GB more than needed: with exactly enough, a card with another model on it (Qwen-Image's text encoder)
+            # was a little short again at every step, and each request took 0.6 s.
+            _orig_free_memory(need + (2 << 30), h.dev)
         h.keep_now = h.kept_bytes + max(0, min(h.keep_bytes - h.kept_bytes, int(mm.get_free_memory(h.dev)) - WORK_BYTES))
 
 
@@ -475,9 +482,10 @@ def _ptb(self, x, context, attention_mask, timestep, pe, transformer_options={},
         lo, hi = cuts[helper.rank], cuts[helper.rank + 1]
         dev1 = helper.dev
         ts1, pe1 = part(lo, hi)
-        ts1, pe1 = _to(ts1, dev1), _to(pe1, dev1)
-        ctx1, am1 = _to(context, dev1), _to(attention_mask, dev1)
-        vx1, ax1 = _to(vx[:, lo:hi].contiguous(), dev1), _to(ax, dev1)
+        with helper.copies():   # the thread's arguments keep these alive until its last block is done
+            ts1, pe1 = _to(ts1, dev1), _to(pe1, dev1)
+            ctx1, am1 = _to(context, dev1), _to(attention_mask, dev1)
+            vx1, ax1 = _to(vx[:, lo:hi].contiguous(), dev1), _to(ax, dev1)
         kw1 = dict(v_context=ctx1[0], a_context=ctx1[1], attention_mask=am1, v_timestep=ts1[0], a_timestep=ts1[1],
                    v_pe=pe1[0][0], a_pe=pe1[1][0], v_cross_pe=pe1[0][1], a_cross_pe=pe1[1][1],
                    v_cross_scale_shift_timestep=ts1[2][1], a_cross_scale_shift_timestep=ts1[2][0],

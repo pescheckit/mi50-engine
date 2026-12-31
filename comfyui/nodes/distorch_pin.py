@@ -46,7 +46,8 @@ def prepare_sampling(*a, **kw):
     if getattr(mp.ModelPatcher, "_distorch_patched", False):
         for lm in list(mm.current_loaded_models):
             p = lm.model
-            if p is not None and getattr(p, "model", None) is not None:
+            # only the model that samples now: pinning an idle text encoder cost 2-4 s at every switch
+            if p is not None and getattr(p, "model", None) is not None and p.model is r[0]:
                 pin_cpu_blocks(p)
     return r
 
