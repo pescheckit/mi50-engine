@@ -1,10 +1,12 @@
-"""GPU-Tuning's fp16 attention, a second kernel for head dim 128 and 1024 rows and up: same bits, ~25 % less time at 190 W.
+"""GPU-Tuning's fp16 attention, a second kernel for head dim 128 and 512 rows and up: same bits, ~25 % less time at 190 W.
 
 Attention is ~21 % of a Qwen-Image step. The stock kernel reads every operand from LDS and needs ~205 VGPRs, so one wave a
 SIMD waits on those reads: 55 % of the issue slots used (counters, 2026-12-31). This one, like patch 13's GEMM, takes K
 and V through SGPRs:
 - a lane is a query row (two per lane, so each K and V dword feeds two instructions), four waves share 128 rows and a
   64-key tile: a wave scores 16 of the keys, then sums 32 of the 128 dims. LDS only passes the maxima, the sums and P on.
+- the 4 dot2 on one score or sum run back to back, as in patch 13 (-3.1 % a call); the last pass over the dims fetches V
+  and the last pairs fetch the next tile's K and Q, instead of loads nobody uses and a cold start (-1.7 %).
 - k, v and q are repacked first (0.3 ms of 18), so the loads are contiguous.
 - 122 VGPRs, two waves a SIMD. One tile is one asm block, printed by gen() below; left to the compiler, the softmax took
   148 VGPRs, one wave a SIMD and twice the time of the stock kernel.
@@ -18,19 +20,24 @@ ROOT = "/comfyui/custom_nodes/ComfyUI-GPU-Tuning/"
 R=range
 def sload(base,slot,off): return [f"s_load_dwordx16 s[{36+32*slot+16*q}:{36+32*slot+16*q+15}], s[{base}:{base+1}], {off+64*q}" for q in R(2)]
 def qload(buf,off): return [f"global_load_dwordx4 v[{96+8*buf+4*h}:{99+8*buf+4*h}], v112, s[22:23]"+(f" offset:{off+1024*h}" if off+h else "") for h in R(2)]
-def qk():
-    o=["s_waitcnt vmcnt(0) lgkmcnt(0)","s_mov_b32 s24, 8"]+[f"v_mov_b32 v{i}, 0" for i in R(32)]+qload(0,0)+sload(20,0,0)+["1:"]
-    for b in R(4):                       # a slot: 2 dim pairs x 16 keys
-        slot=b&1; o.append("s_waitcnt lgkmcnt(0)"); o+=sload(20,slot^1,(b+1)*128)
+def qpass(last):
+    o=[]
+    for b in R(4):                       # a slot: 4 dim pairs x 8 keys, so the 4 dot2 on one score run back to back
+        slot=b&1; o.append("s_waitcnt lgkmcnt(0)")
+        o+=sload(30,0,0) if last and b==3 else sload(20,slot^1,(b+1)*128)     # the last pass fetches V instead
         buf=b//2
         if b%2==0:
             o.append("s_waitcnt vmcnt(0)")
             if b==0: o+=qload(1,2048)
-            else: o+=["s_add_u32 s22, s22, 4096","s_addc_u32 s23, s23, 0"]+qload(0,0)
-        for d in R(2):
-            for k in R(16):
-                for h in R(2): o.append(f"v_dot2_f32_f16 v{16*h+k}, s{36+32*slot+16*d+k}, v{96+8*buf+4*h+(2*b+d)%4}, v{16*h+k}")
-    return o+["s_add_u32 s20, s20, 512","s_addc_u32 s21, s21, 0","s_sub_u32 s24, s24, 1","s_cmp_lg_u32 s24, 0","s_cbranch_scc1 1b","s_waitcnt vmcnt(0) lgkmcnt(0)"]
+            elif not last: o+=["s_add_u32 s22, s22, 4096","s_addc_u32 s23, s23, 0"]+qload(0,0)
+        for k in R(8):
+            for h in R(2):
+                for d in R(4): a=16*h+8*(b&1)+k; o.append(f"v_dot2_f32_f16 v{a}, s{36+32*slot+8*d+k}, v{96+8*buf+4*h+d}, v{a}")
+    return o
+def qk():                                # K slot 0 and Q chunk 0 are there already: gen() or the tile before fetched them
+    o=["s_mov_b32 s24, 7"]+[f"v_mov_b32 v{i}, 0" for i in R(32)]+["1:"]+qpass(False)
+    o+=["s_add_u32 s20, s20, 512","s_addc_u32 s21, s21, 0","s_sub_u32 s24, s24, 1","s_cmp_lg_u32 s24, 0","s_cbranch_scc1 1b"]
+    return o+qpass(True)+["s_sub_u32 s22, s22, 28672","s_subb_u32 s23, s23, 0"]
 # LDS: P [8 groups of 4 pairs][128 rows][16 B] 16 KB; max [wave][128] at 16384; sums [wave][128] at 18432
 # v112 lane*16; v113 base+lane*16; v114 base+lane*4; v115 = v113+wave*4096; v116 = v114+wave*512; v117/118 m_run; v119/120 l_run
 def soft():
@@ -69,7 +76,7 @@ def soft():
                 e(f"v_mov_b32 v{103+j}, v102" if c==0 else f"v_add_f32 v{103+j}, v{103+j}, v102")
         e("v_add_f32 v103, v103, v104"); e(f"ds_write_b32 v116, v103 offset:{18432+256*h}")
         for j in R(2): e(f"ds_write_b128 v115, v[{16*h+4*j}:{16*h+4*j+3}] offset:{2048*j+1024*h}")
-    e("s_waitcnt lgkmcnt(0)"); e("s_barrier"); o.extend(sload(30,0,0))
+    e("s_waitcnt lgkmcnt(0)"); e("s_barrier")
     for h in R(2):
         for w in R(4): e(f"ds_read_b32 v{4*h+w}, v114 offset:{18432+512*w+256*h}")
     o.extend(pload(0,0))
@@ -83,22 +90,29 @@ PB=[8,16]                                # P buffers live where the scores were
 def pload(buf,j): return [f"ds_read_b128 v[{PB[buf]+4*h}:{PB[buf]+4*h+3}], v113 offset:{2048*j+1024*h}" for h in R(2)]
 def pv():
     o=[]
-    for p in R(32):
+    for p in R(32):                      # a slot: 4 key pairs x 8 dims
         slot=p&1; j=p//4; buf=j&1
         if p: o.append("s_waitcnt lgkmcnt(0)")
         if p%4==0 and j<7: o+=pload(buf^1,j+1)
-        if p<31: o+=sload(30,slot^1,(p+1)*128)
-        for i in R(32):
-            for h in R(2): o.append(f"v_dot2_f32_f16 v{32+32*h+i}, v{PB[buf]+4*h+p%4}, s{36+32*slot+i}, v{32+32*h+i}")
+        if p==28: o+=qload(0,0)
+        o+=sload(30,slot^1,(p+1)*128) if p<31 else sload(20,0,16384-7*512)    # the next tile's first K
+        for i in R(8):
+            for h in R(2):
+                for q in R(4): a=32+32*h+8*(p%4)+i; o.append(f"v_dot2_f32_f16 v{a}, v{PB[buf]+4*h+q}, s{36+32*slot+8*q+i}, v{a}")
     return o
 
 
+def tile():
+    o=["s_waitcnt vmcnt(0) lgkmcnt(0)"]+qload(0,0)+sload(20,0,0)+["3:"]+qk()+soft()+pv()
+    return o+[f"s_add_u32 s20, s20, {16384-7*512}","s_addc_u32 s21, s21, 0","s_add_u32 s30, s30, 16384","s_addc_u32 s31, s31, 0",
+              "s_sub_i32 s28, s28, 64","s_sub_u32 s29, s29, 1","s_cmp_lg_u32 s29, 0","s_cbranch_scc1 3b","s_waitcnt vmcnt(0) lgkmcnt(0)"]
 def gen():
-    return "#define SG_TILE4 \\\n" + " \\\n".join(f'  "{x}\\n"' for x in qk() + soft() + pv()) + "\n"
+    return "#define SG_TILE4 \\\n" + " \\\n".join(f'  "{x}\\n"' for x in tile()) + "\n"
 
 
 CU = r'''// ---- SGPR kernel (mi50-engine patch 16) ----
-// k -> [B*H][64-key tile][4 waves][64 pairs of dims][16 keys] dwords; v -> [B*H][tile][4 waves][32 key pairs][32 dims] dwords
+// k -> [B*H][64-key tile][4 waves][16 chunks][2 x 8 keys][4 pairs of dims][8 keys] dwords; v -> [B*H][tile][4 waves][8 chunks]
+// [4 x 8 dims][4 key pairs][8 dims] dwords
 __global__ void __launch_bounds__(256) sg_pack_kv(const u4* __restrict__ k, const u4* __restrict__ v, u4* __restrict__ pk, u4* __restrict__ pv, int SK, int H, int NT_) {
     __shared__ __align__(16) uint32_t Lk[64][64]; __shared__ __align__(16) uint32_t Lv[64][64];
     const int t = threadIdx.x, bh = blockIdx.x, kt = blockIdx.y, b = bh / H, h = bh - b * H;
@@ -112,8 +126,8 @@ __global__ void __launch_bounds__(256) sg_pack_kv(const u4* __restrict__ k, cons
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int o = t + 256 * i, w = o >> 8;
-        { const int d = (o >> 2) & 63, k0 = (o & 3) * 4 + w * 16; pk[base + o] = make_uint4(Lk[k0][d], Lk[k0 + 1][d], Lk[k0 + 2][d], Lk[k0 + 3][d]); }
-        { const int p = (o >> 3) & 31, dd = ((o & 7) * 4 + w * 32) / 2; const uint32_t a0 = Lv[2 * p][dd], a1 = Lv[2 * p][dd + 1], b0 = Lv[2 * p + 1][dd], b1 = Lv[2 * p + 1][dd + 1];
+        { const int d = ((o >> 4) & 15) * 4 + ((o >> 1) & 3), k0 = ((o >> 3) & 1) * 8 + (o & 1) * 4 + w * 16; pk[base + o] = make_uint4(Lk[k0][d], Lk[k0 + 1][d], Lk[k0 + 2][d], Lk[k0 + 3][d]); }
+        { const int p = ((o >> 5) & 7) * 4 + ((o >> 1) & 3), dd = (((o >> 3) & 3) * 8 + (o & 1) * 4 + w * 32) / 2; const uint32_t a0 = Lv[2 * p][dd], a1 = Lv[2 * p][dd + 1], b0 = Lv[2 * p + 1][dd], b1 = Lv[2 * p + 1][dd + 1];
           pv[base + o] = make_uint4(pk_lo(a0, b0), pk_hi(a0, b0), pk_lo(a1, b1), pk_hi(a1, b1)); }
     }
 }
@@ -138,12 +152,12 @@ __global__ void __launch_bounds__(256) sg_attn(const uint32_t* pq, const uint32_
     register float s25_ asm("s25") = sm_scale; register float s26_ asm("s26") = LOG2E; register float s27_ asm("s27") = NEG_BIG;
     const uint64_t qa = (uint64_t)(pq + ((int64_t)bh * G + g) * 8192);
     uint64_t ka = (uint64_t)(pk + ((int64_t)bh * NT_) * 4096 + w * 1024), va = (uint64_t)(pv + ((int64_t)bh * NT_) * 4096 + w * 1024);
-    for (int kt = 0; kt < NT_; ++kt, ka += 16384, va += 16384) {
-        const int live = imin(SK - kt * 64, 64) - w * 16;
+    {   // the loop over the key tiles is in the asm
+        const int live = SK - w * 16;
         register int r20 asm("s20") = RFL(ka); register int r21 asm("s21") = RFL(ka >> 32); register int r22 asm("s22") = RFL(qa); register int r23 asm("s23") = RFL(qa >> 32);
-        register int r28 asm("s28") = RFL(live); register int r30 asm("s30") = RFL(va); register int r31 asm("s31") = RFL(va >> 32);
-        asm volatile(SG_TILE4 : "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3), "+v"(a4), "+v"(a5), "+v"(a6), "+v"(a7), "+v"(a8), "+v"(a9), "+v"(a10), "+v"(a11), "+v"(a12), "+v"(a13), "+v"(a14), "+v"(a15), "+v"(a16), "+v"(a17), "+v"(a18), "+v"(a19), "+v"(a20), "+v"(a21), "+v"(a22), "+v"(a23), "+v"(a24), "+v"(a25), "+v"(a26), "+v"(a27), "+v"(a28), "+v"(a29), "+v"(a30), "+v"(a31), "+v"(a32), "+v"(a33), "+v"(a34), "+v"(a35), "+v"(a36), "+v"(a37), "+v"(a38), "+v"(a39), "+v"(a40), "+v"(a41), "+v"(a42), "+v"(a43), "+v"(a44), "+v"(a45), "+v"(a46), "+v"(a47), "+v"(a48), "+v"(a49), "+v"(a50), "+v"(a51), "+v"(a52), "+v"(a53), "+v"(a54), "+v"(a55), "+v"(a56), "+v"(a57), "+v"(a58), "+v"(a59), "+v"(a60), "+v"(a61), "+v"(a62), "+v"(a63), "+v"(m0_), "+v"(m1_), "+v"(l0), "+v"(l1), "+s"(r20), "+s"(r21), "+s"(r22), "+s"(r23)
-            : "v"(r112), "v"(r113), "v"(r114), "v"(r115), "v"(r116), "s"(s25_), "s"(s26_), "s"(s27_), "s"(r28), "s"(r30), "s"(r31)
+        register int r28 asm("s28") = RFL(live); register int r29 asm("s29") = RFL(NT_); register int r30 asm("s30") = RFL(va); register int r31 asm("s31") = RFL(va >> 32);
+        asm volatile(SG_TILE4 : "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3), "+v"(a4), "+v"(a5), "+v"(a6), "+v"(a7), "+v"(a8), "+v"(a9), "+v"(a10), "+v"(a11), "+v"(a12), "+v"(a13), "+v"(a14), "+v"(a15), "+v"(a16), "+v"(a17), "+v"(a18), "+v"(a19), "+v"(a20), "+v"(a21), "+v"(a22), "+v"(a23), "+v"(a24), "+v"(a25), "+v"(a26), "+v"(a27), "+v"(a28), "+v"(a29), "+v"(a30), "+v"(a31), "+v"(a32), "+v"(a33), "+v"(a34), "+v"(a35), "+v"(a36), "+v"(a37), "+v"(a38), "+v"(a39), "+v"(a40), "+v"(a41), "+v"(a42), "+v"(a43), "+v"(a44), "+v"(a45), "+v"(a46), "+v"(a47), "+v"(a48), "+v"(a49), "+v"(a50), "+v"(a51), "+v"(a52), "+v"(a53), "+v"(a54), "+v"(a55), "+v"(a56), "+v"(a57), "+v"(a58), "+v"(a59), "+v"(a60), "+v"(a61), "+v"(a62), "+v"(a63), "+v"(m0_), "+v"(m1_), "+v"(l0), "+v"(l1), "+s"(r20), "+s"(r21), "+s"(r22), "+s"(r23), "+s"(r28), "+s"(r29), "+s"(r30), "+s"(r31)
+            : "v"(r112), "v"(r113), "v"(r114), "v"(r115), "v"(r116), "s"(s25_), "s"(s26_), "s"(s27_)
             : "s24", "scc", "memory", "v0","v1","v2","v3","v4","v5","v6","v7","v8","v9","v10","v11","v12","v13","v14","v15","v16","v17","v18","v19","v20","v21","v22","v23","v24","v25","v26","v27","v28","v29","v30","v31","v96","v97","v98","v99","v100","v101","v102","v103","v104","v105","v106","v107","v108","v109","v110","v111", "s36","s37","s38","s39","s40","s41","s42","s43","s44","s45","s46","s47","s48","s49","s50","s51","s52","s53","s54","s55","s56","s57","s58","s59","s60","s61","s62","s63","s64","s65","s66","s67","s68","s69","s70","s71","s72","s73","s74","s75","s76","s77","s78","s79","s80","s81","s82","s83","s84","s85","s86","s87","s88","s89","s90","s91","s92","s93","s94","s95","s96","s97","s98","s99");
     }
     if (g * 128 + lane + 0 < SQ) { const float l = l0, rcp = l > 0.f ? 1.f / l : 0.f; u4* o = (u4*)(out + ((int64_t)(b * SQ + g * 128 + lane + 0) * H + h) * 128 + w * 32);
@@ -170,7 +184,7 @@ extern "C" int gfx906_attn_sg(const void* q, const void* k, const void* v, void*
 
 PY = [
     ("import ctypes\n", "import ctypes\nimport os\n"),
-    ("_LIB = None\n", "# From this many query rows on, head dim 128 takes the kernel that reads k and v through SGPRs (same bits, mi50-engine\n# patch 16). ATTN_SG=0 or a file /tmp/attn_sg.off (A/B tests) goes back to the LDS one.\nSG_ROWS = int(os.environ.get(\"ATTN_SG_ROWS\", \"1024\")) if os.environ.get(\"ATTN_SG\", \"1\") == \"1\" else 1 << 30\nSG_KEYS = 512   # with fewer keys the repacking costs more than it saves\n\n_LIB = None\n"),
+    ("_LIB = None\n", "# From this many query rows on, head dim 128 takes the kernel that reads k and v through SGPRs (same bits, mi50-engine\n# patch 16). ATTN_SG=0 or a file /tmp/attn_sg.off (A/B tests) goes back to the LDS one.\nSG_ROWS = int(os.environ.get(\"ATTN_SG_ROWS\", \"512\")) if os.environ.get(\"ATTN_SG\", \"1\") == \"1\" else 1 << 30\nSG_KEYS = 512   # with fewer keys the repacking costs more than it saves\n\n_LIB = None\n"),
     ("    _LIB = lib\n", "    lib.gfx906_attn_sg_bytes.restype, lib.gfx906_attn_sg_bytes.argtypes = ctypes.c_int64, [ctypes.c_int] * 4\n    lib.gfx906_attn_sg.restype = ctypes.c_int\n    lib.gfx906_attn_sg.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 4 + [ctypes.c_float, ctypes.c_void_p]\n    _LIB = lib\n"),
     ("    rc = _LIB.gfx906_attn_fwd(", "    if d == 128 and sq >= SG_ROWS and k.shape[1] >= SG_KEYS and not os.path.exists(\"/tmp/attn_sg.off\"):\n        # the caching allocator reuses this only for later work on this stream\n        tmp = torch.empty(_LIB.gfx906_attn_sg_bytes(b, sq, k.shape[1], h), device=q.device, dtype=torch.uint8)\n        rc = _LIB.gfx906_attn_sg(q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), tmp.data_ptr(), b, sq, k.shape[1], h,\n                                 ctypes.c_float(scale), ctypes.c_void_p(stream))\n        if rc != 0:\n            raise RuntimeError(f\"gfx906 HIP attention launch failed ({rc})\")\n        return out\n    rc = _LIB.gfx906_attn_fwd("),
 ]

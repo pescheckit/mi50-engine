@@ -1,4 +1,4 @@
-"""GPU-Tuning's fp16 GEMM, a second kernel for 1024 rows and up: same bits, 14-22 % less time at 190 W.
+"""GPU-Tuning's fp16 GEMM, a second kernel for 512 rows and up: same bits, 14-22 % less time at 190 W.
 
 ~83 % of a Z-Image or Qwen-Image step is this GEMM. The stock kernel reads both operands from LDS for every
 v_dot2_f32_f16: at the power cap that holds ~1380 MHz and issues 8.6 TMAC/s of the ~12.5 a loop without loads reaches.
@@ -7,32 +7,39 @@ This one uses no LDS in the k loop (the idea of Ruby's k_mmq_sg, for fp16):
   all 64 lanes; w is repacked to [128 columns][4 k pairs][lane], read as contiguous 1 KB vector loads.
 - a wave does 32 rows x 128 columns: two columns a lane, because the x loads cost the most (power and issue), and each
   x dword then feeds two instructions. One column a lane reached 9.0-9.3 TMAC/s, two 10.4.
+- x comes in groups of 8 rows x 4 k pairs, so the 4 dot2 on one accumulator run back to back and take it from the bypass
+  instead of the register file: +4.7 to +5.0 % at 190 W (2026-12-31). Without loads, chains of 1, 2, 4 and 8 give 12.1,
+  12.5, 12.8 and 13.0 TMAC/s; 8 needs a w buffer more, which leaves two waves a SIMD. Idea: github.com/fsword73/SGEMM_on_VEGA.
 - both operands are double-buffered; the k loop is one asm block, printed by gen() below.
 - repacking goes through LDS tiles, column tiles first. With row blocks first, all groups in flight read one column, and
   4096-wide matrices (Qwen-Image) put that in one memory channel: 13.5 ms instead of 0.55 for a 24576x4096 weight.
 Every output sums the same products in the same order with the same instruction: bitwise equal on every shape tried.
 F16_GEMM_SG=0 or a file /tmp/f16_gemm_sg.off (A/B tests) goes back; F16_GEMM_SG_ROWS sets the row threshold.
+512 since 2026-12-31 (was 1024, which every picture under 1024x1024 split over four cards missed): 1014 rows 964 -> 788 ms
+a Qwen-Image step, 768 771 -> 628, 518 622 -> 485; at 384 the stock kernel is faster (408 against 427).
 """
 ROOT = "/comfyui/custom_nodes/ComfyUI-GPU-Tuning/"
 
 
 def gen(R,C):
-    S0=36; nb=R//16; ps=2//nb; ACC=R*C; LO=ACC+2; W0=(LO+4)//4*4; o=[]; e=o.append
+    # x arrives in groups of 8 rows x 4 k pairs (two dwordx16), so the 4 dot2 of a k chunk on one accumulator run back to back
+    S0=36; G=R//8; ACC=R*C; LO=ACC+2; W0=(LO+4)//4*4; o=[]; e=o.append
     W=lambda buf,j,p: W0+4*C*buf+4*j+p
-    def sload(slot,pair):
-        for q in range(2): e(f"s_load_dwordx16 s[{S0+32*slot+16*q}:{S0+32*slot+16*q+15}], s[20:21], {(pair*nb+q)*64}")
+    def sload(slot,grp):
+        for q in range(2): e(f"s_load_dwordx16 s[{S0+32*slot+16*q}:{S0+32*slot+16*q+15}], s[20:21], {(grp*2+q)*64}")
     def wload(buf,off):
         for j in range(C): e(f"global_load_dwordx4 v[{W(buf,j,0)}:{W(buf,j,3)}], v{LO}, s[22:23]"+(f" offset:{off+1024*j}" if off+j else ""))
     e("s_waitcnt vmcnt(0) lgkmcnt(0)"); wload(0,0); sload(0,0)
     e(f"s_add_u32 s22, s22, {1024*C}"); e("s_addc_u32 s23, s23, 0"); e("1:")
-    for s in range(8//ps):
-        p=s*ps; slot=s&1; c=p//4
-        e("s_waitcnt lgkmcnt(0)"); sload(slot^1,p+ps)
-        if p%4==0: e("s_waitcnt vmcnt(0)"); wload((c+1)&1,0); e(f"s_add_u32 s22, s22, {1024*C}"); e("s_addc_u32 s23, s23, 0")
-        for d in range(ps):
-            for r in range(R):
-                for j in range(C): e(f"v_dot2_f32_f16 v{r*C+j}, s{S0+32*slot+d*16*nb+r}, v{W(c&1,j,(p+d)%4)}, v{r*C+j}")
-    for l in (f"s_add_u32 s20, s20, {512*nb}","s_addc_u32 s21, s21, 0","s_sub_u32 s24, s24, 1","s_cmp_lg_u32 s24, 0","s_cbranch_scc1 1b","s_waitcnt vmcnt(0) lgkmcnt(0)"): e(l)
+    for c in range(2):
+        for g in range(G):
+            slot=g&1
+            e("s_waitcnt lgkmcnt(0)"); sload(slot^1,c*G+g+1)
+            if g==0: e("s_waitcnt vmcnt(0)"); wload((c+1)&1,0); e(f"s_add_u32 s22, s22, {1024*C}"); e("s_addc_u32 s23, s23, 0")
+            for r in range(8):
+                for j in range(C):
+                    for p in range(4): a=(g*8+r)*C+j; e(f"v_dot2_f32_f16 v{a}, s{S0+32*slot+p*8+r}, v{W(c&1,j,p)}, v{a}")
+    for l in (f"s_add_u32 s20, s20, {256*G}","s_addc_u32 s21, s21, 0","s_sub_u32 s24, s24, 1","s_cmp_lg_u32 s24, 0","s_cbranch_scc1 1b","s_waitcnt vmcnt(0) lgkmcnt(0)"): e(l)
     A=range(ACC)
     return (f"#define R {R}\n#define C {C}\n#define LO_REG \"v{LO}\"\n#define DECL_ACC "+" ".join(f'register float a{i} asm("v{i}") = 0.f;' for i in A)
       +"\n#define OUT_ACC "+", ".join(f'"+v"(a{i})' for i in A)+"\n#define LIST_ACC "+", ".join(f"a{i}" for i in A)
@@ -43,16 +50,17 @@ def gen(R,C):
 CU = r'''// ---- SGPR kernel (mi50-engine patch 13) ----
 #define MW 1
 #define NW 2
-@KLOOP@// x [M,K] -> [M/R][K/2 padded][R] dwords. A block: R rows x 32 pairs through LDS, so reads are 128 contiguous bytes a
+@KLOOP@// x [M,K] -> [M/R][K/2 padded][R] dwords, 4 k pairs of 8 rows together. A block: R rows x 32 pairs through LDS, so reads are 128 contiguous bytes a
 // row (strides like K=4096 hit few memory channels with one dword a row) and writes 4 KB runs.
 __global__ void __launch_bounds__(256) pack_x(const uint4* __restrict__ x, uint4* __restrict__ p, int M, int KC, int KS) {
     __shared__ __align__(16) uint32_t L[R][32];
     const int t = threadIdx.x, g = blockIdx.y, c0 = blockIdx.x * 8, r = t >> 3, c = t & 7, m = g * R + r;
     *(uint4*)&L[r][c * 4] = (m < M && c0 + c < KC) ? x[(int64_t)m * KC + c0 + c] : make_uint4(0, 0, 0, 0);
     __syncthreads();
-    const int kp = t >> 3, q = (t & 7) * 4;
-    if (c0 * 4 + kp < KS)
-        p[((int64_t)g * KS + c0 * 4 + kp) * (R / 4) + (t & 7)] = make_uint4(L[q][kp], L[q + 1][kp], L[q + 2][kp], L[q + 3][kp]);
+    // [4 k pairs][R/8 groups of 8 rows][pair][row]: see gen()
+    const int kp = t >> 3, h = t & 7, q = h * 4, k = c0 * 4 + kp;
+    if (k < KS)
+        p[((int64_t)g * KS + (k & ~3)) * (R / 4) + (h >> 1) * 8 + (k & 3) * 2 + (h & 1)] = make_uint4(L[q][kp], L[q + 1][kp], L[q + 2][kp], L[q + 3][kp]);
 }
 // w [N,K] -> [N/(64C)][K/8 padded][C][64 lanes][4] dwords
 // A block: 64 rows x 128 bytes through LDS, like pack_x.
@@ -120,7 +128,7 @@ PY = [
     ('import ctypes\n',
      'import ctypes\nimport os\n'),
     ('MIN_ROWS = 128\n',
-     'MIN_ROWS = 128\n# From this many rows on, the kernel that reads x through SGPRs (same bits, mi50-engine patch 13). F16_GEMM_SG=0 or a\n# file /tmp/f16_gemm_sg.off (A/B tests) goes back to the LDS one.\nSG_ROWS = int(os.environ.get("F16_GEMM_SG_ROWS", "1024")) if os.environ.get("F16_GEMM_SG", "1") == "1" else 1 << 30\n'),
+     'MIN_ROWS = 128\n# From this many rows on, the kernel that reads x through SGPRs (same bits, mi50-engine patch 13). F16_GEMM_SG=0 or a\n# file /tmp/f16_gemm_sg.off (A/B tests) goes back to the LDS one.\nSG_ROWS = int(os.environ.get("F16_GEMM_SG_ROWS", "512")) if os.environ.get("F16_GEMM_SG", "1") == "1" else 1 << 30\n'),
     ('                                    + [ctypes.c_void_p])\n',
      '                                    + [ctypes.c_void_p])\n    for f in (lib.gfx906_f16_gemm_sg_x_bytes, lib.gfx906_f16_gemm_sg_w_bytes):\n        f.restype, f.argtypes = ctypes.c_int64, [ctypes.c_int] * 3\n    lib.gfx906_f16_gemm_sg.restype = ctypes.c_int\n    lib.gfx906_f16_gemm_sg.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 3 + [ctypes.c_void_p]\n'),
     ('    rc = _LIB.gfx906_f16_gemm(x2.data_ptr(), weight.data_ptr(),\n                              bias.data_ptr() if bias is not None else None,\n                              out.data_ptr(), m, n, k, ctypes.c_void_p(stream))\n',
