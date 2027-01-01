@@ -1,0 +1,55 @@
+diff --git a/docs/env.md b/docs/env.md
+index 3f6ad29..4a06e29 100644
+--- a/docs/env.md
++++ b/docs/env.md
+@@ -136,6 +136,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
+ | `G9_QSA_FAST` | 1 | Qwen4 sparse-attention selection (decode, MTP verify, prompt groups): k_qsa_topk2 and k_qs_score instead of k_qsa_topk and k_qsa_score, exact equivalents (the same picks, the same bits). Rows of more than 32K blocks keep k_qsa_topk; inside a Q4 HIP graph (positions on the card) and with `G9_QSA_SC_C`, and for prompt groups with `G9_QSA_TK=1`, the kernels those choose run instead. `0`: the old kernels. | A/B. | default |
+ | `G9_QSA_AUDIT` | unset | With `G9_QSA_FAST`: also runs the old selection kernels every step and counts differing scores and list entries (stderr). Slow. | Checking. | debug |
+ | `G9_ATTN_H` | 1 | Qwen4 decode and MTP verify attention over the selected blocks: k_attn_sel_h, half a KV head's query heads a block and a verify's queries along grid y; each head's arithmetic is k_attn_sel's (same bits). `0`: k_attn_sel. | A/B. | default |
++| `G9_QSE_ORDER` | 0 | Qwen4 prompt attention past 2K: the order in which k_qs_e2's blocks start (1: queries fastest, 2: KV heads then queries, 3: KV heads then key ranges, 4: queries n / 16 apart). Same bits. `0`: key ranges fastest. | A/B. | experimental |
+ | `G9_QSV_ASM` | 1 | Qwen4 prompt attention past 2K (`G9_PF_ATT`): k_qs_v6, k_qs_v2's chunk loop as generated asm (`src/models/qwen4-35b-a3b/qsv_asm.py`, V a chunk ahead, softmax values double-buffered). Same bits. Used without a host KV map, with 2 KV heads and KB % 8 == 0, else k_qs_v2. `0`: k_qs_v2. | A/B. | default |
+ 
+ ## Prefill (GEMM path)
+diff --git a/src/models/qwen4-35b-a3b/qwen4_qsa.inc b/src/models/qwen4-35b-a3b/qwen4_qsa.inc
+index 2a26bb2..62e6a83 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_qsa.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_qsa.inc
+@@ -1331,7 +1331,13 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n, bool r8) {
+             return;
+         }
+         static const bool pfa = !getenv("G9_PF_ATT") || atoi(getenv("G9_PF_ATT")) != 0;   // k_qs_e2 / k_qs_v2 (qwen4_qsread.inc), same bits
+-        if (pfa) k_qs_e2<1><<<dim3(QS_KEYS / 64, c.n_head_kv, n), 64, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
++        static const int eord = getenv("G9_QSE_ORDER") ? atoi(getenv("G9_QSE_ORDER")) : 0;   // k_qs_e2's block order, same bits
++        const unsigned ekw = QS_KEYS / 64, ekv = c.n_head_kv, enq = n;
++        if (pfa && eord == 1) k_qs_e2<1, 1><<<dim3(enq, ekv, ekw), 64, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
++        else if (pfa && eord == 2) k_qs_e2<1, 2><<<dim3(ekv, enq, ekw), 64, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
++        else if (pfa && eord == 3) k_qs_e2<1, 3><<<dim3(ekv, ekw, enq), 64, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
++        else if (pfa && eord == 4 && n % 16 == 0) k_qs_e2<1, 4><<<dim3(ekw, ekv, enq), 64, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
++        else if (pfa) k_qs_e2<1><<<dim3(ekw, ekv, enq), 64, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
+         else
+         k_qs_e<11><<<dim3(3, c.n_head_kv, n), 704, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
+         k_qs_w<<<rows, 64, 0, st_>>>(ml, wd);
+diff --git a/src/models/qwen4-35b-a3b/qwen4_qsread.inc b/src/models/qwen4-35b-a3b/qwen4_qsread.inc
+index 273dd14..c8bf89f 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_qsread.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_qsread.inc
+@@ -626,11 +626,17 @@ __global__ void __launch_bounds__(64 * BW) k_qs_v(const uint8_t * __restrict__ V
+ // later, by when the L1 had dropped them: each line came from L2 four times. Line 2u + ph holds quarter u of parts 4 ph ..
+ // 4 ph + 3, so the four parts' sums run side by side (a[part][head], each still over u then e), the next line in flight;
+ // the tree over the 8 parts is k_qs_e's: ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7)). One wave a block.
+-template <int BW>
++// ORD (G9_QSE_ORDER): which blocks start together; grid order only, every lane's sums are the same. 0: key ranges fastest,
++// then KV heads, then queries; 1: queries, KV heads, key ranges; 2: KV heads, queries, key ranges; 3: KV heads, key
++// ranges, queries; 4: as 0 with consecutive queries n / 16 apart (n % 16 == 0).
++template <int BW, int ORD = 0>
+ __global__ void __launch_bounds__(64 * BW) k_qs_e2(const float * __restrict__ q, const uint8_t * __restrict__ K, const int * __restrict__ sel, int ldsel, int KB,
+         const int * __restrict__ map, int hcb, int Wb, float * __restrict__ eo, float * __restrict__ ml, int nkv, int nh, float scale) {
+     constexpr int G = 8, HD = 256, RB = 512;
+-    const int wv = blockIdx.x * BW + threadIdx.x / 64, l = threadIdx.x % 64, kvh = blockIdx.y, qq = blockIdx.z;
++    const int wv = (ORD == 1 || ORD == 2 ? (int) blockIdx.z : ORD == 3 ? (int) blockIdx.y : (int) blockIdx.x) * BW + threadIdx.x / 64;
++    const int l = threadIdx.x % 64, kvh = ORD == 2 || ORD == 3 ? blockIdx.x : blockIdx.y;
++    const int qq = ORD == 1 ? (int) blockIdx.x : ORD == 2 ? (int) blockIdx.y
++                 : ORD == 4 ? (int) ((blockIdx.z % 16) * (gridDim.z / 16) + blockIdx.z / 16) : (int) blockIdx.z;
+     if (wv >= QS_KEYS / 64) return;
+     const int * ls = sel + (int64_t) qq * ldsel;
+     const int c = wv * 64 + l, en = c >> 2, r = c & 3, nf = ls[KB];

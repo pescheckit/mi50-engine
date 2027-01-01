@@ -1,0 +1,109 @@
+diff --git a/docs/env.md b/docs/env.md
+index 4a06e29..ece2cab 100644
+--- a/docs/env.md
++++ b/docs/env.md
+@@ -175,6 +175,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
+ | `G9_MOE_GLUE` | 1 | Qwen4 prompt chunks: the router GEMM on 64 x 64 tiles, the expert row offsets by a wave scan, routing a wave a token and the expert sum in float4. Same bits (an expert's rows in atomic order, as before). `0`: the old kernels. | A/B. | default |
+ | `G9_HC_MIX4` | 1 | With `G9_HC_PQ`, 4 hc streams: k_hc_mix_pq4, every stream's loads issued before the sums. Same bits. `0`: k_hc_mix_pq. | A/B. | default |
+ | `G9_GDN_SCAN9` | 1 | With `G9_GDN_SCAN2`: k_gdn_pf_scan_c9, every full 8-token chunk as one generated asm block (`src/models/qwen3.8-27b/scan9_asm.py`; two LDS buffers, one barrier a chunk, no bank conflicts), the same instructions per step. Same bits. `0`: k_gdn_pf_scan_c2. | A/B. | default |
++| `G9_MMQ_TAIL` | 0 | Q8_0 v4 prompt GEMMs with split-K whose rows end 1 to 4 past a multiple of 128 (Qwen4's hc down projection, N 260): those rows in a small launch of their own (k_mmq_tail), the others on k_mmq_pf (`1`) or k_mmq_sg (`2`). Same bits. `0`: a whole 128-row tile for them. | A/B. | experimental |
+ | `G9_MMQ_SG` | 1 | Q8_0 v4 prompt GEMMs with N >= 2048 and no split-K (with `G9_PF_MMQ` and `G9_PF_ASM`): k_mmq_sg, lane = row and the activations in SGPRs, no LDS (`src/kernels/mmq_sg_asm.py`). k_mmq_pf's arithmetic per output, same bits; less energy per output, so faster at a power cap. `0`: k_mmq_pf. | A/B. | default |
+ | `G9_MMQ_Q4V` | Muse Glimmer: 1, others: 0 | Prompt GEMMs whose matrices are all Q4_K or Q5_K: the weights are packed in the prefill slot to the Q8_0 v4 layout, for `k_mmq_sg` / `k_mmq_pf`. The scales are rounded to fp16, so a reply can differ from `0`'s. `0`: `k_mmq`, as before, and a little less VRAM. | Tight VRAM; `1`: faster prompts on another Q4_K / Q5_K model. | default |
+ | `G9_MMQ_Q4S` | 1 | Muse Glimmer on one card, Q4_K / Q5_K prompt GEMMs with N >= 2048: `k_mmq_sg<true>`, integer sub-scales and one activation scale per 64 k. The 16 input columns that coarsen those scales most are found by a read of fixed tokens at the start and added in fp32. `0`: `G9_MMQ_Q4V`'s path. | A/B, a faster start. | default |
+diff --git a/src/kernels/gemm.hip b/src/kernels/gemm.hip
+index 4289849..8d08cbc 100644
+--- a/src/kernels/gemm.hip
++++ b/src/kernels/gemm.hip
+@@ -1081,6 +1081,7 @@ __global__ void k_mmq_red(const float * __restrict__ part, int ks, int N, int T,
+ 
+ #include "mmq_pf.inc"   // G9_PF_MMQ: k_mmq<1, true, true> with the next k-slice in flight
+ #include "mmq_sg.inc"   // G9_MMQ_SG: the big Q8_0 v4 prompt GEMMs with the activations in SGPRs, no LDS
++#include "mmq_tail.inc"   // G9_MMQ_TAIL: the last 1 .. 4 rows of a split-K Q8_0 v4 GEMM on their own
+ 
+ // V3: wr [N][nsb + 1] from wsd [N][nsb]: wr[s] = D'(s - 1) / D'(s) (wr[0] = 1), wr[nsb] = D'(nsb - 1); D' = the last
+ // nonzero D (zero superblocks have zero sub-scales, so any D' works for them)
+@@ -2057,6 +2058,16 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
+         static const bool sgon = !(getenv("G9_MMQ_SG") && !strcmp(getenv("G9_MMQ_SG"), "0"));
+         if (pf && pfasm && sgon && K % 128 == 0 && N >= 2048 && ks == 1)
+             k_mmq_sg<false><<<dim3((unsigned) ((nt + 31) / 32), (unsigned) ((N + 255) / 256)), 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, kc, part, q8);
++        else if (pf && pfasm && K % 128 == 0 && part && mmq_tail_on() && g.n == 1 && N > 128 && N % 128 >= 1 && N % 128 <= 4) {
++            // N 260 (the hc down projection): a third row of 128-row blocks computed 4 rows. Same partial sums, same bits.
++            const int N0 = (int) (N / 128 * 128);
++            const unsigned gt = (unsigned) ((nt + 63) / 64), g0 = (unsigned) (N0 / 128);
++            if (mmq_tail_on() == 2)
++                k_mmq_sg<false><<<dim3((unsigned) ((nt + 31) / 32), (unsigned) ((N0 + 255) / 256), (unsigned) ks), 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, kc, part, q8);
++            else
++                k_mmq_pf<true><<<swz ? dim3(g0 * gy, 1, (unsigned) ks) : dim3(g0, gy, (unsigned) ks), 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
++            k_mmq_tail<<<dim3(gt, (unsigned) ks), 64, 0, st_>>>(xq, xd, (int) N, N0, (int) K, nt, kc, part, q8.base[0], q8.rg_bytes[0]);
++        }
+         else if (pf && pfasm && K % 128 == 0) k_mmq_pf<true><<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
+         else if (pf) k_mmq_pf<false><<<grk, 256, 0, st_>>>(xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
+         else k_mmq<1, true, true><<<grk, 256, 0, st_>>>(nullptr, nullptr, xq, xd, so, (int) N, (int) K, nt, swz, kc, part, q8);
+diff --git a/src/kernels/mmq_tail.inc b/src/kernels/mmq_tail.inc
+new file mode 100644
+index 0000000..5350268
+--- /dev/null
++++ b/src/kernels/mmq_tail.inc
+@@ -0,0 +1,62 @@
++// k_mmq_tail (G9_MMQ_TAIL, default 0): rows N0 .. N - 1 (1 .. 4 of them, N0 % 128 == 0) of a split-K Q8_0 v4 GEMM.
++// k_mmq_pf works in tiles of 128 rows, so N 260 x K 8192 (Qwen4's hc down projection) ran a third tile of which 4 rows are
++// outputs. Here a wave has lane = token, 64 tokens x those rows: the weights are uniform (scalar loads, an SGPR operand of
++// each dot4), the next 32 k of the activations load while these are multiplied.
++// Per output the arithmetic is k_mmq_pf's: a 32-k block's dot4 sum (exact int32), then acc = fma(sa * d, (float) sum, acc),
++// blocks in k order, k in [z kc, z kc + kc) into part[z][t][n]: the same partial sums, added by the same k_mmq_red.
++#define G9_TAIL_CAS __attribute__((address_space(4)))
++static int mmq_tail_on() { static const int v = getenv("G9_MMQ_TAIL") ? atoi(getenv("G9_MMQ_TAIL")) : 0; return v; }   // 1: the rest on k_mmq_pf, 2: on k_mmq_sg
++
++__global__ void __launch_bounds__(64) k_mmq_tail(const int8_t * __restrict__ xq, const float * __restrict__ xd, int N, int N0, int K, int T, int kc,
++                                                 float * __restrict__ part, const uint8_t * __restrict__ wb, size_t rgb) {
++    constexpr int R = 4;
++    typedef int i4 __attribute__((ext_vector_type(4)));
++    const int t = blockIdx.x * 64 + threadIdx.x, tc = min(t, T - 1), nr = N - N0;
++    const int kb = blockIdx.y * kc, ke = min(K, kb + kc);
++    const uint8_t * rg = wb + (size_t) (N0 / 64) * rgb;   // the rows' group of 64: row N0 + i is its lane i
++    const int4 * xp = (const int4 *) (xq + (size_t) tc * K);
++    const float * dp = xd + (size_t) tc * (K / 32);
++    float acc[R] = {};
++    int4 x0 = xp[kb / 16], x1 = xp[kb / 16 + 1];
++    float d = dp[kb / 32];
++#pragma unroll 1
++    for (int k0 = kb; k0 < ke; k0 += 64) {   // a superblock: 2 blocks of 32 k, 17 words a row (see pf_q8_load)
++        const G9_TAIL_CAS uint8_t * sb = (const G9_TAIL_CAS uint8_t *) (rg + (size_t) (k0 / 64) * (17 * 256));
++        uint32_t w[R][17];
++#pragma unroll
++        for (int i = 0; i < R; ++i) {
++#pragma unroll
++            for (int q = 0; q < 4; ++q) {
++                const i4 v = *(const G9_TAIL_CAS i4 *) (sb + 1024 * q + 16 * i);
++                w[i][4 * q] = v.x; w[i][4 * q + 1] = v.y; w[i][4 * q + 2] = v.z; w[i][4 * q + 3] = v.w;
++            }
++            w[i][16] = *(const G9_TAIL_CAS uint32_t *) (sb + 4096 + 4 * i);
++        }
++#pragma unroll
++        for (int b = 0; b < 2; ++b) {
++            const int k = k0 + 32 * b, kn = k + 32 < ke ? k + 32 : k;
++            const int4 y0 = x0, y1 = x1;
++            const float e = d;
++            x0 = xp[kn / 16]; x1 = xp[kn / 16 + 1]; d = dp[kn / 32];
++#pragma unroll
++            for (int i = 0; i < R; ++i) {
++                int q[8];
++#pragma unroll
++                for (int j = 0; j < 8; ++j)   // block 0 starts at byte 2, block 1 at byte 36
++                    q[j] = b ? (int) w[i][9 + j] : (int) ((w[i][j] >> 16) | (w[i][j + 1] << 16));
++                __half_raw h; h.x = (uint16_t) (b ? w[i][8] >> 16 : w[i][0] & 0xFFFFu);
++                const float sa = __half2float(__half(h));
++                int s = 0;
++                s = __builtin_amdgcn_sdot4(q[0], y0.x, s, false); s = __builtin_amdgcn_sdot4(q[1], y0.y, s, false);
++                s = __builtin_amdgcn_sdot4(q[2], y0.z, s, false); s = __builtin_amdgcn_sdot4(q[3], y0.w, s, false);
++                s = __builtin_amdgcn_sdot4(q[4], y1.x, s, false); s = __builtin_amdgcn_sdot4(q[5], y1.y, s, false);
++                s = __builtin_amdgcn_sdot4(q[6], y1.z, s, false); s = __builtin_amdgcn_sdot4(q[7], y1.w, s, false);
++                acc[i] = fmaf(sa * e, (float) s, acc[i]);
++            }
++        }
++    }
++    if (t >= T) return;
++    float * pz = part + (size_t) blockIdx.y * T * N + (size_t) t * N + N0;
++#pragma unroll
++    for (int i = 0; i < R; ++i) if (i < nr) pz[i] = acc[i];
++}

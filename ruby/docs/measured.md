@@ -105,6 +105,16 @@ router is about 5 % of a cycle and most of its 15 us is one fixed pass over its 
 The 16-column verify costs more than the longer lookup runs gain on one MI50 (edits -8 %, tool-call edits -9 %); the
 fork measured its gain on two MI25s with the row split.
 
+Then on Ruby 2.2.5, reading prompts at 190 W (2027-01-01, one card, same bits in every arm), none kept:
+
+| tokens/s | prompt 6.5K | prompt 30K |
+|---|--:|--:|
+| production | 2288-2289 | 2479-2490 |
+| `tried/45-mmq-tail.patch`, `G9_MMQ_TAIL=1` / `2` (the last 4 of the hc down projection's 260 rows in a kernel of their own) | same or slower | 2441-2443 / 2421-2429 |
+| `tried/44-qse-block-order.patch`, `G9_QSE_ORDER=1` to `4` (attention scores: blocks started in another order) | 2265-2286 | 2453-2477 |
+
+Ruby 2.2.5 against 2.2.4 on the same card: 30K tokens 2481-2484 in both, replies as fast and word for word the same.
+
 ## Measured
 
 One MI50 at 150 W, a Q4_K_M GGUF of Qwen4-35B-A3B (an uncensored fine-tune, same architecture and size), sampling
