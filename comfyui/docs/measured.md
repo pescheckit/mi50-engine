@@ -4,10 +4,10 @@ The history behind the times in the [README](../README.md).
 
 Images on one card, warm, 1024x1024, 190 W, bf16 files computed in fp16:
 
-| Model | Steps | Before patch 13 | With patch 13 (2026-12-30) | With patch 16 too (2026-12-31) | Packed weights, models stay (`ee35479`, 2026-12-31) |
-|---|---|---|---|---|---|
-| Z-Image Turbo | 8 | 33.1 s | 29.5 s | not measured | not measured |
-| Qwen-Image 2.1 | 25 | 112.1 s | 97.1 s | 93.5 s | **79.3 s** |
+| Model | Steps | Before patch 13 | With patch 13 (2026-12-30) | With patch 16 too (2026-12-31) | Packed weights, models stay (`ee35479`, 2026-12-31) | No small kernels, early fetches (`ca355f1`, 2027-01-01) |
+|---|---|---|---|---|---|---|
+| Z-Image Turbo | 8 | 33.1 s | 29.5 s | not measured | not measured | not measured |
+| Qwen-Image 2.1 | 25 | 112.1 s | 97.1 s | 93.5 s | 79.3 s (80.4 s on 1 January, another card and prompts) | **76.9 s** |
 
 The first measurements, one card at 190 W (2026-12-21, before most patches and nodes):
 

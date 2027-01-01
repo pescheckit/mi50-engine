@@ -8,11 +8,11 @@ as llama-server.
 
 One chat on one MI50, Qwen4-35B-A3B:
 
-| | First run (17 Dec) | Now (31 Dec) | Improvement |
+| | First run (17 Dec) | Now (1 Jan) | Improvement |
 |---|--:|--:|--:|
-| Chat | 98.7 tok/s | **222 tok/s** | **2.2x as fast** |
-| Code | 130 tok/s | **289 tok/s** | **2.2x as fast** |
-| File edit | 162 tok/s | **367 tok/s** | **2.3x as fast** |
+| Chat | 98.7 tok/s | **231 tok/s** | **2.3x as fast** |
+| Code | 130 tok/s | **298 tok/s** | **2.3x as fast** |
+| File edit | 162 tok/s | **353 tok/s** | **2.2x as fast** |
 | Reading a long prompt (26K tokens) | 1192 tok/s | **2534 tok/s** | **2.1x as fast** |
 | New coding-agent chat (20K tokens), first word | 17.0 s | **8.1 s** | **2.1x as fast** |
 | Reading a new picture (1600x1200) | 27.8 s | **2.2 s** | **13x as fast** |
@@ -33,7 +33,8 @@ Every version we ran, one card, tok/s:
 | 2.2.2 with its fast kernels | 24 Dec | 190 W | 192.3 | 258 | 342 | 1847 (42K) |
 | 2.2.2 with patches up to 06 | 25 Dec | 190 W | 226.6 | 295 | 368 | 2053 (65K) |
 | 2.2.2 with patches up to 31 | 27 Dec | 190 W | 225 | 292 | 363 | 2474 (32K) |
-| **2.2.4 with patches 08, 12, 19, 31, 40 (runs now)** | 31 Dec | 190 W | **222** | **289** | **367** | **2534 (26K)** |
+| 2.2.4 with patches 08, 12, 19, 31, 40 | 31 Dec | 190 W | 222 | 289 | 367 (one run; 342-350 on 1 Jan) | 2534 (26K) |
+| **2.2.4 with patches 41, 42 and 43 as well (runs now)** | 1 Jan | 190 W | **231** | **298** | **353** | **2509 (26K)** |
 
 2.2.2 and 2.2.4 were run back to back on one card on 31 December, one round: every reply identical, chat -1.6 %, code
 +2.7 %, file edits +5.7 %, prompts the same. Differences of 1-3 % are about the usual noise.
@@ -87,6 +88,7 @@ Every improvement we kept, from the first run until now. "Replies" is writing, "
 | 30 Dec | Ruby 2.2.4: most of our patches are now in Ruby itself | | | | see the versions above |
 | 31 Dec | Chats shared by all cards (40) | a 60K chat that moves to another card | 27.5 s | 0.25 s | **-99 %** |
 | 1 Jan | Pictures read on the card instead of the processor (41) | a new 1600x1200 picture | 27.8 s | 2.2 s | **-92 %** |
+| 1 Jan | Attention and mixer launches divided better, next weights preloaded (42, 43) | chat | 221 tok/s | 231 tok/s | +4 % |
 
 From 18 December on, every change kept the replies the same, word for word. The one exception is patch 41: replies about a
 picture can be worded differently, because the picture is now read more precisely (text chats are unchanged).

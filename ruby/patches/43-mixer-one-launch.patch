@@ -1,0 +1,302 @@
+Qwen4 inject mixer (G9_R27_HC): both stages in one launch, and spare blocks read the next launch's weights into L2.
+G9_R27_ONE=0: two launches as before. G9_R27_AHEAD=0: no read-ahead.
+
+1. The 52 blocks that make the partial sums and the 32 that use them start together. The 32 load their weights and wait
+   on a counter until all 52 are done, as k_q4_r6_hc does. The 52 never wait and are placed first, so they always finish.
+   The wait has the same deadline as the other kernels (G9_WAIT_LIMIT), through a second device variable in this
+   translation unit. It saves one launch of two a mixer.
+2. Up to 18 more blocks read up to 2.25 MB of what the next launch needs (router, or the attention's first matrix),
+   about 8 us after the start, while the mixer waits on latency. They write nothing.
+
+Same bits. Chat with MTP on an MI50 at 190 W: 227.4 -> 230.4 (1) -> 233.4 tok/s (2) (one prompt, 2 runs each).
+With 42, on the server with bench/chat (3 runs each, same reply hashes): chat 221.6 -> 231.1, code 289.0 -> 298.1,
+edit 347.0 -> 353.8, programming tasks 306.5 -> 314.0 tok/s, prompts unchanged.
+
+diff --git a/src/core/wait_limit.h b/src/core/wait_limit.h
+index 40c5f6c..7ba46a7 100644
+--- a/src/core/wait_limit.h
++++ b/src/core/wait_limit.h
+@@ -2,13 +2,14 @@
+ // for a counter longer than G9_WAIT_LIMIT seconds (30; 0: no limit) writes which kernel, block and counter it was to host
+ // memory and goes on, and every later wait gives up at once, so the queue drains. The launch's numbers are then wrong:
+ // wait_check() runs wherever the host is about to use results, prints the record and aborts.
+-// Include after hip_runtime.h, in one translation unit (it defines the device variable).
++// Include after hip_runtime.h. It defines the device variable and wait_arm(): a second translation unit renames both first
++// (qwen4_r27.hip), and shares the records.
+ #pragma once
+ #include <cstdio>
+ #include <cstdlib>
+ #include <mutex>
+ 
+-enum WaitSite : int { WAIT_HCF = 1, WAIT_HCFN, WAIT_ROUTER_B, WAIT_R5, WAIT_R6 };
++enum WaitSite : int { WAIT_HCF = 1, WAIT_HCFN, WAIT_ROUTER_B, WAIT_R5, WAIT_R6, WAIT_R27 };
+ 
+ struct WaitRec { int stuck, site; unsigned block, blocks; unsigned long long have, want; };   // pinned host memory, one a card
+ struct WaitDev { WaitRec * rec; unsigned long long lim; unsigned claim, pad; };               // lim: wall_clock64() ticks
+@@ -42,6 +43,7 @@ static __device__ __forceinline__ void wait_ge(T * p, T want, int site) {
+ // ---------------------------------------------------------------- host
+ constexpr int WAIT_DEVS = 64;
+ inline WaitRec * g_wait_recs = nullptr;   // [WAIT_DEVS], pinned
++inline std::mutex g_wait_mu;
+ 
+ inline int wait_limit_s() {
+     const char * v = getenv("G9_WAIT_LIMIT");
+@@ -59,6 +61,7 @@ inline const char * wait_site_name(int site) {
+         case WAIT_ROUTER_B: return "k_q4_router_b (router, several columns)";
+         case WAIT_R5: return "k_q4_router_r5 (G9_R5_ROUTER)";
+         case WAIT_R6: return "k_q4_r6_hc (G9_R6_HC)";
++        case WAIT_R27: return "k_q4_r27_hc (G9_R27_HC)";
+         default: return "an unknown kernel";
+     }
+ }
+@@ -82,9 +85,8 @@ inline void wait_check() {
+ #ifndef WAIT_LIMIT_NO_HOST
+ // the current card's deadline; once a card, before its first launch
+ inline void wait_arm() {
+-    static std::mutex mu;
+     static bool armed[WAIT_DEVS] = {};
+-    std::lock_guard<std::mutex> lk(mu);
++    std::lock_guard<std::mutex> lk(g_wait_mu);
+     int dev = 0;
+     G9_CK(hipGetDevice(&dev));
+     if (dev < 0 || dev >= WAIT_DEVS || armed[dev]) return;
+diff --git a/src/models/qwen3.8-27b/qwen35.hip b/src/models/qwen3.8-27b/qwen35.hip
+index 24496ff..b35c2a9 100644
+--- a/src/models/qwen3.8-27b/qwen35.hip
++++ b/src/models/qwen3.8-27b/qwen35.hip
+@@ -44,6 +44,7 @@
+ #include <vector>
+ 
+ namespace g9 {
++void q4_r27_arm();   // qwen4_r27.hip: the same deadline for its own translation unit
+ static void kvh_report();   // qwen4_qsa.inc
+ 
+ static bool q4_opt(const char * name) {
+@@ -3285,6 +3286,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
+         } else G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
+     }
+     wait_arm();   // a deadline for the kernels whose blocks wait for each other (wait_limit.h)
++    q4_r27_arm();
+     if (split_) { DevScope ds(dev_far_); wait_arm(); }
+     fuse_ = getenv("G9_NO_FUSE") == nullptr;
+     emb_ = &f.at("token_embd.weight");
+diff --git a/src/models/qwen4-35b-a3b/qwen4_host.inc b/src/models/qwen4-35b-a3b/qwen4_host.inc
+index b0377bd..0591830 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_host.inc
++++ b/src/models/qwen4-35b-a3b/qwen4_host.inc
+@@ -25,13 +25,19 @@ static int q4_hc_dm() { static const int m = getenv("G9_HC_DM") ? std::max(1, st
+ // Only where R6 already owns an inject launch.
+ void q4_r27_hc(int nt, const uint8_t * Wd, size_t rg_bytes, const uint8_t * Wu, size_t rgu_bytes,
+         float * R, const float * bo, const float * inj, float * inj_new, const float * w, float * part,
+-        float * scb, float eps, float * xo, block_q8_1 * qo, hipStream_t st);
++        float * scb, float eps, float * xo, block_q8_1 * qo, hipStream_t st, const void * nx, size_t nxb);
+ 
+ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
+     const QwenConfig & c = c_;
+     const int E = c.n_embd, HW = c.hcw(), RK = c.hc_rank;
+     const std::string dn = p + (inject ? "down_inject.weight" : "down.weight");
+     const DevMat & Wd = M(dn), & Wu = M(p + "up.weight");
++    const void * nx = nullptr; size_t nxb = 0;   // the weights that the launch after an inject mixer reads (q4_r27_hc)
++    if (nt <= 3 && inject && !p.compare(0, 4, "blk.")) {
++        const int il = atoi(p.c_str() + 4);
++        if (p.find("hc_ffn_") != std::string::npos) { nx = Vv(L(il, "ffn_gate_inp.weight")); nxb = (size_t) 256 * E * sizeof(float); }
++        else if (const DevMat * W = c.is_recr(il) ? q4_qkvz_mat(il) : &M(L(il, "attn_q.weight"))) { nx = W->mat(0); nxb = W->L.mat_bytes; }
++    }
+     const int NL = (int) Wd.L.N;   // rank (+ hc inject rows)
+     static const bool slow = getenv("G9_HC_SLOW") != nullptr;   // A/B: the 8-launch mixer
+     if (!slow && q4_hc_fuse() && nt <= mv_cols_ && E == Q4_E && c.hc == Q4_HC && RK == Q4_RK && NL == RK + (inject ? c.hc : 0) &&
+@@ -61,7 +67,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
+         static const bool r6 = getenv("G9_R6_HC") && atoi(getenv("G9_R6_HC")) == 1;   // one card only (G9_R6_HC)
+         if (hf && !card_shared && nt == 1 && m == 3 && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
+             if (r27 && inject && split_ == 0 && !comm_ && !rs_ && !o_.reader && Wd.L.n_rg == 5)
+-                q4_r27_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
++                q4_r27_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_, nx, nxb);
+             else if (r6 && split_ == 0 && !comm_ && !rs_ && !o_.reader && Wd.L.n_rg == (inject ? 5 : 4))
+                 q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
+             else if (!rs_ || !rs_hc_f(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg, R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo, st_))
+@@ -82,7 +88,8 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
+ #define Q4_FN(N_) case N_: k_hcfn<N_><<<60, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, \
+                     c.eps, (block_q8_1 *) q8b_.p, xo, qo); break;
+                 if ((r27 || r6) && split_ == 0 && !comm_ && !rs_ && !o_.reader && nt <= 3)
+-                    (r27 ? q4_r27_hc : q4_r6_hc)(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
++                    { if (r27) q4_r27_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_, nx, nxb);
++                      else q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_); }
+                 else if (!rs_ || !rs_hc_fn(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, yqd, hl, ps, NL, sc, c.eps,
+                                    (block_q8_1 *) q8b_.p, xo, qo, st_))
+                     switch (nt) { Q4_FN(2) Q4_FN(3) Q4_FN(4) Q4_FN(5) Q4_FN(6) Q4_FN(7) default: Q4_FN(8) }
+diff --git a/src/models/qwen4-35b-a3b/qwen4_r27.hip b/src/models/qwen4-35b-a3b/qwen4_r27.hip
+index 80baca3..c362e5e 100644
+--- a/src/models/qwen4-35b-a3b/qwen4_r27.hip
++++ b/src/models/qwen4-35b-a3b/qwen4_r27.hip
+@@ -1,7 +1,12 @@
+-// G9_R27_HC: two stream-ordered stages for the Qwen4 inject mixer.
++// G9_R27_HC: the Qwen4 inject mixer, its two stages in one launch (G9_R27_ONE=0: two stream-ordered launches).
+ // Only inject launches come here. No cross-TU device references or RDC.
+ #include "device.h"
+ #include "mv.h"
++// this translation unit has its own deadline variable (no RDC)
++#define g9_wait_dev g9_wait_dev_r27
++#define wait_arm wait_arm_r27
++#include "wait_limit.h"
++#undef wait_arm
+ #include <hip/hip_fp16.h>
+ #include <cmath>
+ 
+@@ -77,15 +82,55 @@ static __device__ __forceinline__ void r27_dot(const uint32_t (&words)[17], cons
+     }
+ }
+ 
+-template <int NT, bool Produce>
++// Blocks past the kernel's own load the weights of the next launch into L2 (4 MB) while the mixer waits on latency: 128 KB a
++// block, a lane a 64-byte line. Nothing is written and the values are dropped. Whole blocks only, so nothing past the end is read.
++constexpr unsigned AHEAD_BLOCK = 131072, AHEAD_MAX = 18;
++static __device__ __forceinline__ void r27_ahead(const void * p, unsigned block, unsigned tid) {
++    unsigned a = block * AHEAD_BLOCK + (tid >> 6) * 32768u + (tid & 63u) * 64u, t[8];
++    asm volatile(
++        "global_load_dword %[t0], %[a], %[p]\n"
++        "v_add_u32_e32 %[a], 4096, %[a]\n"
++        "global_load_dword %[t1], %[a], %[p]\n"
++        "v_add_u32_e32 %[a], 4096, %[a]\n"
++        "global_load_dword %[t2], %[a], %[p]\n"
++        "v_add_u32_e32 %[a], 4096, %[a]\n"
++        "global_load_dword %[t3], %[a], %[p]\n"
++        "v_add_u32_e32 %[a], 4096, %[a]\n"
++        "global_load_dword %[t4], %[a], %[p]\n"
++        "v_add_u32_e32 %[a], 4096, %[a]\n"
++        "global_load_dword %[t5], %[a], %[p]\n"
++        "v_add_u32_e32 %[a], 4096, %[a]\n"
++        "global_load_dword %[t6], %[a], %[p]\n"
++        "v_add_u32_e32 %[a], 4096, %[a]\n"
++        "global_load_dword %[t7], %[a], %[p]\n"
++        "s_waitcnt vmcnt(0)\n"
++        : [a]"+&v"(a), [t0]"=&v"(t[0]), [t1]"=&v"(t[1]), [t2]"=&v"(t[2]), [t3]"=&v"(t[3]), [t4]"=&v"(t[4]), [t5]"=&v"(t[5]),
++          [t6]"=&v"(t[6]), [t7]"=&v"(t[7])
++        : [p]"s"(p) : "memory");
++}
++
++struct Q4R27Epoch { unsigned long long tickets, done; };
++__device__ Q4R27Epoch q4_r27_epoch;   // Mode 2: launches are in stream order, also in a graph replay
++
++// Mode 0: the 32 consumer blocks, 1: the 52 producer blocks, 2: both in one launch. In 2 the consumers load their weights while
++// the producers run and wait for them; producers never wait, and all 84 blocks fit on the card at once (3 a CU).
++template <int NT, int Mode>
+ __global__ void __launch_bounds__(256, 3) k_q4_r27_hc(const uint8_t * __restrict__ Wd, size_t rg_bytes,
+         const uint8_t * __restrict__ Wu, size_t rgu_bytes, float * __restrict__ R, const float * __restrict__ bo,
+         const float * __restrict__ inj, float * __restrict__ inj_new, const float * __restrict__ w,
+-        float * __restrict__ part, float * __restrict__ scb, float eps, float * __restrict__ xo, block_q8_1 * __restrict__ qo) {
++        float * __restrict__ part, float * __restrict__ scb, float eps, float * __restrict__ xo, block_q8_1 * __restrict__ qo,
++        const void * ahead) {   // what the blocks past the kernel's own load for the next launch
+     static_assert(NT >= 1 && NT <= 3 && Q4_E == 2048 && Q4_HC == 4 && Q4_RK == 256);
+     constexpr unsigned NL = 260, PS = NT * NL;
+     const unsigned tid = threadIdx.x, wave = __builtin_amdgcn_readfirstlane(tid / 64), lane = tid % 64, b = blockIdx.x;
+-    if constexpr (Produce) {
++    constexpr unsigned own = Mode == 2 ? 84 : Mode == 1 ? 52 : 32;
++    if (b >= own) {
++#pragma unroll
++        for (int i = 0; i < 14; ++i) __builtin_amdgcn_s_sleep(16);   // ~8 us: at once they slow the mixer's own loads
++        r27_ahead(ahead, b - own, tid);
++        return;
++    }
++    if (Mode == 1 || (Mode == 2 && b < 52)) {
+         const bool tail = b >= 48, live = !tail || lane < 12;
+         const unsigned s = tail ? b - 48 : b / 12, rg = tail ? 4 : b % 4;
+         const unsigned split = b / 4 % 3, p = tail ? lane / 4 : split, r = tail ? lane % 4 : lane;
+@@ -163,17 +208,27 @@ __global__ void __launch_bounds__(256, 3) k_q4_r27_hc(const uint8_t * __restrict
+             for (int t = 0; t < NT; ++t) red[t][wave][lane] = acc[t];
+         }
+         __syncthreads();
+-        if (wave == 0 && live) {
+-            const unsigned row = rg * 64 + r;
++        if (wave == 0) {
++            if (live) {
++                const unsigned row = rg * 64 + r;
+ #pragma unroll
+-            for (int t = 0; t < NT; ++t)
+-                part[(3*s+p)*PS + t*NL + row] =
+-                    ((red[t][0][lane] + red[t][1][lane]) + red[t][2][lane]) + red[t][3][lane];
++                for (int t = 0; t < NT; ++t)
++                    part[(3*s+p)*PS + t*NL + row] =
++                        ((red[t][0][lane] + red[t][1][lane]) + red[t][2][lane]) + red[t][3][lane];
++            }
++            if constexpr (Mode == 2) {   // the old R is read, scb and part are written: say so once a block
++                __threadfence();
++                __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "wavefront");
++                __builtin_amdgcn_wave_barrier();
++                if (tid == 0) __hip_atomic_fetch_add(&q4_r27_epoch.done, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
++            }
+         }
+         return;
+     }
+ 
+-    const unsigned tile = b, c = tile * 64 + lane, off = wave * Q4_E + c;
++    const unsigned tile = Mode == 2 ? b - 52 : b, c = tile * 64 + lane, off = wave * Q4_E + c;
++    unsigned long long target = 0;
++    if (Mode == 2 && tid == 0) target = (atomicAdd(&q4_r27_epoch.tickets, 1ull) / 32ull + 1ull) * 52;
+     const uint8_t * base = Wu + (size_t) (wave * 32 + tile) * rgu_bytes;
+     uint32_t wu[4][17];
+     q8v4_load(base, lane, wu[0]);
+@@ -193,13 +248,21 @@ __global__ void __launch_bounds__(256, 3) k_q4_r27_hc(const uint8_t * __restrict
+         for (int t = 0; t < NT; ++t) x[t] = fmaf(2.0f * (1.0f / (1.0f + expf(-z[t]))), bias[t], x[t]);
+     }
+     r27_issue();
++    if constexpr (Mode == 2) {
++        if (tid == 0) {
++            wait_ge(&q4_r27_epoch.done, target, WAIT_R27);
++            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
++        }
++        __syncthreads();
++        __builtin_amdgcn_buffer_wbinvl1();
++    }
+     __shared__ block_q8_1 yl[NT][Q4_RK / 32];
+     __shared__ float gs[NT][Q4_HC][64];
+     float xn[NT], lo[NT];
+ #pragma unroll
+     for (int t = 0; t < NT; ++t) {
+         if (bo) R[t * 4 * Q4_E + off] = x[t];
+-        xn[t] = scb[t * 4 + wave] * x[t] * wc;
++        xn[t] = (Mode == 2 ? __hip_atomic_load(scb + t * 4 + wave, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) : scb[t * 4 + wave]) * x[t] * wc;
+     }
+     r27_partials(part, tid, lo);
+     q8v4_load(base + 2*4352, lane, wu[2]);
+@@ -229,7 +292,7 @@ __global__ void __launch_bounds__(256, 3) k_q4_r27_hc(const uint8_t * __restrict
+         float pv[12], a = 0.0f;
+ #pragma unroll
+         for (int q = 0; q < 12; ++q)
+-            pv[q] = part[q*PS + tile*NL + Q4_RK + lane];
++            pv[q] = Mode == 2 ? __hip_atomic_load(part + q*PS + tile*NL + Q4_RK + lane, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) : part[q*PS + tile*NL + Q4_RK + lane];
+ #pragma unroll
+         for (int q = 0; q < 12; ++q) a += pv[q];
+         inj_new[tile * Q4_HC + lane] = a * 0.25f;
+@@ -238,16 +301,27 @@ __global__ void __launch_bounds__(256, 3) k_q4_r27_hc(const uint8_t * __restrict
+ 
+ void q4_r27_hc(int nt, const uint8_t * Wd, size_t rg_bytes, const uint8_t * Wu, size_t rgu_bytes,
+         float * R, const float * bo, const float * inj, float * inj_new, const float * w, float * part,
+-        float * scb, float eps, float * xo, block_q8_1 * qo, hipStream_t st) {
++        float * scb, float eps, float * xo, block_q8_1 * qo, hipStream_t st, const void * nx, size_t nxb) {
+     static const int logged = fprintf(stderr, "qwen4: G9_R27_HC=1 R6 inject mixer, first nt=%d\n", nt);
+     (void) logged;
++    auto env = [](const char * n) { const char * v = getenv(n); return !v || atoi(v) != 0; };
++    static const bool one = env("G9_R27_ONE"), ahead = env("G9_R27_AHEAD");
++    const unsigned na = one && ahead && nx ? (unsigned) std::min<size_t>(nxb / AHEAD_BLOCK, AHEAD_MAX) : 0;
++    if (one) {
++        auto * both = nt == 1 ? k_q4_r27_hc<1, 2> : nt == 2 ? k_q4_r27_hc<2, 2> : k_q4_r27_hc<3, 2>;
++        both<<<84 + na, 256, 0, st>>>(Wd, rg_bytes, Wu, rgu_bytes, R, bo, inj, inj_new, w, part, scb, eps, xo, qo, nx);
++        G9_CK(hipGetLastError());
++        return;
++    }
+     // A kernel boundary orders all old R reads and scratch writes before
+     // the consumer updates R. HIP preserves that ordering during graph replay.
+-    auto * produce = nt == 1 ? k_q4_r27_hc<1, true> : nt == 2 ? k_q4_r27_hc<2, true> : k_q4_r27_hc<3, true>;
+-    auto * consume = nt == 1 ? k_q4_r27_hc<1, false> : nt == 2 ? k_q4_r27_hc<2, false> : k_q4_r27_hc<3, false>;
+-    produce<<<52, 256, 0, st>>>(Wd, rg_bytes, Wu, rgu_bytes, R, bo, inj, inj_new, w, part, scb, eps, xo, qo);
++    auto * produce = nt == 1 ? k_q4_r27_hc<1, 1> : nt == 2 ? k_q4_r27_hc<2, 1> : k_q4_r27_hc<3, 1>;
++    auto * consume = nt == 1 ? k_q4_r27_hc<1, 0> : nt == 2 ? k_q4_r27_hc<2, 0> : k_q4_r27_hc<3, 0>;
++    produce<<<52, 256, 0, st>>>(Wd, rg_bytes, Wu, rgu_bytes, R, bo, inj, inj_new, w, part, scb, eps, xo, qo, nullptr);
+     G9_CK(hipGetLastError());
+-    consume<<<32, 256, 0, st>>>(Wd, rg_bytes, Wu, rgu_bytes, R, bo, inj, inj_new, w, part, scb, eps, xo, qo);
++    consume<<<32, 256, 0, st>>>(Wd, rg_bytes, Wu, rgu_bytes, R, bo, inj, inj_new, w, part, scb, eps, xo, qo, nullptr);
+     G9_CK(hipGetLastError());
+ }
++
++void q4_r27_arm() { wait_arm_r27(); }   // once a card, before the first launch
+ } // namespace g9

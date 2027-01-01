@@ -1,0 +1,67 @@
+Qwen4 attention projection (k_mv_qgrid): every column of the index rows has its own two groups, and 4 columns use one
+segment a wave.
+
+The Q, K, V and index rows of an attention layer are one launch. Its index part read x for 2 or 4 columns in one group,
+loads one after another, and ended 8 to 20 us after everything else. Each output is the same sum in the same order, so
+the same bits. Median time of the launch on an MI50 at 190 W: 2 columns 47 -> 27 us, 3 columns 34 -> 29, 4 columns
+62 -> 31. Chat with MTP 222.7 -> 227.4 tok/s (one prompt, 2 runs each).
+
+diff --git a/src/kernels/mv_qgrid.hip b/src/kernels/mv_qgrid.hip
+index a697297..f81ab20 100644
+--- a/src/kernels/mv_qgrid.hip
++++ b/src/kernels/mv_qgrid.hip
+@@ -10,14 +10,9 @@ namespace g9 {
+ 
+ using QGridQuad = uint32_t __attribute__((ext_vector_type(4)));
+ 
+-// Keep mv_f32's 4/2/1 chunks. Widths 1..6 need one or two chunks,
+-// each with two 64-row groups. The larger chunk goes first.
+-template <int NT> struct QGridIndex {
+-    static_assert(NT >= 1 && NT <= 6);
+-    static constexpr int first = NT >= 4 ? 4 : NT >= 2 ? 2 : 1;
+-    static constexpr int rest = NT - first;
+-    static constexpr unsigned groups = rest ? 4 : 2;
+-};
++// The index rows take two 64-row groups a column, each column on its own. Groups of 2 and 4 columns gave the same
++// sums, but waited on their x loads one after another and ended 8 to 20 us after the Q groups.
++template <int NT> constexpr unsigned qgrid_index_groups = 2 * NT;
+ 
+ // k_mv_f<BF16>. A wave shares x. With just four physical waves, walk
+ // two complete, independent segments per wave before the same S=8 sum.
+@@ -71,19 +66,13 @@ template <int NT, int P>
+ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(2)))
+ k_mv_qgrid(const uint8_t * q, const uint8_t * k, const uint8_t * v, const uint8_t * idx,
+            const float * x, const void * y, float * qo, float * ko, float * vo, float * io) {
+-    using I = QGridIndex<NT>;
+     const unsigned g = blockIdx.x;
+-    if (g < I::groups) {
+-        if constexpr (I::rest) {
+-            if (g >= 2) {
+-                qgrid_index<I::rest, P>(idx, x + I::first * 2048, io + I::first * 128, g - 2);
+-                return;
+-            }
+-        }
+-        qgrid_index<I::first, P>(idx, x, io, g);
++    if (g < qgrid_index_groups<NT>) {
++        const unsigned t = g / 2;
++        qgrid_index<1, P>(idx, x + t * 2048, io + t * 128, g % 2);
+         return;
+     }
+-    const unsigned job = g - I::groups;
++    const unsigned job = g - qgrid_index_groups<NT>;
+     const bool query = job >= 16;
+     const unsigned rg = query ? job - 16 : job & 7;
+     const uint8_t * W = query ? q : job < 8 ? k : v;
+@@ -112,9 +101,9 @@ static bool qgrid_s8(const V4Layout & a) {
+ template <int NT>
+ static void qgrid_launch(const DevMat & q, const DevMat & k, const DevMat & v, const DevMat & idx,
+         const float * x, const void * y, float * qo, float * ko, float * vo, float * io, hipStream_t s) {
+-    constexpr int P = NT >= 4 ? 2 : 1;   // r22_proj for 8192 rows
+-    constexpr int groups = QGridIndex<NT>::groups + 8 + 8 + 128;
+-    constexpr size_t sm = NT == 1 ? 65536 : NT * 8 * 64 * sizeof(float);
++    constexpr int P = NT >= 5 ? 2 : 1;
++    constexpr int groups = qgrid_index_groups<NT> + 8 + 8 + 128;
++    constexpr size_t sm = NT == 1 || P == 2 ? 65536 : NT * 8 * 64 * sizeof(float);
+     k_mv_qgrid<NT, P><<<groups, P == 1 ? 512 : 256, sm, s>>>(q.d, k.d, v.d, idx.d, x, y, qo, ko, vo, io);
+ }
+ 

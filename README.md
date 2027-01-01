@@ -12,8 +12,8 @@ Every number is **one MI50** unless it says two, first run against now. The page
 
 | Engine | | First run | Now | Improvement |
 |---|---|--:|--:|--:|
-| **[Ruby](ruby/)** | chat | 98.7 tok/s | **222 tok/s** | **2.2x as fast** |
-| | code | 130 tok/s | **289 tok/s** | **2.2x as fast** |
+| **[Ruby](ruby/)** | chat | 98.7 tok/s | **231 tok/s** | **2.3x as fast** |
+| | code | 130 tok/s | **298 tok/s** | **2.3x as fast** |
 | | long prompt | 1192 tok/s | **2534 tok/s** | **2.1x as fast** |
 | **[llama.cpp](llamacpp/)** | chat | 62 tok/s | **73 tok/s** | **1.18x as fast** |
 | | code | 77 tok/s | **94 tok/s** | **1.22x as fast** |
@@ -39,7 +39,7 @@ other text, so read it as roughly 3.5x.
 
 | Model | First run | Now | Improvement |
 |---|--:|--:|--:|
-| Qwen-Image 2.1, 25 steps | 122 s | **79.3 s** | **1.54x as fast** |
+| Qwen-Image 2.1, 25 steps | 122 s | **76.9 s** | **1.59x as fast** |
 | Z-Image Turbo, 8 steps | 32.5 s | **29.5 s** | **1.10x as fast** |
 
 Images are pixel for pixel what the stock kernels make ([quality.py](bench/comfyui/quality.py)). 225 W
