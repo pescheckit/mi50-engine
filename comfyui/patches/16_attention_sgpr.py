@@ -16,6 +16,9 @@ and V through SGPRs:
   with the next point. Two tiles ahead gives less. Behind the last tile it reads the buffer that follows in tmp.
 - the sums are only scaled by exp(old max - new max) when one of the 64 rows has a factor other than 1.
 - gfx906_attn_sg_packed: for nodes/fused_block.py, with q and k packed already and the output in patch 13's x layout.
+- ORD (2027-01-01): work groups start with all query tiles of one head, so they read the same keys at the same moment. With
+  few keys they never drift apart and queue for the same lines: 12288 rows x 1024 keys (LTX-2.5's prompt) took 36.4 ms,
+  2048 keys 33. Under 3072 keys four heads take turns: 12.0 and 23.7 ms. From 3072 on one head at a time is as fast or faster.
 - 125 VGPRs, two waves a SIMD. One tile is one asm block, printed by gen() below; left to the compiler, the softmax took
   148 VGPRs, one wave a SIMD and twice the time of the stock kernel.
 Bitwise equal: the same dot2 order, the same 64-key tiles, the same summation tree (pairs, 8 keys, then 16, 32, 64), and
@@ -155,9 +158,9 @@ __global__ void __launch_bounds__(256) sg_pack_q(const u4* __restrict__ q, u4* _
     }
 }
 #define RFL(x) __builtin_amdgcn_readfirstlane((int)(x))
-__global__ void __launch_bounds__(256) sg_attn(const uint32_t* pq, const uint32_t* pk, const uint32_t* pv, __half* __restrict__ out, int SQ, int SK, int H, float sm_scale, int NT_, int G, int KSo) {   // KSo: the output goes out as patch 13 packs x, K = H * 128
+__global__ void __launch_bounds__(256) sg_attn(const uint32_t* pq, const uint32_t* pk, const uint32_t* pv, __half* __restrict__ out, int SQ, int SK, int H, float sm_scale, int NT_, int G, int KSo, int ORD) {   // KSo: the output goes out as patch 13 packs x, K = H * 128
     __shared__ __align__(16) char LX[20480];
-    const int w = RFL(threadIdx.x >> 6), lane = threadIdx.x & 63, bh = blockIdx.y, g = blockIdx.x, b = bh / H, h = bh - b * H;
+    const int w = RFL(threadIdx.x >> 6), lane = threadIdx.x & 63, bi = blockIdx.x, bh = bi / (ORD * G) * ORD + bi % ORD, g = bi / ORD % G, b = bh / H, h = bh - b * H;
     register float a0 asm("v32") = 0.f; register float a1 asm("v33") = 0.f; register float a2 asm("v34") = 0.f; register float a3 asm("v35") = 0.f; register float a4 asm("v36") = 0.f; register float a5 asm("v37") = 0.f; register float a6 asm("v38") = 0.f; register float a7 asm("v39") = 0.f; register float a8 asm("v40") = 0.f; register float a9 asm("v41") = 0.f; register float a10 asm("v42") = 0.f; register float a11 asm("v43") = 0.f; register float a12 asm("v44") = 0.f; register float a13 asm("v45") = 0.f; register float a14 asm("v46") = 0.f; register float a15 asm("v47") = 0.f; register float a16 asm("v48") = 0.f; register float a17 asm("v49") = 0.f; register float a18 asm("v50") = 0.f; register float a19 asm("v51") = 0.f; register float a20 asm("v52") = 0.f; register float a21 asm("v53") = 0.f; register float a22 asm("v54") = 0.f; register float a23 asm("v55") = 0.f; register float a24 asm("v56") = 0.f; register float a25 asm("v57") = 0.f; register float a26 asm("v58") = 0.f; register float a27 asm("v59") = 0.f; register float a28 asm("v60") = 0.f; register float a29 asm("v61") = 0.f; register float a30 asm("v62") = 0.f; register float a31 asm("v63") = 0.f; register float a32 asm("v64") = 0.f; register float a33 asm("v65") = 0.f; register float a34 asm("v66") = 0.f; register float a35 asm("v67") = 0.f; register float a36 asm("v68") = 0.f; register float a37 asm("v69") = 0.f; register float a38 asm("v70") = 0.f; register float a39 asm("v71") = 0.f; register float a40 asm("v72") = 0.f; register float a41 asm("v73") = 0.f; register float a42 asm("v74") = 0.f; register float a43 asm("v75") = 0.f; register float a44 asm("v76") = 0.f; register float a45 asm("v77") = 0.f; register float a46 asm("v78") = 0.f; register float a47 asm("v79") = 0.f; register float a48 asm("v80") = 0.f; register float a49 asm("v81") = 0.f; register float a50 asm("v82") = 0.f; register float a51 asm("v83") = 0.f; register float a52 asm("v84") = 0.f; register float a53 asm("v85") = 0.f; register float a54 asm("v86") = 0.f; register float a55 asm("v87") = 0.f; register float a56 asm("v88") = 0.f; register float a57 asm("v89") = 0.f; register float a58 asm("v90") = 0.f; register float a59 asm("v91") = 0.f; register float a60 asm("v92") = 0.f; register float a61 asm("v93") = 0.f; register float a62 asm("v94") = 0.f; register float a63 asm("v95") = 0.f;
     register float m0_ asm("v117") = NEG_BIG; register float m1_ asm("v118") = NEG_BIG; register float l0 asm("v119") = 0.f; register float l1 asm("v120") = 0.f;
     const int lb = (int)(uintptr_t)LX;
@@ -185,13 +188,14 @@ __global__ void __launch_bounds__(256) sg_attn(const uint32_t* pq, const uint32_
         o[2 * st] = make_uint4((__half_as_ushort(__float2half(a48 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a49 * rcp)) << 16)), (__half_as_ushort(__float2half(a50 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a51 * rcp)) << 16)), (__half_as_ushort(__float2half(a52 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a53 * rcp)) << 16)), (__half_as_ushort(__float2half(a54 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a55 * rcp)) << 16)));
         o[3 * st] = make_uint4((__half_as_ushort(__float2half(a56 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a57 * rcp)) << 16)), (__half_as_ushort(__float2half(a58 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a59 * rcp)) << 16)), (__half_as_ushort(__float2half(a60 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a61 * rcp)) << 16)), (__half_as_ushort(__float2half(a62 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a63 * rcp)) << 16))); }
 }
+static inline int sg_order(int heads, int SK) { return SK < 3072 && heads % 4 == 0 ? 4 : 1; }
 extern "C" int64_t gfx906_attn_sg_bytes(int B, int SQ, int SK, int H) { return (int64_t)B * H * (((SK + 63) / 64) * 2 + ((SQ + 127) / 128) * 2) * 16384 + 3 * 4096; }
 extern "C" int gfx906_attn_sg(const void* q, const void* k, const void* v, void* out, void* tmp, int B, int SQ, int SK, int H, float scale, void* stream) {
     const int T = (SK + 63) / 64, G = (SQ + 127) / 128; hipStream_t st = (hipStream_t)stream;
     char *pk = (char*)tmp, *pv = pk + (int64_t)B * H * T * 16384 + 4096, *pq = pv + (int64_t)B * H * T * 16384 + 4096;
     sg_pack_kv<<<dim3(B * H, T), 256, 0, st>>>((const u4*)k, (const u4*)v, (u4*)pk, (u4*)pv, SK, H, T);
     sg_pack_q<<<dim3(B * H, G), 256, 0, st>>>((const u4*)q, (u4*)pq, SQ, H, G);
-    sg_attn<<<dim3(G, B * H), 256, 0, st>>>((const uint32_t*)pq, (const uint32_t*)pk, (const uint32_t*)pv, (__half*)out, SQ, SK, H, scale, T, G, 0);
+    sg_attn<<<dim3(G * B * H), 256, 0, st>>>((const uint32_t*)pq, (const uint32_t*)pk, (const uint32_t*)pv, (__half*)out, SQ, SK, H, scale, T, G, 0, sg_order(B * H, SK));
     hipError_t e = hipGetLastError(); return e == hipSuccess ? 0 : (int)e;
 }
 // For nodes/fused_block.py: q and k were packed by the kernel that normalizes and rotates them; here only the first P
@@ -225,7 +229,7 @@ extern "C" int gfx906_attn_sg_packed(const void* kp, const void* vp, const void*
     char *pk = (char*)tmp, *pv = pk + (int64_t)H * T * 16384 + 4096, *pq = pv + (int64_t)H * T * 16384 + 4096;
     if (P) sg_pack_k_prefix<<<dim3(H, (P + 63) / 64), 256, 0, st>>>((const u4*)kp, (u4*)pk, P, H, T);
     sg_pack_v2<<<dim3(H, T), 256, 0, st>>>((const u4*)vp, (const u4*)v, (u4*)pv, P, SK, H, T);
-    sg_attn<<<dim3(G, H), 256, 0, st>>>((const uint32_t*)pq, (const uint32_t*)pk, (const uint32_t*)pv, (__half*)px, SQ, SK, H, scale, T, G, KSo);
+    sg_attn<<<dim3(G * H), 256, 0, st>>>((const uint32_t*)pq, (const uint32_t*)pk, (const uint32_t*)pv, (__half*)px, SQ, SK, H, scale, T, G, KSo, sg_order(H, SK));
     hipError_t e = hipGetLastError(); return e == hipSuccess ? 0 : (int)e;
 }
 '''

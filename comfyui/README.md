@@ -48,6 +48,7 @@ Every improvement on one card, from the first run until now, in 16-bit with iden
 | 31 Dec | **Weights stay repacked on the card, q, k and v in one multiplication** (18), smaller last rounds in both kernels, models stay on the card, PNG on 8 threads (19), 190 W | Qwen-Image, whole image, new prompt | 85.0 s | **79.3 s** | **-6.7 %** |
 | | | Qwen-Image, 1328x768, 4 steps | 16.5 s | 14.3 s | -13 % |
 | 1 Jan | **No small kernels between the big ones** (`fused_block.py`), attention fetches its next keys and values early (16), 190 W | Qwen-Image, whole image, new prompt | 80.4 s | **76.9 s** | **-4.3 %** |
+| 1 Jan | **Attention to a short text** reads four heads in turn (16) | LTX-2.5 without sound, one large step | 21.9 s | **20.9 s** | **-4.4 %** |
 | | | same prompt, new seed | 78.9 s | 75.4 s | -4.5 % |
 
 ## More detail
@@ -87,7 +88,7 @@ model does not and streams the rest of its weights from RAM.
 - **Qwen-Image 2.1** (7B, Qwen3-VL 8B text encoder, 14 + 17.5 GB in bf16): editing, and long text in an image.
 - **LTX-2.5 22B distilled** (42 GB in bf16, Gemma 12B text encoder): image-to-video with sound, or without
   (`bench/comfyui/workflows/ltx-i2v-silent.json`, three cards: the steps on one, the text encoder and the decoder each on another). A 5 s clip at 1024x768,
-  190 W: 150 s with sound, **130 s** without.
+  190 W: 150 s with sound, **128 s** without.
 - **SeedVR2 7B** (fp16, Comfy-Org's file): video upscaling; needs the VAE patch, use the multi-GPU VAE nodes.
 
 For clips: the start frame from the image model at the final size, drafts at 1024x768 to settle prompt and motion,
