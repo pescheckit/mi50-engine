@@ -17,7 +17,7 @@ One chat on one MI50, Qwen4-35B-A3B:
 | New coding-agent chat (20K tokens), first word | 17.0 s | **8.1 s** | **2.1x as fast** |
 | Reading a new picture (1600x1200) | 27.8 s | **2.2 s** | **13x as fast** |
 
-"First run" is Ruby 2.1.2 as released, with a Q4_K_M model file at 150 W. "Now" is Ruby 2.2.4 with our patches and the
+"First run" is Ruby 2.1.2 as released, with a Q4_K_M model file at 150 W. "Now" is Ruby 2.2.5 with our patches and the
 UD-Q4_K_XL file at 190 W. The extra power itself gave 2-5 % on replies and 7 % on prompts.
 
 ## Ruby versions
@@ -34,7 +34,11 @@ Every version we ran, one card, tok/s:
 | 2.2.2 with patches up to 06 | 25 Dec | 190 W | 226.6 | 295 | 368 | 2053 (65K) |
 | 2.2.2 with patches up to 31 | 27 Dec | 190 W | 225 | 292 | 363 | 2474 (32K) |
 | 2.2.4 with patches 08, 12, 19, 31, 40 | 31 Dec | 190 W | 222 | 289 | 367 (one run; 342-350 on 1 Jan) | 2534 (26K) |
-| **2.2.4 with patches 41, 42 and 43 as well (runs now)** | 1 Jan | 190 W | **231** | **298** | **353** | **2509 (26K)** |
+| 2.2.4 with patches 41, 42 and 43 as well | 1 Jan | 190 W | 231 | 298 | 353 | 2509 (26K) |
+| **2.2.5 with the same eight patches** | 1 Jan | 190 W | **231** | **299** | **354** | **2520 (26K)** |
+
+2.2.4 and 2.2.5 with our patches were run in turn on one card on 1 January: all 11 replies identical, writing within 1 %, prompts within the
+spread of two runs (2309 and 2520 tok/s at 26K, 25.0 and 26.2 s for one of 59K).
 
 2.2.2 and 2.2.4 were run back to back on one card on 31 December, one round: every reply identical, chat -1.6 %, code
 +2.7 %, file edits +5.7 %, prompts the same. Differences of 1-3 % are about the usual noise.
