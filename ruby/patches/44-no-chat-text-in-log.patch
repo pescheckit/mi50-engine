@@ -1,0 +1,27 @@
+Image prompts stay out of the log: mtmd prints the text around an image at debug level, and its default logger writes everything
+to stderr, so docker logs held whole chats. Only warnings and errors now, as Text already does for llama.cpp.
+diff --git a/src/text/vision.cpp b/src/text/vision.cpp
+index 3ad8bc8..3af4577 100644
+--- a/src/text/vision.cpp
++++ b/src/text/vision.cpp
+@@ -7,6 +7,7 @@
+ #include "gguf.h"
+ #include <chrono>
+ #include <cmath>
++#include <cstdio>
+ #include <memory>
+ #include <stdexcept>
+ #include <thread>
+@@ -18,6 +19,12 @@ namespace g9 {
+ Vision::Vision(const std::string & mmproj, const Text & tx, int n_threads) : Vision(mmproj, tx.model(), n_threads) {}
+ 
+ Vision::Vision(const std::string & mmproj, llama_model * model, int n_threads) {
++    // as Text does for llama.cpp: warnings and errors only. At debug level mtmd prints the whole prompt of every chat with an image
++    mtmd_helper_log_set([](ggml_log_level l, const char * t, void *) {
++        static thread_local bool keep = false;   // a continued line goes with the line it continues
++        if (l != GGML_LOG_LEVEL_CONT) keep = l == GGML_LOG_LEVEL_WARN || l == GGML_LOG_LEVEL_ERROR;
++        if (keep) fputs(t, stderr);
++    }, nullptr);
+     vocab_ = llama_model_get_vocab(model);
+     mtmd_context_params mp = mtmd_context_params_default();
+     encoder_backend_ = configure_vision_backend(mp, mmproj);
