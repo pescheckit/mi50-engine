@@ -8,19 +8,19 @@ time to the first text of a chat that moved: 5K tokens 2089 -> 106 ms, 12K 4518 
 250. Replies are those of a chat that stayed on its card (15 of 15 on one card, 22 of 22 with chats hopping between two
 cards at every turn); writing speed unchanged. Not for image prompts, session scopes, splits or --cards.
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index df84be0..30d39d4 100644
+index 1b51c0a..a2545ee 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -55,7 +55,7 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
  
  # ---- our library ----
- set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/launch_vram.cpp src/models/nemochonk/nemochonk_config.cpp)
--foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
-+foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/shared_archive.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
+ set(G9_SOURCES src/core/gguf_file.cpp src/core/adapter.cpp src/core/adapter_stack.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp src/core/launch_vram.cpp src/models/nemochonk/nemochonk_config.cpp src/models/gemma4/gemma4_config.cpp)
+-foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/base_cache.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
++foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/shared_archive.cpp src/core/base_cache.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
            src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
-           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip src/models/nemotron-cascade3/cascade.hip src/models/nemochonk/nemochonk.hip)
+           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip src/models/muse-glimmer/gl_w4.hip src/models/nemotron-cascade3/cascade.hip src/models/nemochonk/nemochonk.hip src/models/gemma4/gemma4.hip)
      if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
-@@ -217,6 +217,13 @@ endif()
+@@ -222,6 +222,13 @@ endif()
  add_executable(g9-ckpt-image-test EXCLUDE_FROM_ALL tools/g9-ckpt-image-test.cpp)
  target_link_libraries(g9-ckpt-image-test PRIVATE g9core)
  set_target_properties(g9-ckpt-image-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
@@ -35,12 +35,12 @@ index df84be0..30d39d4 100644
  add_executable(g9-inktools-test EXCLUDE_FROM_ALL tools/g9-inktools-test.cpp src/text/text.cpp)
  target_link_libraries(g9-inktools-test PRIVATE llama-common)
 diff --git a/docs/env.md b/docs/env.md
-index 7336ebe..635b621 100644
+index 146cd70..251ec89 100644
 --- a/docs/env.md
 +++ b/docs/env.md
-@@ -274,6 +274,9 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
- | `G9_GL_BATCH_Q8_ATTN` | 0 | Muse Glimmer, one card: `1` lets chats share a pass on files with Q8_0 attention and Q4_K feed-forward matrices, such as Q4_K_M. Without it, such a file gives each chat a pass in turn. | Several chats on the Q4_K_M file. Off because its speed is not measured yet. | experimental |
- | `G9_CHAT_RESUME_MB` | 0 (off) | g9-server, Qwen models and, since 2.2.3, Muse Glimmer (same as `--chat-resume MB`): pinned host RAM, in MiB, for conversations a slot lets go. When a request leaves a slot's conversation, the slot's checkpoints past the shared part (normally the end of that conversation's last prompt) are copied to host RAM with the KV rows they need. A later request that continues the conversation restores them on any slot instead of reading the whole conversation again. The least recently used conversation goes first when the budget is spent; pinned memory is taken in 32 MiB chunks as needed and kept (at most the budget). Each kept conversation costs its KV rows plus one recurrent state a checkpoint (the server logs both sizes). For example about 1.4 GB for a 16K-token Qwen3.8-27B conversation and about 0.8 GB for a 26K-token Qwen4 one; size the budget for the number of chats you switch between, since the oldest is dropped first. Off with `G9_KV_HOST=1`, a split over two cards (layer split: see `G9_SPLIT_RESUME`) or image prompts. On one card, restoring a text checkpoint preserves the saved prefix. Layer-split resume can change replies slightly. Before 2.2.2, a Qwen4 slot that had read an image stopped saving text chats until a restart ([#82](https://github.com/G0ldd1/ruby-gfx906/pull/82)). | Several chats (or agents) taking turns on fewer slots. | opt-in |
+@@ -302,6 +302,9 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
+ | `G9_BASE_CACHE_MB`, `G9_BASE_DIR`, `G9_BASE_DISK_MB`, `G9_BASE_CARD_MB`, `G9_BASE_CARD_IDLE`, `G9_BASE_RAM_IDLE` | 0, none, 8192, 0, 600, 0 | g9-server, Qwen models and Muse Glimmer: system prompts with their tools kept apart from the chats, in RAM, on the disk and on the card (same as `--base-cache` and so on, see [base-prompts.md](base-prompts.md)). | Agents that open many chats. | experimental |
+ | `G9_BASE_MIN` | 1024 | With `G9_BASE_CACHE_MB`: the shortest system prompt, in tokens, that is kept. | Tuning. | experimental |
  | `G9_CHAT_RESUME_MIN` | 512 | g9-server with `G9_CHAT_RESUME_MB`: keep a conversation only when its checkpoint holds at least this many tokens past what the new request shares with it (short ones are cheap to read again). | Tuning. | experimental |
 +| `G9_CHAT_SHARE` | off | g9-server, Qwen models, one server process a card: a file on a tmpfs that all of them open, for example `/share/chats` with the host's `/dev/shm/ruby` mounted at `/share` in every container. Once a reply is sent and nothing waits, the slot stores its conversation there: the KV rows and up to three states (the end of the system prompt and tools with `--sys-checkpoint`, the end of the last prompt, the end of the reply). A chat that goes on on another card is restored from it instead of read from the start. A chat that grew only stores its new rows. Copying stops when a request comes in. Only servers with the same model, MTP file, KV type, context, build, card type and `G9_` settings share a file. The log's `ident` shows whether they are the same, `G9_CHAT_SHARE_LOG=1` prints what it is made of. Not stored and not restored: requests with `X-Ruby-Session` and prompts with images; completions (`/v1/completions`) are not stored. Off, with a line in the log, on host KV, a split and `--cards` of two or more. The file holds the text of chats: keep it readable for the servers' user only. Start the containers with `--ulimit memlock=-1`, else copies go through a small buffer, which is slower. With `G9_CHAT_RESUME_MB` too, a conversation that is in the file is not also kept in the server's own RAM. | Several cards behind one address, where a chat may move from card to card. | experimental |
 +| `G9_CHAT_SHARE_MB` | 16384 | g9-server with `G9_CHAT_SHARE`: the size of that file in MiB, for all servers together. The first server takes it from the host's RAM at start. The least recently used conversation goes first. | Size it for the chats that take turns. | experimental |
@@ -788,20 +788,20 @@ index 0000000..9c9b65f
 +
 +} // namespace g9
 diff --git a/tools/g9-server.cpp b/tools/g9-server.cpp
-index afde93d..2996f4f 100644
+index 1009eae..98f38a2 100644
 --- a/tools/g9-server.cpp
 +++ b/tools/g9-server.cpp
-@@ -43,7 +43,9 @@
- #include "flint_spec.h"
+@@ -45,7 +45,9 @@
  #include "text.h"
  #include "ckpt.h"
+ #include "base_cache.h"
 +#include "shared_archive.h"
  #include "img_ident.h"
 +#include "hash/hash.h"
  #include "vision.h"
  #include "g9-stream.h"
  #include "g9-rag.h"   // --embed / --rerank (embeddings and reranking, off by default)
-@@ -77,6 +79,7 @@
+@@ -79,6 +81,7 @@
  #include <cstdlib>
  #include <atomic>
  #include <sys/stat.h>
@@ -809,10 +809,10 @@ index afde93d..2996f4f 100644
  #include <condition_variable>
  #include <deque>
  #include <thread>
-@@ -389,6 +392,44 @@ static size_t vision_reserve_extra() {
-     return e ? (size_t) std::max(0, atoi(e)) * ((size_t) 1 << 20) : ((size_t) 512 << 20);
+@@ -439,6 +442,44 @@ template <class Rows> static void keep_base_prompt(BaseCache & base, const char
+ static const char * base_from(BaseCache::From f) {
+     return f == BaseCache::From::card ? "the card, a base prompt" : f == BaseCache::From::ram ? "host RAM, a base prompt" : "the disk, a base prompt";
  }
- static int chat_resume_min = 512;
 +// G9_CHAT_SHARE=FILE (default off), G9_CHAT_SHARE_MB (default 16384, the whole file): conversations in one shared memory file
 +// for several servers on this host, a process a card (SharedArchive). A slot stores its conversation once its reply is sent
 +// and nothing waits; a chat that comes to another card is restored there instead of read again.
@@ -854,7 +854,7 @@ index afde93d..2996f4f 100644
  
  // Live per-slot telemetry for GET /slots (llama-server compatible, lock-free and per-Engine so --cards does not collide).
  struct LiveSlot {
-@@ -497,6 +538,7 @@ public:
+@@ -551,6 +592,7 @@ public:
                  }
              } else fprintf(stderr, "g9-server: chat resume off: host KV or a split (the KV rows are not one card's)\n");
          }
@@ -862,7 +862,7 @@ index afde93d..2996f4f 100644
          warmup();
          for (int h : {0, 1}) { pl_ms_[h].assign(n_slots + 1, 0); pl_n_[h].assign(n_slots + 1, 0); }
          if (mtp_d_ > 0) for (auto & S : S_) S.hb.alloc((size_t) HBC * m_->h_width() * 4);
-@@ -653,6 +695,9 @@ private:
+@@ -710,6 +752,9 @@ private:
          bool in_model = false;                    // ph points into the model's h_n rows (until another call)
          double mt_ms[2] = {0, 0}, mt_tok[2] = {0, 0}; int mt_n[2] = {0, 0};   // MTP cycles (alone, beside the reader): running mean time and tokens, cycles timed
          size_t mtp_n = 0;                         // leading tokens of cur whose MTP state (MTP KV, pending h) is current
@@ -872,7 +872,7 @@ index afde93d..2996f4f 100644
          size_t prompt_n = 0;                      // the length of the prompt the slot read last (cur past it: its reply)
          bool done = false;
          int32_t y = -1;                           // the last token emitted, not yet fed
-@@ -769,6 +814,7 @@ private:
+@@ -826,6 +871,7 @@ private:
              live_[s].n_prompt_cache.store(S.scope ? 0 : (int) S.cur.size(), std::memory_order_relaxed);
              live_[s].processing.store(false, std::memory_order_release);
          }
@@ -880,7 +880,7 @@ index afde93d..2996f4f 100644
          S.job.reset();
          S.smp.reset();
          S.used = ++tick_;
-@@ -829,6 +875,8 @@ private:
+@@ -886,6 +932,8 @@ private:
          out.n_prompt = N;
          gone_check(s);   // before anything of the slot changes
          S.kept = 0;
@@ -889,7 +889,7 @@ index afde93d..2996f4f 100644
          S.max_new = j.gen0 + std::min(j.r.max_tokens - j.gen0, room_left(n_ctx_, N));
          if (j.gen0) out.n_prompt = j.n_prompt0;
          else if (j.r.think_room && j.r.think_end >= 0 && j.r.logprobs < 0) {
-@@ -861,7 +909,7 @@ private:
+@@ -918,7 +966,7 @@ private:
              fprintf(stderr, "g9-server: slot %d: reuse: prompt %d, slot holds %zu (last prompt %zu), same for %zu\n", s, N, S.cur.size(), S.prompt_n, L);
              dump("slot", S.cur); dump("new ", T);
          }
@@ -898,7 +898,7 @@ index afde93d..2996f4f 100644
              feed_pairs(s, 1, &m);   // the MTP head catches up with the reply; the h of the last token fed waits in hpend
              G9_CK(hipMemcpyAsync(m.hpend(), S.ph, (size_t) m.h_width() * 4, hipMemcpyDeviceToDevice, st));
              S.mtp_n = S.cur.size();
-@@ -869,7 +917,7 @@ private:
+@@ -926,7 +974,7 @@ private:
          S.bl_ok = false; S.in_model = false; S.pt.clear();
          // chat resume: the request leaves the slot's conversation, whose rows past L are about to be rewritten
          std::unique_lock<std::mutex> al(arch_mu_, std::defer_lock);   // the reader and the decoding side share the archive
@@ -907,7 +907,7 @@ index afde93d..2996f4f 100644
          // G9_ARCH_TAIL=0 (default 1 = skip): a prompt that keeps all of the slot's last prompt and leaves it only in the
          // reply the slot wrote (an agent's next turn whose history re-tokenizes the reply differently) does not archive the
          // conversation: what it would keep past this prompt is that one reply, which the client has just replaced, and the
-@@ -877,7 +925,9 @@ private:
+@@ -934,7 +982,9 @@ private:
          // on this slot still archives this one, as before.
          static const bool arch_tail = !getenv("G9_ARCH_TAIL") || atoi(getenv("G9_ARCH_TAIL")) != 0;
          const bool tail_only = arch_tail && S.scope == j.r.scope && S.prompt_n > 0 && L + 1 >= S.prompt_n && L < S.cur.size();
@@ -918,18 +918,19 @@ index afde93d..2996f4f 100644
          g9cache::assign(S, j.r.scope);   // another session's: all of it goes. A request that left before this changed nothing
          // restore a checkpoint when the state went past the shared prefix, covers all of T, is stale after an error, or
          // (MTP) the slot decoded plainly past mtp_n: its MTP KV has no rows for those tokens, so prefill them again
-@@ -888,30 +938,41 @@ private:
+@@ -945,8 +995,27 @@ private:
          std::vector<int32_t> pre;
          if (rewind) pre.assign(T.begin(), T.begin() + std::min<size_t>(mtp_stale ? std::min(L, S.mtp_n) : L, N - 1));
          // chat resume: a kept conversation that covers more of T than this slot can give
 -        bool resumed = false;
--        if (arch_ && !S.scope && j.r.imgs.empty()) {
+-        if ((arch_ || base_) && !S.scope && j.r.imgs.empty()) {
 +        bool resumed = false, lost = false;
 +        auto resume = [&](size_t ak) {   // rows [0, ak) and the state after them have just been copied in
 +            m.set_n_past((int) ak);
 +            m.restore_checkpoint_prefix(T.data(), (int) ak);
 +            m.seq_restored((int) ak);   // text rows: position offset 0, also in the pool positions of a slot that read an image
 +            S.ck->clear();   // the slot's checkpoints were taken over the rows just replaced
++            S.grid.clear();
 +            m.prepare_checkpoint();
 +            S.ck->save(std::vector<int32_t>(T.begin(), T.begin() + ak), st);
 +            S.cur.assign(T.begin(), T.begin() + ak);
@@ -939,22 +940,25 @@ index afde93d..2996f4f 100644
 +        };
 +        if (shared_ && !S.scope && j.r.imgs.empty()) {   // first: only when it beats the slot and the archive
 +            ConvArchive::Ref ar;
-+            const size_t have = std::max(rewind ? S.ck->longest(pre) : L, arch_ ? arch_->find(T, (size_t) N - 1, ar) : 0);
++            const size_t have = std::max<size_t>({rewind ? S.ck->longest(pre) : L, arch_ ? arch_->find(T, (size_t) N - 1, ar) : 0, base_ ? base_->find(T, (size_t) N - 1) : 0});
 +            const size_t ak = share_restore(s, S, T, have, m, lost);
 +            if (ak) resume(ak);
 +        }
-+        if (arch_ && !resumed && !lost && !S.scope && j.r.imgs.empty()) {
++        if ((arch_ || base_) && !resumed && !lost && !S.scope && j.r.imgs.empty()) {
              ConvArchive::Ref ref;
-             const size_t ak = arch_->find(T, (size_t) N - 1, ref);
+             size_t ak = arch_ ? arch_->find(T, (size_t) N - 1, ref) : 0;
              std::vector<StateRegion> rows;
-             if (ak > (rewind ? S.ck->longest(pre) : L) && !(rows = m.seq_regions((int) ak)).empty()) {
-                 const auto ta = clk::now();
+@@ -956,24 +1025,16 @@ private:
+             if (nb > have && nb > ak && !(rows = m.seq_regions((int) nb)).empty()) bf = base_->load(T, nb, rows, m.state_regions(), st);
+             if (bf != BaseCache::From::none) ak = nb;
+             if (bf != BaseCache::From::none || (ak > have && !(rows = m.seq_regions((int) ak)).empty())) {
 +                S.org = {};   // the rows are the archive's from here on
-                 arch_->load(ref, rows, m.state_regions(), st);
+                 if (bf == BaseCache::From::none) arch_->load(ref, rows, m.state_regions(), st);
 -                m.set_n_past((int) ak);
 -                m.restore_checkpoint_prefix(T.data(), (int) ak);
 -                m.seq_restored((int) ak);   // text rows: position offset 0, also in the pool positions of a slot that read an image
 -                S.ck->clear();   // the slot's checkpoints were taken over the rows just replaced
+-                S.grid.clear();
 -                m.prepare_checkpoint();
 -                S.ck->save(std::vector<int32_t>(T.begin(), T.begin() + ak), st);
 -                S.cur.assign(T.begin(), T.begin() + ak);
@@ -962,8 +966,8 @@ index afde93d..2996f4f 100644
 -                L = ak;
 -                resumed = true;
 +                resume(ak);
-                 fprintf(stderr, "g9-server: slot %d: chat resume: %zu tokens restored from host RAM in %.1f ms\n",
-                         s, ak, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+                 fprintf(stderr, "g9-server: slot %d: chat resume: %zu tokens restored from %s in %.1f ms\n",
+                         s, ak, bf == BaseCache::From::none ? "host RAM" : base_from(bf), std::chrono::duration<double, std::milli>(clk::now() - ta).count());
              }
          }
          if (al.owns_lock()) al.unlock();
@@ -973,7 +977,7 @@ index afde93d..2996f4f 100644
              const size_t rr = S.ck->restore_longest(pre, st);
              if (rr == 0) m.reset();
              m.set_n_past((int) rr);
-@@ -924,6 +985,7 @@ private:
+@@ -986,6 +1047,7 @@ private:
          }
          out.n_reused = j.gen0 ? j.n_reused0 : (int) L;
          if (S.scope || ckpt_drop_past()) S.ck->drop_after(L);   // after archive() took what chat resume keeps of them
@@ -981,7 +985,7 @@ index afde93d..2996f4f 100644
          S.dirty = true;   // until the prompt is read
          auto & ls = live_[s];
          ls.id_task.store(g_live_seq_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-@@ -1010,6 +1072,7 @@ private:
+@@ -1082,6 +1144,7 @@ private:
          if (S.sfx.indexed) S.sfx.reset();
          if (S.alt_sfx.indexed) S.alt_sfx.reset();
          S.prompt_n = T.size();
@@ -989,7 +993,7 @@ index afde93d..2996f4f 100644
          S.mtp_n = mtp_d_ > 0 ? T.size() : 0;
          S.dirty = false;
          const float * row = m.logits_n(nl - 1);
-@@ -1089,6 +1152,142 @@ private:
+@@ -1165,6 +1228,142 @@ private:
                  std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_->entries(), arch_->bytes_used() / 1048576.0);
      }
  
@@ -1132,7 +1136,7 @@ index afde93d..2996f4f 100644
      // the long lookup of slot S's tokens then y (nh of them), in those tokens or in the request's numbered lines without
      // their numbers (Job::alt, lookup_strip): Qwen4's follows its copies (LookupTrail), a dense model's takes the longest match
      int lk_find(Slot & S, int nh, int32_t * out, int nmax, int & c, SuffixIndex::Match * meta = nullptr) const {
-@@ -2253,6 +2452,7 @@ private:
+@@ -2332,6 +2531,7 @@ private:
  
      void loop() {
          for (;;) {
@@ -1140,32 +1144,32 @@ index afde93d..2996f4f 100644
              {
                  std::unique_lock<std::mutex> lk(qm_);
                  auto busy = [&] { for (auto & S : S_) if (S.job) return true; return false; };
-@@ -2310,6 +2510,7 @@ private:
-     std::unique_ptr<Qwen35> m_;
+@@ -2399,6 +2599,7 @@ private:
      std::vector<Slot> S_;
      std::unique_ptr<ConvArchive> arch_;   // chat resume (G9_CHAT_RESUME_MB), else none
+     std::unique_ptr<BaseCache> base_;     // --base-cache, else none
 +    std::unique_ptr<SharedArchive> shared_;   // chat share (G9_CHAT_SHARE), else none
      int mtp_d_, n_ctx_, bmax_;
      uint64_t tick_ = 0;
      // ---- scheduler
-@@ -3563,6 +3764,8 @@ static int run(int argc, char ** argv) {
-     if (const char * e = getenv("G9_EDIT_CHECKPOINT")) edit_checkpoint = atoi(e) != 0;   // --edit-checkpoint also turns it on
-     if (const char * e = getenv("G9_SYS_CHECKPOINT")) sys_checkpoint = atoi(e) != 0;     // --sys-checkpoint also turns it on
-     if (const char * e = getenv("G9_CHAT_RESUME_MB")) chat_resume_mb = (size_t) std::max(0, atoi(e));   // --chat-resume MB
+@@ -3757,6 +3958,8 @@ static int run(int argc, char ** argv) {
+     env_n("G9_BASE_CACHE_MB", base_mb); env_n("G9_BASE_CARD_MB", base_card_mb); env_n("G9_BASE_DISK_MB", base_disk_mb);
+     env_n("G9_BASE_CARD_IDLE", base_card_idle); env_n("G9_BASE_RAM_IDLE", base_ram_idle); env_n("G9_BASE_MIN", base_min);
+     if (const char * e = getenv("G9_BASE_DIR")) base_dir = e;
 +    if (const char * e = getenv("G9_CHAT_SHARE")) chat_share = e;
 +    if (const char * e = getenv("G9_CHAT_SHARE_MB")) chat_share_mb = (size_t) std::max(0, atoi(e));
      if (const char * e = getenv("G9_CHAT_RESUME_MIN")) chat_resume_min = std::max(1, atoi(e));
      if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-') return g9rag::rag_main(argc, argv);   // no chat model: --embed / --rerank only
      if (argc < 2) {
-@@ -3723,6 +3926,7 @@ static int run(int argc, char ** argv) {
-             kv_type = 0;
-             if (chat_resume_mb > 0) { fprintf(stderr, "g9-server: %s: --chat-resume is not used\n", nm); chat_resume_mb = 0; }
+@@ -3921,6 +4124,7 @@ static int run(int argc, char ** argv) {
          }
+         if (base_mb > 0 && arch != Arch::GLIMMER && arch != Arch::QWEN35) { fprintf(stderr, "g9-server: --base-cache: Qwen models and Muse Glimmer only, not used\n"); base_mb = 0; }
+         if (base_mb > 0) { sys_checkpoint = true; base_key = base_prompt_key(argv[1], dflash_path, mtp_file, kv_type); }
 +        if (!chat_share.empty() && (arch != Arch::QWEN35 || cascade)) { fprintf(stderr, "g9-server: chat share off: Qwen models only\n"); chat_share.clear(); }
          if (arch == Arch::QWEN35) kv_type = qwen_kv_type(kv_type);
          if (!adapter_specs.empty()) {
              if (arch != Arch::QWEN35) throw std::runtime_error("lora: Qwen models only");
-@@ -3742,7 +3946,7 @@ static int run(int argc, char ** argv) {
+@@ -3947,7 +4151,7 @@ static int run(int argc, char ** argv) {
              const char * ad = getenv("G9_ADAPTER");
              const bool many = cards_arg.find(',') != std::string::npos;
              std::string not_for = !mmproj.empty() ? "--mmproj" : ad && *ad && strcmp(ad, "off") ? "--adapter" : many ? "--cards of two or more" : !dflash_path.empty() ? "--dflash" :

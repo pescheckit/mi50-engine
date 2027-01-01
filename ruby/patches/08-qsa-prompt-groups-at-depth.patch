@@ -19,10 +19,10 @@ the bits top-K), and with this one in the long agent bench (seeds and greedy, de
 
 
 diff --git a/src/models/qwen4-35b-a3b/qwen4_qsa.inc b/src/models/qwen4-35b-a3b/qwen4_qsa.inc
-index f7e01ff..6e33548 100644
+index defcb10..2a26bb2 100644
 --- a/src/models/qwen4-35b-a3b/qwen4_qsa.inc
 +++ b/src/models/qwen4-35b-a3b/qwen4_qsa.inc
-@@ -1412,7 +1412,11 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
+@@ -1416,7 +1416,11 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase, bool r8) {
          const int ng = std::min(QG, a0 + na - g0), t0 = pbase + s0 + g0, nbm = gpos_dev_ ? gpos_nbm_ : ((t0 + ng) / P);
          static const bool sg = !getenv("G9_QSA_SC") || atoi(getenv("G9_QSA_SC")) != 0;   // 0: k_qsa_score for prompts too
          static const bool sgc = getenv("G9_QSA_SC_C") && !strcmp(getenv("G9_QSA_SC_C"), "1");   // 0: legacy k_qsa_score for decode

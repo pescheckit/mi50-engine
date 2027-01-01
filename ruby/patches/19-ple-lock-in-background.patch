@@ -8,13 +8,13 @@ so the locked pages are one 11.5 GB of shared page cache for all of them.
 
 
 diff --git a/src/models/qwen3.8-27b/qwen35.hip b/src/models/qwen3.8-27b/qwen35.hip
-index 6843324..3aa4d49 100644
+index 57bba5c..99aebb8 100644
 --- a/src/models/qwen3.8-27b/qwen35.hip
 +++ b/src/models/qwen3.8-27b/qwen35.hip
-@@ -3429,12 +3429,21 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
-             else ple_io_.reset();
+@@ -3435,12 +3435,21 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
+             const std::string note = table_ram_note(pemb_t_->nbytes, ram_free());
+             if (!note.empty()) fprintf(stderr, "qwen4: WARNING: %s\n", note.c_str());
          }
-         if (pemb_t_ && !ple_io_) fprintf(stderr, "qwen4: n-gram table %s, %.2f GB (host mmap)\n", pf_ ? pf_->path().c_str() : f.path().c_str(), pemb_t_->nbytes / 1e9);
 -        if (pemb_t_ && !ple_io_ && getenv("G9_PLE_LOCK") && atoi(getenv("G9_PLE_LOCK")) != 0) {   // keep it in RAM: no prompt waits for the disk again
 -            const auto t0 = std::chrono::steady_clock::now();
 +        // G9_PLE_LOCK=2: the same lock from a host thread, so the load does not wait for it (7.9 s for 11.5 GB already in the

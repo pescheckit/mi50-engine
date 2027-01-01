@@ -61,10 +61,10 @@ index 40c5f6c..7ba46a7 100644
      G9_CK(hipGetDevice(&dev));
      if (dev < 0 || dev >= WAIT_DEVS || armed[dev]) return;
 diff --git a/src/models/qwen3.8-27b/qwen35.hip b/src/models/qwen3.8-27b/qwen35.hip
-index 24496ff..b35c2a9 100644
+index de34a97..5ec5d97 100644
 --- a/src/models/qwen3.8-27b/qwen35.hip
 +++ b/src/models/qwen3.8-27b/qwen35.hip
-@@ -44,6 +44,7 @@
+@@ -46,6 +46,7 @@
  #include <vector>
  
  namespace g9 {
@@ -72,7 +72,7 @@ index 24496ff..b35c2a9 100644
  static void kvh_report();   // qwen4_qsa.inc
  
  static bool q4_opt(const char * name) {
-@@ -3285,6 +3286,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
+@@ -3287,6 +3288,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
          } else G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
      }
      wait_arm();   // a deadline for the kernels whose blocks wait for each other (wait_limit.h)

@@ -1,8 +1,8 @@
 diff --git a/src/kernels/mv_tail4.hip b/src/kernels/mv_tail4.hip
-index 59db91e..82dabd0 100644
+index 0e329f2..949f5bf 100644
 --- a/src/kernels/mv_tail4.hip
 +++ b/src/kernels/mv_tail4.hip
-@@ -131,6 +131,105 @@ static R23Tail4Reader pick(const V4Layout & L) {
+@@ -136,6 +136,105 @@ static R23Tail4Reader pick(const V4Layout & L) {
      }
  }
  
@@ -108,7 +108,7 @@ index 59db91e..82dabd0 100644
  } // namespace tail4
  
  bool r23_tail4_plan(const DevMat * const weights[3], const int nc[3], int E, int F, int ne, R23Tail4Reader readers[3]) {
-@@ -149,4 +248,18 @@ bool r23_tail4_plan(const DevMat * const weights[3], const int nc[3], int E, int
+@@ -154,4 +253,18 @@ bool r23_tail4_plan(const DevMat * const weights[3], const int nc[3], int E, int
      return true;
  }
  
@@ -140,10 +140,10 @@ index a8d7748..37bb146 100644
  
  } // namespace g9
 diff --git a/src/models/qwen3.8-27b/qwen35.h b/src/models/qwen3.8-27b/qwen35.h
-index 70044e8..478d926 100644
+index 75f19b3..071782b 100644
 --- a/src/models/qwen3.8-27b/qwen35.h
 +++ b/src/models/qwen3.8-27b/qwen35.h
-@@ -350,6 +350,7 @@ private:
+@@ -423,6 +423,7 @@ private:
      int mrows_max_ = 0, mnb_ = 0;
      bool moe_check_ = false;               // G9_MOE_CHECK=1 (debug): grouped expert matvecs vs one mv_q8 an expert, first decode step
      std::set<int> moe_checked_;            // the layers G9_MOE_CHECK has checked
@@ -152,10 +152,10 @@ index 70044e8..478d926 100644
          std::vector<DevBuf> kv_k, kv_v, ssm, conv;
          DevBuf hpend, cl, alt_cl;          // alt_cl: layer split, the far card's commit table
 diff --git a/src/models/qwen3.8-27b/qwen35.hip b/src/models/qwen3.8-27b/qwen35.hip
-index 6b99f9c..a4a3441 100644
+index 99aebb8..de34a97 100644
 --- a/src/models/qwen3.8-27b/qwen35.hip
 +++ b/src/models/qwen3.8-27b/qwen35.hip
-@@ -4086,8 +4086,32 @@ void Qwen35::layer_moe(int il, int nt) {
+@@ -4667,8 +4667,32 @@ void Qwen35::layer_moe(int il, int nt) {
                  else mv_mmq_items(*Wm[j], mi.it[j], mi.imax[j], y, ys, out, os, st_);
              };
              run(0, myq_.p, E / QK8, gp, GS);

@@ -1,8 +1,8 @@
 diff --git a/docs/env.md b/docs/env.md
-index 7336ebe..ecf4213 100644
+index 251ec89..3f6ad29 100644
 --- a/docs/env.md
 +++ b/docs/env.md
-@@ -302,6 +302,9 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
+@@ -333,6 +333,9 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
  | `G9_CHAT_TEMPLATE` | unset | Override the model's embedded Jinja chat template (same as `--chat-template` / Docker `CHAT_TEMPLATE`). Accepts a file path, inline Jinja, or a llama.cpp built-in template name. | Overriding the GGUF chat template without rewriting the model file. | opt-in |
  | `G9_CHAT_TEMPLATE_FILE` | unset | Path to an external Jinja chat template file (same as `--chat-template-file` / Docker `CHAT_TEMPLATE_FILE`). Takes precedence over `G9_CHAT_TEMPLATE`; fails fast at startup if unreadable. | External `.jinja` templates such as Qwen4 Sharp. | opt-in |
  | `G9_CHAT_TEMPLATE_KWARGS` | unset | Default JSON object merged into `chat_template_kwargs` on every request (same as `--chat-template-kwargs` / Docker `CHAT_TEMPLATE_KWARGS`), e.g. `{"terse":false}`. Per-request `chat_template_kwargs` override individual keys. | Configuring template switches like `terse`, `preserve_thinking`, or `escape_special_tokens`. | opt-in |
@@ -13,7 +13,7 @@ index 7336ebe..ecf4213 100644
  | `G9_VISION_RESIDENT` | automatic | Muse Glimmer with the encoder on the GPU: `1` keeps the whole image encoder in VRAM, `0` copies it layer by layer for each image. By itself it stays in VRAM when there is room. | Little free VRAM. | opt-in |
  | `G9_VISION_SPARE_MB` | 1024 | With it: VRAM, in MiB, that has to stay free for the encoder to stay loaded. | Tuning. | debug |
 diff --git a/src/text/vision.cpp b/src/text/vision.cpp
-index 760ef11..8582378 100644
+index 731d45d..3ad8bc8 100644
 --- a/src/text/vision.cpp
 +++ b/src/text/vision.cpp
 @@ -28,6 +28,30 @@ Vision::Vision(const std::string & mmproj, llama_model * model, int n_threads) {

@@ -75,10 +75,10 @@ jobs:
           sed -i -e '/^FROM mixa3607/a RUN grep -rl arkprojects /etc/apt/sources.list.d | xargs -r rm -f' ruby/src/Dockerfile
           # the G9_* switches of ruby/Dockerfile (the fast Qwen4 kernels), so `docker run` gets them without -e
           awk '/^ENV /{e=1} e{print} e&&!/\\$/{e=0}' ruby/Dockerfile >> ruby/src/Dockerfile
-          docker build --build-arg RUBY_PORTABLE=ON --build-arg RUBY_VERSION=2.2.4 --build-arg RUBY_COMMIT=${RUBY_REF::7} \
+          docker build --build-arg RUBY_PORTABLE=ON --build-arg RUBY_VERSION=2.2.5 --build-arg RUBY_COMMIT=${RUBY_REF::7} \
             --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
             --label org.opencontainers.image.revision=${{ github.sha }} \
-            -t $IMG:src-${{ steps.key.outputs.key }} -t $IMG:2.2.4-${GITHUB_SHA::7} -t $IMG:latest ruby/src
+            -t $IMG:src-${{ steps.key.outputs.key }} -t $IMG:2.2.5-${GITHUB_SHA::7} -t $IMG:latest ruby/src
           docker run --rm --entrypoint sh $IMG:latest -c 'ls -la /usr/local/bin/g9-server /usr/local/bin/g9-gen; env | grep -q ^G9_R11_PACK=1'
           if [ "$PUSH" = true ]; then for i in 1 2 3; do docker push -a $IMG && break; [ $i = 3 ] && exit 1; sleep 30; done; fi
 

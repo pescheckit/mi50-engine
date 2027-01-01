@@ -9,10 +9,10 @@ budget (G9_CHAT_RESUME_MB) and the pinned-pool limit (G9_CKPT_POOL) are kept. G9
 as before. This pins that RAM from the start rather than at the first switch (8 cards: ~28 GB of the 251 GB).
 Restores were already at full PCIe 4 speed (64K tokens in 63 ms). No change to what is kept or read: the same hashes.
 diff --git a/src/core/ckpt.cpp b/src/core/ckpt.cpp
-index 21a579c..246d0a2 100644
+index 8275f6d..8030ad2 100644
 --- a/src/core/ckpt.cpp
 +++ b/src/core/ckpt.cpp
-@@ -232,6 +232,25 @@ void ConvArchive::give(Chunks & c) {
+@@ -283,6 +283,25 @@ void ConvArchive::give(Chunks & c) {
      c.bytes = 0;
  }
  
@@ -39,10 +39,10 @@ index 21a579c..246d0a2 100644
      const size_t need = (bytes + chunk_ - 1) / chunk_;
      if ((out.c.size() + need) * chunk_ > budget_) return false;
 diff --git a/src/core/ckpt.h b/src/core/ckpt.h
-index 8c8f328..412b7bc 100644
+index 338e40a..e6875ee 100644
 --- a/src/core/ckpt.h
 +++ b/src/core/ckpt.h
-@@ -124,6 +124,8 @@ public:
+@@ -142,6 +142,8 @@ public:
      void load(const Ref & ref, const std::vector<StateRegion> & rows, const std::vector<StateRegion> & state, hipStream_t s);
      size_t bytes_used() const { return used_; }
      size_t entries() const { return items_.size(); }
@@ -52,10 +52,10 @@ index 8c8f328..412b7bc 100644
  private:
      struct Chunks { std::vector<uint8_t *> c; size_t bytes = 0; };
 diff --git a/tools/g9-server.cpp b/tools/g9-server.cpp
-index 3f07008..61a5ebc 100644
+index 727b6a8..1009eae 100644
 --- a/tools/g9-server.cpp
 +++ b/tools/g9-server.cpp
-@@ -506,6 +506,19 @@ public:
+@@ -536,6 +536,19 @@ public:
                  arch_ = std::make_unique<ConvArchive>(chat_resume_mb << 20, S_[0].ck->bytes_per_checkpoint());
                  fprintf(stderr, "g9-server: chat resume: up to %zu MB of host RAM for conversations slots let go (%.0f MB state a checkpoint)\n",
                          chat_resume_mb, S_[0].ck->bytes_per_checkpoint() / 1048576.0);

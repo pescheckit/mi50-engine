@@ -95,7 +95,7 @@ docker pull ghcr.io/pescheckit/mi50-mistral:latest    # mi50-lab's two-card engi
 docker pull ghcr.io/pescheckit/mi50-comfyui:latest    # ComfyUI with GPU-Tuning and our patches, for images and video
 ```
 
-Besides `latest`, every build is tagged with the upstream version and our commit (`mi50-ruby:2.2.4-<commit>`,
+Besides `latest`, every build is tagged with the upstream version and our commit (`mi50-ruby:2.2.5-<commit>`,
 `mi50-comfyui:v0.49.0-19933c7`): pin one of those to run a known build. The images carry every patch in this repository,
 so nothing needs to be built locally; [comfyui/README.md](comfyui/README.md) shows how to run ComfyUI.
 
