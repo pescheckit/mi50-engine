@@ -11,7 +11,12 @@ and V through SGPRs:
   adds to an inline 0, and P's second half is converted in place through SDWA: 17.65 -> 17.38 ms a call (4096 x 4143, 32
   heads, 190 W). Chains of 8 dot2 on the V side: 17.34. The scale has to be positive, as it always is here.
 - k, v and q are repacked first (0.3 ms of 18), so the loads are contiguous.
-- 122 VGPRs, two waves a SIMD. One tile is one asm block, printed by gen() below; left to the compiler, the softmax took
+- PREFETCH (2027-01-01): half the issue slots were empty, waiting for K and V from HBM. Halfway the V pass a wave now touches
+  the next tile's K and V, one dword per 64 bytes, so they are in L2 when the tile starts: 16.72 -> 15.10 ms a call together
+  with the next point. Two tiles ahead gives less. Behind the last tile it reads the buffer that follows in tmp.
+- the sums are only scaled by exp(old max - new max) when one of the 64 rows has a factor other than 1.
+- gfx906_attn_sg_packed: for nodes/fused_block.py, with q and k packed already and the output in patch 13's x layout.
+- 125 VGPRs, two waves a SIMD. One tile is one asm block, printed by gen() below; left to the compiler, the softmax took
   148 VGPRs, one wave a SIMD and twice the time of the stock kernel.
 Bitwise equal: the same dot2 order, the same 64-key tiles, the same summation tree (pairs, 8 keys, then 16, 32, 64), and
 scale and max fused for keys 0, 1, 2, 4 and 6 of every 8 only, as hipcc compiled the stock kernel. So check again
@@ -35,7 +40,7 @@ def qpass(last,first=False):             # first: a score's first dot2 adds to 0
             elif not last: o+=["s_add_u32 s22, s22, 4096","s_addc_u32 s23, s23, 0"]+qload(0,0)
         for k in R(8):
             for h in R(2):
-                for d in R(4): a=16*h+8*(b&1)+k; o.append(f"v_dot2_f32_f16 v{a}, s{36+32*slot+8*d+k}, v{96+8*buf+4*h+d}, "+("0" if first and b<2 and d==0 else f"v{a}"))
+                for d in R(4): a=16*h+8*(b&1)+k; o.append(f"v_dot2_f32_f16 v{a}, s{36+32*slot+4*k+d}, v{96+8*buf+4*h+d}, "+("0" if first and b<2 and d==0 else f"v{a}"))
     return o
 def qk():                                # K slot 0 and Q chunk 0 are there already: gen() or the tile before fetched them
     adv=["s_add_u32 s20, s20, 512","s_addc_u32 s21, s21, 0"]
@@ -87,8 +92,10 @@ def soft():
     for h in R(2):
         for w in R(4): e(f"ds_read_b32 v{96+4*h+w}, v114 offset:{18432+512*w+256*h}")
     o.extend(pload(0,0))
-    for h in R(2):
+    for h in R(2):                       # times 1 changes nothing: left out when none of the 64 rows found a larger score
+        e(f"v_cmp_neq_f32 vcc, 1.0, v{106+h}"); e(f"s_cbranch_vccz {4+h}f")
         for i in R(32): e(f"v_mul_f32 v{32+32*h+i}, v{32+32*h+i}, v{106+h}")
+        e(f"{4+h}:")
     e("s_waitcnt lgkmcnt(0)")
     for h in R(2):
         x=96+4*h; e(f"v_add_f32 v{x}, v{x}, v{x+1}"); e(f"v_add_f32 v{x+2}, v{x+2}, v{x+3}"); e(f"v_add_f32 v{x}, v{x}, v{x+2}"); e(f"v_fma_f32 v{119+h}, v{119+h}, v{106+h}, v{x}")
@@ -98,6 +105,7 @@ def pv():                                # the P buffers live where the scores w
     o=[]
     for p in R(32):                      # a slot: 8 key pairs x 4 dims, so the 8 dot2 on one sum run back to back
         slot=p&1; j=p//8; buf=j&1
+        if p==16: o+=["global_load_dword v122, v121, s[20:21] offset:-3584","global_load_dword v122, v121, s[30:31]"]   # PREFETCH, see above
         if p: o.append("s_waitcnt lgkmcnt(0)")
         if p%8==0 and j<3: o+=pload(buf^1,j+1)
         if p==28: o+=qload(0,0)
@@ -117,7 +125,7 @@ def gen():
 
 
 CU = r'''// ---- SGPR kernel (mi50-engine patch 16) ----
-// k -> [B*H][64-key tile][4 waves][16 chunks][2 x 8 keys][4 pairs of dims][8 keys] dwords; v -> [B*H][tile][4 waves][4 chunks]
+// k -> [B*H][64-key tile][4 waves][16 chunks][16 keys][4 pairs of dims] dwords; v -> [B*H][tile][4 waves][4 chunks]
 // [8 x 4 dims][8 key pairs][4 dims] dwords
 __global__ void __launch_bounds__(256) sg_pack_kv(const u4* __restrict__ k, const u4* __restrict__ v, u4* __restrict__ pk, u4* __restrict__ pv, int SK, int H, int NT_) {
     __shared__ __align__(16) uint32_t Lk[64][64]; __shared__ __align__(16) uint32_t Lv[64][64];
@@ -132,7 +140,7 @@ __global__ void __launch_bounds__(256) sg_pack_kv(const u4* __restrict__ k, cons
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int o = t + 256 * i, w = o >> 8;
-        { const int d = ((o >> 4) & 15) * 4 + ((o >> 1) & 3), k0 = ((o >> 3) & 1) * 8 + (o & 1) * 4 + w * 16; pk[base + o] = make_uint4(Lk[k0][d], Lk[k0 + 1][d], Lk[k0 + 2][d], Lk[k0 + 3][d]); }
+        pk[base + o] = *(const u4*)&Lk[w * 16 + (o & 15)][((o >> 4) & 15) * 4];
         { const int p = ((o >> 6) & 3) * 8 + (o & 7), dd = (((o >> 3) & 7) * 4 + w * 32) / 2; const uint32_t a0 = Lv[2 * p][dd], a1 = Lv[2 * p][dd + 1], b0 = Lv[2 * p + 1][dd], b1 = Lv[2 * p + 1][dd + 1];
           pv[base + o] = make_uint4(pk_lo(a0, b0), pk_hi(a0, b0), pk_lo(a1, b1), pk_hi(a1, b1)); }
     }
@@ -147,14 +155,14 @@ __global__ void __launch_bounds__(256) sg_pack_q(const u4* __restrict__ q, u4* _
     }
 }
 #define RFL(x) __builtin_amdgcn_readfirstlane((int)(x))
-__global__ void __launch_bounds__(256) sg_attn(const uint32_t* pq, const uint32_t* pk, const uint32_t* pv, __half* __restrict__ out, int SQ, int SK, int H, float sm_scale, int NT_, int G) {
+__global__ void __launch_bounds__(256) sg_attn(const uint32_t* pq, const uint32_t* pk, const uint32_t* pv, __half* __restrict__ out, int SQ, int SK, int H, float sm_scale, int NT_, int G, int KSo) {   // KSo: the output goes out as patch 13 packs x, K = H * 128
     __shared__ __align__(16) char LX[20480];
     const int w = RFL(threadIdx.x >> 6), lane = threadIdx.x & 63, bh = blockIdx.y, g = blockIdx.x, b = bh / H, h = bh - b * H;
     register float a0 asm("v32") = 0.f; register float a1 asm("v33") = 0.f; register float a2 asm("v34") = 0.f; register float a3 asm("v35") = 0.f; register float a4 asm("v36") = 0.f; register float a5 asm("v37") = 0.f; register float a6 asm("v38") = 0.f; register float a7 asm("v39") = 0.f; register float a8 asm("v40") = 0.f; register float a9 asm("v41") = 0.f; register float a10 asm("v42") = 0.f; register float a11 asm("v43") = 0.f; register float a12 asm("v44") = 0.f; register float a13 asm("v45") = 0.f; register float a14 asm("v46") = 0.f; register float a15 asm("v47") = 0.f; register float a16 asm("v48") = 0.f; register float a17 asm("v49") = 0.f; register float a18 asm("v50") = 0.f; register float a19 asm("v51") = 0.f; register float a20 asm("v52") = 0.f; register float a21 asm("v53") = 0.f; register float a22 asm("v54") = 0.f; register float a23 asm("v55") = 0.f; register float a24 asm("v56") = 0.f; register float a25 asm("v57") = 0.f; register float a26 asm("v58") = 0.f; register float a27 asm("v59") = 0.f; register float a28 asm("v60") = 0.f; register float a29 asm("v61") = 0.f; register float a30 asm("v62") = 0.f; register float a31 asm("v63") = 0.f; register float a32 asm("v64") = 0.f; register float a33 asm("v65") = 0.f; register float a34 asm("v66") = 0.f; register float a35 asm("v67") = 0.f; register float a36 asm("v68") = 0.f; register float a37 asm("v69") = 0.f; register float a38 asm("v70") = 0.f; register float a39 asm("v71") = 0.f; register float a40 asm("v72") = 0.f; register float a41 asm("v73") = 0.f; register float a42 asm("v74") = 0.f; register float a43 asm("v75") = 0.f; register float a44 asm("v76") = 0.f; register float a45 asm("v77") = 0.f; register float a46 asm("v78") = 0.f; register float a47 asm("v79") = 0.f; register float a48 asm("v80") = 0.f; register float a49 asm("v81") = 0.f; register float a50 asm("v82") = 0.f; register float a51 asm("v83") = 0.f; register float a52 asm("v84") = 0.f; register float a53 asm("v85") = 0.f; register float a54 asm("v86") = 0.f; register float a55 asm("v87") = 0.f; register float a56 asm("v88") = 0.f; register float a57 asm("v89") = 0.f; register float a58 asm("v90") = 0.f; register float a59 asm("v91") = 0.f; register float a60 asm("v92") = 0.f; register float a61 asm("v93") = 0.f; register float a62 asm("v94") = 0.f; register float a63 asm("v95") = 0.f;
     register float m0_ asm("v117") = NEG_BIG; register float m1_ asm("v118") = NEG_BIG; register float l0 asm("v119") = 0.f; register float l1 asm("v120") = 0.f;
     const int lb = (int)(uintptr_t)LX;
     register int r112 asm("v112") = lane * 16; register int r113 asm("v113") = lb + lane * 16; register int r114 asm("v114") = lb + lane * 4;
-    register int r115 asm("v115") = lb + lane * 16 + w * 4096; register int r116 asm("v116") = lb + lane * 4 + w * 512;
+    register int r121 asm("v121") = lane * 64 + 16384; register int r115 asm("v115") = lb + lane * 16 + w * 4096; register int r116 asm("v116") = lb + lane * 4 + w * 512;
     register float s25_ asm("s25") = sm_scale; register float s26_ asm("s26") = LOG2E; register float s27_ asm("s27") = NEG_BIG;
     const uint64_t qa = (uint64_t)(pq + ((int64_t)bh * G + g) * 8192);
     uint64_t ka = (uint64_t)(pk + ((int64_t)bh * NT_) * 4096 + w * 1024), va = (uint64_t)(pv + ((int64_t)bh * NT_) * 4096 + w * 1024);
@@ -163,19 +171,19 @@ __global__ void __launch_bounds__(256) sg_attn(const uint32_t* pq, const uint32_
         register int r20 asm("s20") = RFL(ka); register int r21 asm("s21") = RFL(ka >> 32); register int r22 asm("s22") = RFL(qa); register int r23 asm("s23") = RFL(qa >> 32);
         register int r28 asm("s28") = RFL(live); register int r29 asm("s29") = RFL(NT_); register int r30 asm("s30") = RFL(va); register int r31 asm("s31") = RFL(va >> 32);
         asm volatile(SG_TILE4 : "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3), "+v"(a4), "+v"(a5), "+v"(a6), "+v"(a7), "+v"(a8), "+v"(a9), "+v"(a10), "+v"(a11), "+v"(a12), "+v"(a13), "+v"(a14), "+v"(a15), "+v"(a16), "+v"(a17), "+v"(a18), "+v"(a19), "+v"(a20), "+v"(a21), "+v"(a22), "+v"(a23), "+v"(a24), "+v"(a25), "+v"(a26), "+v"(a27), "+v"(a28), "+v"(a29), "+v"(a30), "+v"(a31), "+v"(a32), "+v"(a33), "+v"(a34), "+v"(a35), "+v"(a36), "+v"(a37), "+v"(a38), "+v"(a39), "+v"(a40), "+v"(a41), "+v"(a42), "+v"(a43), "+v"(a44), "+v"(a45), "+v"(a46), "+v"(a47), "+v"(a48), "+v"(a49), "+v"(a50), "+v"(a51), "+v"(a52), "+v"(a53), "+v"(a54), "+v"(a55), "+v"(a56), "+v"(a57), "+v"(a58), "+v"(a59), "+v"(a60), "+v"(a61), "+v"(a62), "+v"(a63), "+v"(m0_), "+v"(m1_), "+v"(l0), "+v"(l1), "+s"(r20), "+s"(r21), "+s"(r22), "+s"(r23), "+s"(r28), "+s"(r29), "+s"(r30), "+s"(r31)
-            : "v"(r112), "v"(r113), "v"(r114), "v"(r115), "v"(r116), "s"(s25_), "s"(s26_), "s"(s27_)
-            : "s24", "scc", "memory", "v0","v1","v2","v3","v4","v5","v6","v7","v8","v9","v10","v11","v12","v13","v14","v15","v16","v17","v18","v19","v20","v21","v22","v23","v24","v25","v26","v27","v28","v29","v30","v31","v96","v97","v98","v99","v100","v101","v102","v103","v104","v105","v106","v107","v108","v109","v110","v111", "s36","s37","s38","s39","s40","s41","s42","s43","s44","s45","s46","s47","s48","s49","s50","s51","s52","s53","s54","s55","s56","s57","s58","s59","s60","s61","s62","s63","s64","s65","s66","s67","s68","s69","s70","s71","s72","s73","s74","s75","s76","s77","s78","s79","s80","s81","s82","s83","s84","s85","s86","s87","s88","s89","s90","s91","s92","s93","s94","s95","s96","s97","s98","s99");
+            : "v"(r112), "v"(r113), "v"(r114), "v"(r115), "v"(r116), "v"(r121), "s"(s25_), "s"(s26_), "s"(s27_)
+            : "s24", "scc", "vcc", "memory", "v0","v1","v2","v3","v4","v5","v6","v7","v8","v9","v10","v11","v12","v13","v14","v15","v16","v17","v18","v19","v20","v21","v22","v23","v24","v25","v26","v27","v28","v29","v30","v31","v96","v97","v98","v99","v100","v101","v102","v103","v104","v105","v106","v107","v108","v109","v110","v111", "v122", "s36","s37","s38","s39","s40","s41","s42","s43","s44","s45","s46","s47","s48","s49","s50","s51","s52","s53","s54","s55","s56","s57","s58","s59","s60","s61","s62","s63","s64","s65","s66","s67","s68","s69","s70","s71","s72","s73","s74","s75","s76","s77","s78","s79","s80","s81","s82","s83","s84","s85","s86","s87","s88","s89","s90","s91","s92","s93","s94","s95","s96","s97","s98","s99");
     }
-    if (g * 128 + lane + 0 < SQ) { const float l = l0, rcp = l > 0.f ? 1.f / l : 0.f; u4* o = (u4*)(out + ((int64_t)(b * SQ + g * 128 + lane + 0) * H + h) * 128 + w * 32);
+    if (g * 128 + lane + 0 < SQ) { const float l = l0, rcp = l > 0.f ? 1.f / l : 0.f; const int rr = g * 128 + lane + 0, st = KSo ? 32 : 1; u4* o = KSo ? (u4*)out + ((int64_t)(rr >> 5) * KSo + (h * 16 + w * 4) * 4) * 8 + (rr & 31) : (u4*)(out + ((int64_t)(b * SQ + rr) * H + h) * 128 + w * 32);
         o[0] = make_uint4((__half_as_ushort(__float2half(a0 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a1 * rcp)) << 16)), (__half_as_ushort(__float2half(a2 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a3 * rcp)) << 16)), (__half_as_ushort(__float2half(a4 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a5 * rcp)) << 16)), (__half_as_ushort(__float2half(a6 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a7 * rcp)) << 16)));
-        o[1] = make_uint4((__half_as_ushort(__float2half(a8 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a9 * rcp)) << 16)), (__half_as_ushort(__float2half(a10 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a11 * rcp)) << 16)), (__half_as_ushort(__float2half(a12 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a13 * rcp)) << 16)), (__half_as_ushort(__float2half(a14 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a15 * rcp)) << 16)));
-        o[2] = make_uint4((__half_as_ushort(__float2half(a16 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a17 * rcp)) << 16)), (__half_as_ushort(__float2half(a18 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a19 * rcp)) << 16)), (__half_as_ushort(__float2half(a20 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a21 * rcp)) << 16)), (__half_as_ushort(__float2half(a22 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a23 * rcp)) << 16)));
-        o[3] = make_uint4((__half_as_ushort(__float2half(a24 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a25 * rcp)) << 16)), (__half_as_ushort(__float2half(a26 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a27 * rcp)) << 16)), (__half_as_ushort(__float2half(a28 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a29 * rcp)) << 16)), (__half_as_ushort(__float2half(a30 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a31 * rcp)) << 16))); }
-    if (g * 128 + lane + 64 < SQ) { const float l = l1, rcp = l > 0.f ? 1.f / l : 0.f; u4* o = (u4*)(out + ((int64_t)(b * SQ + g * 128 + lane + 64) * H + h) * 128 + w * 32);
+        o[1 * st] = make_uint4((__half_as_ushort(__float2half(a8 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a9 * rcp)) << 16)), (__half_as_ushort(__float2half(a10 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a11 * rcp)) << 16)), (__half_as_ushort(__float2half(a12 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a13 * rcp)) << 16)), (__half_as_ushort(__float2half(a14 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a15 * rcp)) << 16)));
+        o[2 * st] = make_uint4((__half_as_ushort(__float2half(a16 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a17 * rcp)) << 16)), (__half_as_ushort(__float2half(a18 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a19 * rcp)) << 16)), (__half_as_ushort(__float2half(a20 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a21 * rcp)) << 16)), (__half_as_ushort(__float2half(a22 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a23 * rcp)) << 16)));
+        o[3 * st] = make_uint4((__half_as_ushort(__float2half(a24 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a25 * rcp)) << 16)), (__half_as_ushort(__float2half(a26 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a27 * rcp)) << 16)), (__half_as_ushort(__float2half(a28 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a29 * rcp)) << 16)), (__half_as_ushort(__float2half(a30 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a31 * rcp)) << 16))); }
+    if (g * 128 + lane + 64 < SQ) { const float l = l1, rcp = l > 0.f ? 1.f / l : 0.f; const int rr = g * 128 + lane + 64, st = KSo ? 32 : 1; u4* o = KSo ? (u4*)out + ((int64_t)(rr >> 5) * KSo + (h * 16 + w * 4) * 4) * 8 + (rr & 31) : (u4*)(out + ((int64_t)(b * SQ + rr) * H + h) * 128 + w * 32);
         o[0] = make_uint4((__half_as_ushort(__float2half(a32 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a33 * rcp)) << 16)), (__half_as_ushort(__float2half(a34 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a35 * rcp)) << 16)), (__half_as_ushort(__float2half(a36 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a37 * rcp)) << 16)), (__half_as_ushort(__float2half(a38 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a39 * rcp)) << 16)));
-        o[1] = make_uint4((__half_as_ushort(__float2half(a40 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a41 * rcp)) << 16)), (__half_as_ushort(__float2half(a42 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a43 * rcp)) << 16)), (__half_as_ushort(__float2half(a44 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a45 * rcp)) << 16)), (__half_as_ushort(__float2half(a46 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a47 * rcp)) << 16)));
-        o[2] = make_uint4((__half_as_ushort(__float2half(a48 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a49 * rcp)) << 16)), (__half_as_ushort(__float2half(a50 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a51 * rcp)) << 16)), (__half_as_ushort(__float2half(a52 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a53 * rcp)) << 16)), (__half_as_ushort(__float2half(a54 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a55 * rcp)) << 16)));
-        o[3] = make_uint4((__half_as_ushort(__float2half(a56 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a57 * rcp)) << 16)), (__half_as_ushort(__float2half(a58 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a59 * rcp)) << 16)), (__half_as_ushort(__float2half(a60 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a61 * rcp)) << 16)), (__half_as_ushort(__float2half(a62 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a63 * rcp)) << 16))); }
+        o[1 * st] = make_uint4((__half_as_ushort(__float2half(a40 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a41 * rcp)) << 16)), (__half_as_ushort(__float2half(a42 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a43 * rcp)) << 16)), (__half_as_ushort(__float2half(a44 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a45 * rcp)) << 16)), (__half_as_ushort(__float2half(a46 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a47 * rcp)) << 16)));
+        o[2 * st] = make_uint4((__half_as_ushort(__float2half(a48 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a49 * rcp)) << 16)), (__half_as_ushort(__float2half(a50 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a51 * rcp)) << 16)), (__half_as_ushort(__float2half(a52 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a53 * rcp)) << 16)), (__half_as_ushort(__float2half(a54 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a55 * rcp)) << 16)));
+        o[3 * st] = make_uint4((__half_as_ushort(__float2half(a56 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a57 * rcp)) << 16)), (__half_as_ushort(__float2half(a58 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a59 * rcp)) << 16)), (__half_as_ushort(__float2half(a60 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a61 * rcp)) << 16)), (__half_as_ushort(__float2half(a62 * rcp)) | ((uint32_t)__half_as_ushort(__float2half(a63 * rcp)) << 16))); }
 }
 extern "C" int64_t gfx906_attn_sg_bytes(int B, int SQ, int SK, int H) { return (int64_t)B * H * (((SK + 63) / 64) * 2 + ((SQ + 127) / 128) * 2) * 16384 + 3 * 4096; }
 extern "C" int gfx906_attn_sg(const void* q, const void* k, const void* v, void* out, void* tmp, int B, int SQ, int SK, int H, float scale, void* stream) {
@@ -183,7 +191,41 @@ extern "C" int gfx906_attn_sg(const void* q, const void* k, const void* v, void*
     char *pk = (char*)tmp, *pv = pk + (int64_t)B * H * T * 16384 + 4096, *pq = pv + (int64_t)B * H * T * 16384 + 4096;
     sg_pack_kv<<<dim3(B * H, T), 256, 0, st>>>((const u4*)k, (const u4*)v, (u4*)pk, (u4*)pv, SK, H, T);
     sg_pack_q<<<dim3(B * H, G), 256, 0, st>>>((const u4*)q, (u4*)pq, SQ, H, G);
-    sg_attn<<<dim3(G, B * H), 256, 0, st>>>((const uint32_t*)pq, (const uint32_t*)pk, (const uint32_t*)pv, (__half*)out, SQ, SK, H, scale, T, G);
+    sg_attn<<<dim3(G, B * H), 256, 0, st>>>((const uint32_t*)pq, (const uint32_t*)pk, (const uint32_t*)pv, (__half*)out, SQ, SK, H, scale, T, G, 0);
+    hipError_t e = hipGetLastError(); return e == hipSuccess ? 0 : (int)e;
+}
+// For nodes/fused_block.py: q and k were packed by the kernel that normalizes and rotates them; here only the first P
+// keys (the cached prompt) and v are. out in patch 13's x layout.
+__global__ void __launch_bounds__(256) sg_pack_k_prefix(const u4* __restrict__ k, u4* __restrict__ pk, int P, int H, int NT_) {
+    const int t = threadIdx.x, h = blockIdx.x, kt = blockIdx.y;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int o = t + 256 * i, key = kt * 64 + (o >> 8) * 16 + (o & 15);
+        if (key < P) pk[((int64_t)h * NT_ + kt) * 1024 + o] = k[((int64_t)key * H + h) * 16 + ((o >> 4) & 15)];
+    }
+}
+__global__ void __launch_bounds__(256) sg_pack_v2(const u4* __restrict__ vp, const u4* __restrict__ v, u4* __restrict__ pv, int P, int SK, int H, int NT_) {
+    __shared__ __align__(16) uint32_t Lv[64][64];
+    const int t = threadIdx.x, h = blockIdx.x, kt = blockIdx.y;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int id = t + 256 * i, key = imin(kt * 64 + (id >> 4), SK - 1), c = id & 15; const u4* s = key < P ? vp : v;
+        *(u4*)&Lv[id >> 4][c * 4] = s[((int64_t)(key < P ? key : key - P) * H + h) * 16 + c];
+    }
+    __syncthreads();
+    const int64_t base = ((int64_t)h * NT_ + kt) * 1024;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int o = t + 256 * i, w = o >> 8, p = ((o >> 6) & 3) * 8 + (o & 7), dd = (((o >> 3) & 7) * 4 + w * 32) / 2; const uint32_t a0 = Lv[2 * p][dd], a1 = Lv[2 * p][dd + 1], b0 = Lv[2 * p + 1][dd], b1 = Lv[2 * p + 1][dd + 1];
+        pv[base + o] = make_uint4(pk_lo(a0, b0), pk_hi(a0, b0), pk_lo(a1, b1), pk_hi(a1, b1));
+    }
+}
+extern "C" int gfx906_attn_sg_packed(const void* kp, const void* vp, const void* v, void* px, void* tmp, int P, int SQ, int SK, int H, int KSo, float scale, void* stream) {
+    const int T = (SK + 63) / 64, G = (SQ + 127) / 128; hipStream_t st = (hipStream_t)stream;
+    char *pk = (char*)tmp, *pv = pk + (int64_t)H * T * 16384 + 4096, *pq = pv + (int64_t)H * T * 16384 + 4096;
+    if (P) sg_pack_k_prefix<<<dim3(H, (P + 63) / 64), 256, 0, st>>>((const u4*)kp, (u4*)pk, P, H, T);
+    sg_pack_v2<<<dim3(H, T), 256, 0, st>>>((const u4*)vp, (const u4*)v, (u4*)pv, P, SK, H, T);
+    sg_attn<<<dim3(G, H), 256, 0, st>>>((const uint32_t*)pq, (const uint32_t*)pk, (const uint32_t*)pv, (__half*)px, SQ, SK, H, scale, T, G, KSo);
     hipError_t e = hipGetLastError(); return e == hipSuccess ? 0 : (int)e;
 }
 '''

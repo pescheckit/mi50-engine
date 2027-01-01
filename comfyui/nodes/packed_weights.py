@@ -12,7 +12,7 @@ A bf16 model computed in fp16 converts every weight to fp16 and then repacks it,
 
 The last two are off when image_split2 spreads a picture over cards (IMAGE_SPLIT_DEVICE): it copies the weights itself and
 runs a block from several threads. PACK_CONVERT=0, PACKED_WEIGHTS=0, FUSED_QKV=0 disable. For A/B tests a file
-/tmp/packed_weights.off, read at the start of every sampling run, names what to leave out (convert keep qkv; empty: all).
+/tmp/packed_weights.off, read at the start of every sampling run, names what to leave out (convert keep qkv block; empty: all). "block" is nodes/fused_block.py, which needs the packed weights.
 """
 import ctypes
 import logging
@@ -24,7 +24,7 @@ import torch
 
 NODE_CLASS_MAPPINGS = {}
 _SPLIT = bool(os.environ.get("IMAGE_SPLIT_DEVICE", "").strip())
-_ENV = {name for name, var in (("convert", "PACK_CONVERT"), ("keep", "PACKED_WEIGHTS"), ("qkv", "FUSED_QKV"))
+_ENV = {name for name, var in (("convert", "PACK_CONVERT"), ("keep", "PACKED_WEIGHTS"), ("qkv", "FUSED_QKV"), ("block", "FUSED_BLOCK"))
         if os.environ.get(var, "1") != "0" and not (_SPLIT and name != "convert")}
 OFF_FILE = "/tmp/packed_weights.off"
 on = set(_ENV)
@@ -53,6 +53,8 @@ def _gemm():
                 lib = m._load()
                 if lib is not None and hasattr(lib, "gfx906_f16_gemm_sg_p"):
                     lib.gfx906_f16_pack_w.restype = lib.gfx906_f16_gemm_sg_p.restype = ctypes.c_int
+                    lib.gfx906_f16_pack_w_gate.restype = ctypes.c_int
+                    lib.gfx906_f16_pack_w_gate.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
                     lib.gfx906_f16_pack_w.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
                     lib.gfx906_f16_gemm_sg_p.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
                     _mod = m
@@ -66,22 +68,23 @@ def _stream():
     return ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
 
 
-def _pack(w):
-    """A bf16 or fp16 weight [N, K] on the current card -> patch 13's layout."""
+def _pack(w, gate=False):
+    """A bf16 or fp16 weight [N, K] on the current card -> patch 13's layout. gate: a [gate; up] weight, packed as 64 gates, 64
+    ups, 64 gates, ..., so that one wave has both (fused_block)."""
     lib = _gemm()._LIB
     n, k = w.shape
     pw = torch.empty(lib.gfx906_f16_gemm_sg_w_bytes(1, n, k), device=w.device, dtype=torch.uint8)
-    rc = lib.gfx906_f16_pack_w(w.data_ptr(), pw.data_ptr(), n, k, int(w.dtype is torch.bfloat16), _stream())
+    rc = (lib.gfx906_f16_pack_w_gate if gate else lib.gfx906_f16_pack_w)(w.data_ptr(), pw.data_ptr(), n, k, int(w.dtype is torch.bfloat16), _stream())
     if rc != 0:
         raise RuntimeError(f"packed_weights: repacking failed ({rc})")
     return pw
 
 
-def _unpack(pw, n, k):
+def _unpack(pw, n, k, gate=False):
     """The fp16 weight again: [N/128][K/8 and padding][2][64 lanes][8] -> [N, K]. The buffer has room to read ahead behind that."""
     steps = (k // 8 + 1) // 2 * 2 + 2
     t = pw.view(torch.float16)[:n * steps * 8].view(n // 128, steps, 2, 64, 8)[:, :k // 8]
-    return t.permute(0, 2, 3, 1, 4).reshape(n, k)
+    return t.permute(*((2, 0, 3, 1, 4) if gate else (0, 2, 3, 1, 4))).reshape(n, k)
 
 
 def _run(x, pws, n, bias=None):
@@ -102,8 +105,8 @@ def _run(x, pws, n, bias=None):
 class _Packed:
     """What a module holds while its weight is packed."""
 
-    def __init__(self, param, pw, nan):
-        self.param, self.pw, self.ptr = param, pw, nan.data_ptr()
+    def __init__(self, param, pw, nan, gate=False):
+        self.param, self.pw, self.ptr, self.gate = param, pw, nan.data_ptr(), gate
         self.home, self.device, self.shape = param._mi50_home, pw.device, tuple(param.shape)
 
     def __deepcopy__(self, memo):   # the copied module has another Parameter: _held gives that one the original
@@ -202,14 +205,17 @@ def _linear(module, x):
         pw = _weight_for(module, x)
         if pw is not None:
             b = None if bias is None else bias.to(torch.float16).contiguous()
-            return _run(x, [pw], w.shape[0], b)[0]
+            out = _run(x, [pw], w.shape[0], b)[0]
+            if pk is not None and pk.gate:   # back to [gates, ups]
+                out = out.unflatten(-1, (-1, 2, 64)).transpose(-3, -2).flatten(-3)
+            return out
     if pk is None:
         return None
     if x.dtype is not torch.float16 or x.device != pk.device or torch.is_grad_enabled():
         _restore(module)
         return None
     stats["unpacked"] += 1
-    w16 = _unpack(pk.pw, *pk.shape)
+    w16 = _unpack(pk.pw, *pk.shape, pk.gate)
     out = mod.linear(x, w16, None)
     return torch.nn.functional.linear(x, w16) if out is None else out
 
@@ -258,9 +264,10 @@ def pack_model(patcher, rows):
                 for m in ms:
                     p = m.weight
                     with torch.cuda.device(p.device):
-                        pw = _pack(p.data)
+                        gate = m is getattr(dm.transformer_blocks[i].img_mlp, "gate_up", None) and "block" in _ENV
+                        pw = _pack(p.data, gate)
                         nan = torch.full((1,), float("nan"), dtype=p.dtype, device=p.device)
-                    m._mi50_packed = _Packed(p, pw, nan)
+                    m._mi50_packed = _Packed(p, pw, nan, gate)
                     p.data = nan.expand(p.shape)
                     size, n = size + pw.nbytes, n + 1
                 if i % 4 == 3:   # the packed size needs other blocks than the weights had: give those back, or 13 GB stays cached

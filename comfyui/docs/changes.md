@@ -45,6 +45,11 @@ so a version bump fails the build instead of silently doing nothing:
 
 Our own custom nodes, one file each in [nodes/](../nodes/):
 
+- `fused_block.py` (2027-01-01): a Qwen-Image 2.1 block without the 15 small kernels between the GEMMs and the attention
+  (LayerNorm, QK norm and rope, gated residual, SiLU gate): each is part of its neighbour, which writes the layout the next one
+  reads. Same arithmetic, same roundings, same pixels. Used when the block's six weights are packed and nothing hooks into it;
+  a picture after a LoRA, hook or merge takes ComfyUI's own code until the model is loaded again. Off when a picture is split
+  over cards (`FUSED_BLOCK=0` turns it off). Compare pixels again after a compiler, triton or comfy-kitchen update.
 - `packed_weights.py`: Qwen-Image 2.1's weights stay on the card in the layout patch 13 reads, and q, k and v share one
   dispatch (`PACKED_WEIGHTS=0`, `FUSED_QKV=0`; both are off when a picture is split over cards). Any bf16 weight is converted
   while it is repacked (`PACK_CONVERT=0`).

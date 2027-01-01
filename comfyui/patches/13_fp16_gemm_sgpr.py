@@ -43,7 +43,7 @@ def gen(R,C):
             if g==0: e("s_waitcnt vmcnt(0)"); wload((c+1)&1,0); e(f"s_add_u32 s22, s22, {1024*C}"); e("s_addc_u32 s23, s23, 0")
             for r in range(8):
                 for j in range(C):
-                    for p in range(4): a=(g*8+r)*C+j; e(f"v_dot2_f32_f16 v{a}, s{S0+32*slot+p*8+r}, v{W(c&1,j,p)}, v{a}")
+                    for p in range(4): a=(g*8+r)*C+j; e(f"v_dot2_f32_f16 v{a}, s{S0+32*slot+r*4+p}, v{W(c&1,j,p)}, v{a}")
     for l in (f"s_add_u32 s20, s20, {256*G}","s_addc_u32 s21, s21, 0","s_sub_u32 s24, s24, 1","s_cmp_lg_u32 s24, 0","s_cbranch_scc1 1b","s_waitcnt vmcnt(0) lgkmcnt(0)"): e(l)
     A=range(ACC)
     return (f"#define R {R}\n#define C {C}\n#define LO_REG \"v{LO}\"\n#define DECL_ACC "+" ".join(f'register float a{i} asm("v{i}") = 0.f;' for i in A)
@@ -71,7 +71,7 @@ def tail(R,C,T):
             if g==0: wload((c-1)%NB); e(f"s_waitcnt vmcnt({C*(NB-1)})")
             for r in range(8):
                 for j in range(C):
-                    for p in range(4): a=(g*8+r)*C+j; e(f"v_dot2_f32_f16 v{a}, s{S0+32*(n&1)+p*8+r}, v{B[c]+4*j+p}, v{a}")
+                    for p in range(4): a=(g*8+r)*C+j; e(f"v_dot2_f32_f16 v{a}, s{S0+32*(n&1)+r*4+p}, v{B[c]+4*j+p}, v{a}")
         if c&1: e("s_sub_u32 s24, s24, 1"); e("s_cmp_eq_u32 s24, 0"); e("s_cbranch_scc1 2f")
     e(f"s_add_u32 s20, s20, {16*R*NB}"); e("s_addc_u32 s21, s21, 0"); e("s_branch 1b"); e("2:"); e("s_waitcnt vmcnt(0) lgkmcnt(0)")
     return f"#define T {T}\n#define TAIL_ASM \\\n"+" \\\n".join(f'  "{x}\\n"' for x in o)+"\n"
@@ -79,17 +79,11 @@ def tail(R,C,T):
 
 CU = r'''// ---- SGPR kernel (mi50-engine patch 13) ----
 #define NW 2
-@KLOOP@// x [M,K] -> [M/R][K/2 padded][R] dwords, 4 k pairs of 8 rows together. A block: R rows x 32 pairs through LDS, so reads are 128 contiguous bytes a
-// row (strides like K=4096 hit few memory channels with one dword a row) and writes 4 KB runs.
+@KLOOP@// x [M,K] -> [M/R][K/8 padded][R rows][4 k pairs] dwords: 16 bytes of a row stay together, so other kernels can write this
+// layout themselves (nodes/fused_block.py). A block: R rows x 64 columns, 128 contiguous bytes of a row read, 4 KB runs written.
 __global__ void __launch_bounds__(256) pack_x(const uint4* __restrict__ x, uint4* __restrict__ p, int M, int KC, int KS) {
-    __shared__ __align__(16) uint32_t L[R][32];
-    const int t = threadIdx.x, g = blockIdx.y, c0 = blockIdx.x * 8, r = t >> 3, c = t & 7, m = g * R + r;
-    *(uint4*)&L[r][c * 4] = (m < M && c0 + c < KC) ? x[(int64_t)m * KC + c0 + c] : make_uint4(0, 0, 0, 0);
-    __syncthreads();
-    // [4 k pairs][R/8 groups of 8 rows][pair][row]: see gen()
-    const int kp = t >> 3, h = t & 7, q = h * 4, k = c0 * 4 + kp;
-    if (k < KS)
-        p[((int64_t)g * KS + (k & ~3)) * (R / 4) + (h >> 1) * 8 + (k & 3) * 2 + (h & 1)] = make_uint4(L[q][kp], L[q + 1][kp], L[q + 2][kp], L[q + 3][kp]);
+    const int t = threadIdx.x, g = blockIdx.y, r = t & 31, c = blockIdx.x * 8 + (t >> 5), m = g * R + r;
+    if (c * 4 < KS) p[((int64_t)g * KS + c * 4) * (R / 4) + r] = (m < M && c < KC) ? x[(int64_t)m * KC + c] : make_uint4(0, 0, 0, 0);
 }
 // w [N,K] -> [N/(64C)][K/8 padded][C][64 lanes][4] dwords
 // A block: 64 rows x 128 bytes through LDS, like pack_x.
