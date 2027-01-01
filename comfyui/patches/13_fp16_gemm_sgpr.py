@@ -18,6 +18,9 @@ This one uses no LDS in the k loop (the idea of Ruby's k_mmq_sg, for fp16):
   8-row tiles won no more and lost sooner. The small tiles read w ahead, hence 16 KB more in gfx906_f16_gemm_sg_w_bytes.
 - repacking goes through LDS tiles, column tiles first. With row blocks first, all groups in flight read one column, and
   4096-wide matrices (Qwen-Image) put that in one memory channel: 13.5 ms instead of 0.55 for a 24576x4096 weight.
+- K above 12288 (the feed-forward's way back, K 16384): two column groups a row block next to each other instead of four
+  (2027-01-01, same bits, 190 W): 12288 rows x 4096 75.05 -> 73.58 ms, 27648 rows 176.7 -> 165.1, 6144 and 8192 rows -1.1 %,
+  4096 rows -0.6 %. HBM reads were 25 times the matrices. At K 8192 and below four stay.
 Every output sums the same products in the same order with the same instruction: bitwise equal on every shape tried.
 F16_GEMM_SG=0 or a file /tmp/f16_gemm_sg.off (A/B tests) goes back; F16_GEMM_SG_ROWS sets the row threshold.
 512 since 2026-12-31 (was 1024, which every picture under 1024x1024 split over four cards missed): 1014 rows 964 -> 788 ms
@@ -108,9 +111,11 @@ sg_kernel(const uint32_t* px, const uint32_t* pw, const __half* bias, __half* ou
     const int lane = threadIdx.x & 63, wv = threadIdx.x >> 6;
     // Four column groups per row block next to each other, so the waves running together share x lines too, not only w: half
     // the L2 misses, 1-3 % less time from 2304 rows. The last chunk is narrower: empty groups would unbalance the SIMDs (-7 %).
-    const int id = blockIdx.x, tn = (N + 64 * C * NW - 1) / (64 * C * NW), ch = id / max(4 * tm, 1), rs = id - ch * 4 * tm, bw = min(4, tn - ch * 4);
+    // Above K 12288 two: four column tiles of 4 MB are more than the L2 holds, and every row block read them from HBM again.
+    const int cg = loops > 768 ? 2 : 4;
+    const int id = blockIdx.x, tn = (N + 64 * C * NW - 1) / (64 * C * NW), ch = id / max(cg * tm, 1), rs = id - ch * cg * tm, bw = min(cg, tn - ch * cg);
     const int nt = (cdiv(M, R) - tm) * (R / T), id2 = id - tm * tn; const bool small = id2 >= 0;
-    const int g = small ? tm + id2 % nt / (R / T) : rs / bw, h = small ? id2 % nt % (R / T) : 0, b = (small ? id2 / nt : ch * 4 + rs % bw) * NW + wv;
+    const int g = small ? tm + id2 % nt / (R / T) : rs / bw, h = small ? id2 % nt % (R / T) : 0, b = (small ? id2 / nt : ch * cg + rs % bw) * NW + wv;
     if (g * R + h * T >= M || b * 64 * C >= N) return;
     uint64_t xa = (uint64_t)(px + (int64_t)g * KSx * R + h * T * 4), wa = (uint64_t)(pw + (int64_t)b * KSw * 256 * C);
     int xl = __builtin_amdgcn_readfirstlane((int)xa), xh = __builtin_amdgcn_readfirstlane((int)(xa >> 32));

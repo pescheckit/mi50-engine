@@ -53,6 +53,9 @@ Every improvement on one card, from the first run until now, in 16-bit with iden
 | 1 Jan | **Video without the small kernels**: a whole block (20) and the decoder (22) merged, attention keeps part of its queries close by (16), frames saved on a second thread (21), 190 W | LTX-2.5 without sound, 5 s at 1024x768, whole clip | 128.2 s | **116 s** | **-9.5 %** |
 | | | turning the result into 121 frames | 23.0 s | 20.4 s | -11 % |
 | 1 Jan | Text part of LTX-2.5 reads only the prompt's own words | new prompt of 80 tokens | 2.9 s | 1.0 s | **-66 %** |
+| 1 Jan | **Our own convolution for the decoder** (23), negative prompt only when used, 190 W | LTX-2.5 without sound, whole clip | 116 s | **112.8 s** | **-2.8 %** |
+| | | turning the result into 121 frames | 20.4 s | 18.1 s | -11 % |
+| 1 Jan | Large weights take the fast way to the card (24) | LTX-2.5, first clip after a start | 139 s | 131 s | -6 % |
 
 ## More detail
 

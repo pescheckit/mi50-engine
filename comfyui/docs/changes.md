@@ -41,6 +41,9 @@ so a version bump fails the build instead of silently doing nothing:
 | `18` entries next to patch 13's GEMM for `nodes/packed_weights.py`: repack a weight once (bf16 converted on the way), and q, k and v in one dispatch | every call converted and repacked the same weights again: about 0.08 s of a 3.2 s Qwen-Image step. Same bits |
 | `19` PNGs are written with 8 threads (`lib/mi50_fast_png.py`), `FAST_PNG=0` turns it off | 0.14-0.28 -> 0.07-0.10 s a picture; same pixels and text chunks, files 1-5 % larger |
 | `20`, `22` the kernels of `ltx_fused_block.py` and `ltx_vae_fast.py` | see [Nodes](#nodes) |
+| `23` our own version of MIOpen's two fp32 Winograd convolutions for `ltx_vae_fast.py` | see [Nodes](#nodes) |
+| `24` weights larger than the 512 MB read ring of patch 14 go through it in pieces, `MI50_BIG_WEIGHTS=0` turns it off | they went to the card straight from the mmap at 1 GB/s: LTX-2.5's text encoder (24 GB) 4.8-5.7 -> 1.7-1.8 s |
+| `25` a kernel for `ltx_text_projection_gpu.py` from 48 tokens up, `LTX_TE_HIP=0` turns it off | same sums in the same order: a prompt of 713 tokens 3.6 -> 2.9 s |
 | `21` SaveVideo converts its frames on a thread of their own while x264 encodes the ones before them, `MI50_SAVE_THREAD=0` turns it off | 121 frames at 1024x768: 1.9 -> 1.5 s; the mp4 is byte for byte the same |
 
 ## Nodes
@@ -178,6 +181,11 @@ Our own custom nodes, one file each in [nodes/](../nodes/):
   order of adding up, so check it again after a PyTorch upgrade. 121 frames at 1024x768, 18 tiles, one MI50 at 190 W:
   23.0 -> 20.4 s, peak memory 9.3 -> 6.9 GB. `LTX_VAE_FAST=0` disables. `LTX_VAE_WINO=1` (off) takes another Winograd,
   F(4x4,3x3): 13.3-13.9 s, but 0.002 % of the 8-bit values come out 1 higher or lower.
+  With patch `23` the convolutions are ours too: MIOpen's F(2x2,3x3) operation by operation, with the transformed frames shared by the
+  three time taps and read through SGPRs: 20.4 -> 18.1 s. The first convolution of every shape runs on MIOpen and is compared;
+  without the same bits that shape stays there. `LTX_VAE_W32=0` disables.
+- `sampler_setup.py`: at cfg 1 the model's preparation of the negative prompt is left out until something reads it, 0.25 s before
+  each of LTX-2.5's two samplers. Other cfg values, hooks and cfg_pp samplers take the stock path. `SAMPLER_SETUP=0` disables.
 - `ltx_vae_pipeline.py` copies a tile to pinned RAM while the next one decodes (`LTX_VAE_ASYNC_COPY=0` disables).
 - `ltx_te_real_rows.py`: LTX-2.5's text encoder (Gemma 4 12B) computes only the prompt's own tokens; it padded every prompt to
   1024 and sent the padding through all layers. Same conditioning on 21 lengths from 3 to 1001 tokens, and the first prompt of

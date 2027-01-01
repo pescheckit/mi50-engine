@@ -1,6 +1,6 @@
 """ltx_vae_fast: the LTX video VAE's decoder with everything that is not a convolution merged into three kernels.
 
-The convolutions stay what they are: the same MIOpen conv2d per time tap, on the same inputs in the same chunks. What
+The convolutions give the bits of the same MIOpen conv2d per time tap (see LTX_VAE_W32), on the same inputs in the same chunks. What
 ran between them as separate PyTorch kernels (x^2, mean, + eps, sqrt, division, SiLU, the cat with the causal cache,
 the copy into frames-first layout, tap 0 + tap 1, + tap 2, + bias, + residual, pixel shuffle) runs as one kernel per
 step that writes straight into the next convolution's input buffer, with the same operations in the same order, each
@@ -124,6 +124,81 @@ def _wino(conv, buf):
     return out
 
 
+# --- LTX_VAE_W32=0 switches it off: MIOpen's convolution with a faster multiply loop, the same bits ---------------------
+# wino32.cu does MIOpen's fp32 Winograd F(2x2, 3x3) operation by operation: same transforms, every product and sum rounded
+# on its own, channels in the same order. MIOpen has two such solvers that differ in one row of the weights' transform and
+# picks one per shape from its database. So the first convolution of every shape runs through conv2d, is compared with
+# both, and only a variant with exactly those bits is used from then on; without one the shape stays with conv2d.
+W32 = os.environ.get("LTX_VAE_W32", "1") == "1"     # read at every convolution
+_W32_LIB = os.environ.get("LTX_VAE_W32_LIB", os.path.join(os.path.dirname(_LIB), "libgfx906_wino32.so"))
+_W32_R, _W32_SCRATCH = 24, int(os.environ.get("LTX_VAE_W32_SCRATCH_MB", "768")) << 18    # tiles a group; floats for the transformed frames
+_w32, _w32_choice = None, {}
+
+
+def _w32_load():
+    global _w32
+    lib = ctypes.CDLL(_W32_LIB)
+    lib.w32_vf.restype = lib.w32_wf.restype = _L
+    lib.w32_vf.argtypes, lib.w32_wf.argtypes = [_I] * 5, [_I] * 2
+    lib.w32_in.argtypes = [_V] * 2 + [_I] * 5 + [_V]
+    lib.w32_w.argtypes = [_V] * 2 + [_I] * 4 + [_V]
+    lib.w32_mul.argtypes = [_V] * 3 + [_I] * 7 + [_V]
+    _w32 = lib
+
+
+def _w32_taps(x, weight, variant, taps=(0, 1, 2)):
+    """x [T,C,H,W], weight [C',C,3,3,3] -> the time taps' conv2d, each [T-2,C',H,W]"""
+    t, c, h, w = x.shape
+    co, do, dev, r = weight.shape[0], t - 2, x.device, _W32_R
+    step = max(1, min(t, _W32_SCRATCH // (_w32.w32_vf(8, c, h, w, r) // 8)))
+    v, p = x.new_empty(_w32.w32_vf(step, c, h, w, r)), x.new_empty(_w32.w32_wf(c, co) * (len(taps) if step < t else 1))
+    ps = p.reshape(len(taps), -1) if step < t else p.expand(len(taps), -1)
+    out = {k: x.new_empty((do, co, h, w)) for k in taps}
+    if step < t:
+        for i, k in enumerate(taps):
+            _call(_w32.w32_w, dev, weight, ps[i], c, co, k, variant)
+    for a in range(0, t, step):
+        b = min(t, a + step)
+        _call(_w32.w32_in, dev, x[a:b], v, r, b - a, c, h, w)
+        for i, k in enumerate(taps):
+            f0, f1 = max(a, k), min(b, k + do)     # tap k reads frames k .. k+do-1
+            if f0 >= f1:
+                continue
+            if step >= t:
+                _call(_w32.w32_w, dev, weight, ps[i], c, co, k, variant)
+            _call(_w32.w32_mul, dev, v, ps[i], out[k][f0 - k:f1 - k], r, c, co, h, w, f0 - a, f1 - f0)
+    return [out[k] for k in taps]
+
+
+def _same_bits(a, b):
+    return torch.equal(a.view(torch.int32), b.view(torch.int32))
+
+
+def _taps(x, weight):
+    """[conv2d(x[k:k+T-2], weight[:,:,k], padding 1) for k in 0, 1, 2]"""
+    t, c, h, w = x.shape
+    co, do = weight.shape[0], t - 2
+    plain = lambda k: F.conv2d(x[k:k + do], weight[:, :, k], None, 1, 1)
+    # worth it from four full rounds over the compute units
+    if (not W32 or _w32 is None or c % 8 or co % 128 or h < 4 or w < 4 or not weight.is_contiguous() or not x.is_contiguous()
+            or do * ((h + 1) // 2) * ((w + 1) // 2) // _W32_R * (co // 128) < 240):
+        return [plain(k) for k in range(3)]
+    key = (c, co, h, w, do)
+    choice = _w32_choice.get(key)
+    if choice is not None:
+        return _w32_taps(x, weight, choice) if choice >= 0 else [plain(k) for k in range(3)]
+    ref = [plain(k) for k in range(3)]
+    # two frames of each tap tell the variants apart: MIOpen's choice depends on the number of frames, our bits do not
+    m = min(do, 2)
+    fits = [v for v in (0, 1) if all(_same_bits(a, b[:m]) for a, b in zip(_w32_taps(x[:m + 2], weight, v), ref))]
+    if len(fits) == 2:      # all zeros or the like: says nothing, decide at the next one
+        return ref
+    _w32_choice[key] = fits[0] if fits else -1
+    if not fits:
+        logging.warning("ltx_vae_fast: convolution %s does not give MIOpen's bits, it stays with conv2d", key)
+    return ref
+
+
 def _conv(conv, src, act):
     """causal_conv3d.CausalConv3d(act(src)) for causal=False, 3x3x3, stride 1, as (parts, bias); the same cache state"""
     parts, bias = src
@@ -156,6 +231,8 @@ def _conv(conv, src, act):
     weight, do = conv.conv.weight, t - 2
     if WINO and weight.shape[1] <= 512 and h >= 16 and w >= 16:
         return [_wino(conv, buf)], None
+    if n == 1:
+        return [y[None] for y in _taps(buf[0], weight)], conv.conv.bias
     return [F.conv2d(buf[:, k:k + do].reshape(n * do, c, h, w), weight[:, :, k], None, 1, 1).reshape(n, do, -1, h, w)
             for k in range(3)], conv.conv.bias
 
@@ -252,6 +329,10 @@ _on = threading.local()
 
 def _install():
     _load()
+    try:
+        _w32_load()
+    except (OSError, AttributeError) as e:
+        logging.warning("ltx_vae_fast: MIOpen's convolutions stay (%s)", e)
     o_fwd, o_run = cva.Decoder.forward, cva.Decoder.run_up
     o_res, o_up = cva.ResnetBlock3D.forward, cva.DepthToSpaceUpsample.forward
 
