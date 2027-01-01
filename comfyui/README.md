@@ -85,7 +85,9 @@ model does not and streams the rest of its weights from RAM.
 
 - **Z-Image Turbo** (Apache 2.0, 8 steps): the fastest, 29.5 s an image on one card.
 - **Qwen-Image 2.1** (7B, Qwen3-VL 8B text encoder, 14 + 17.5 GB in bf16): editing, and long text in an image.
-- **LTX-2.5 22B distilled** (42 GB in bf16, Gemma 12B text encoder): image-to-video with sound.
+- **LTX-2.5 22B distilled** (42 GB in bf16, Gemma 12B text encoder): image-to-video with sound, or without
+  (`bench/comfyui/workflows/ltx-i2v-silent.json`, three cards: the steps on one, the text encoder and the decoder each on another). A 5 s clip at 1024x768,
+  190 W: 150 s with sound, **130 s** without.
 - **SeedVR2 7B** (fp16, Comfy-Org's file): video upscaling; needs the VAE patch, use the multi-GPU VAE nodes.
 
 For clips: the start frame from the image model at the final size, drafts at 1024x768 to settle prompt and motion,
