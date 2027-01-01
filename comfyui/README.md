@@ -48,8 +48,11 @@ Every improvement on one card, from the first run until now, in 16-bit with iden
 | 31 Dec | **Weights stay repacked on the card, q, k and v in one multiplication** (18), smaller last rounds in both kernels, models stay on the card, PNG on 8 threads (19), 190 W | Qwen-Image, whole image, new prompt | 85.0 s | **79.3 s** | **-6.7 %** |
 | | | Qwen-Image, 1328x768, 4 steps | 16.5 s | 14.3 s | -13 % |
 | 1 Jan | **No small kernels between the big ones** (`fused_block.py`), attention fetches its next keys and values early (16), 190 W | Qwen-Image, whole image, new prompt | 80.4 s | **76.9 s** | **-4.3 %** |
-| 1 Jan | **Attention to a short text** reads four heads in turn (16) | LTX-2.5 without sound, one large step | 21.9 s | **20.9 s** | **-4.4 %** |
 | | | same prompt, new seed | 78.9 s | 75.4 s | -4.5 % |
+| 1 Jan | **Attention to a short text** reads four heads in turn (16) | LTX-2.5 without sound, one large step | 21.9 s | **20.9 s** | **-4.4 %** |
+| 1 Jan | **Video without the small kernels**: a whole block (20) and the decoder (22) merged, attention keeps part of its queries close by (16), frames saved on a second thread (21), 190 W | LTX-2.5 without sound, 5 s at 1024x768, whole clip | 128.2 s | **116 s** | **-9.5 %** |
+| | | turning the result into 121 frames | 23.0 s | 20.4 s | -11 % |
+| 1 Jan | Text part of LTX-2.5 reads only the prompt's own words | new prompt of 80 tokens | 2.9 s | 1.0 s | **-66 %** |
 
 ## More detail
 

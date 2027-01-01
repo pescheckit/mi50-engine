@@ -22,6 +22,7 @@ Every output sums the same products in the same order with the same instruction:
 F16_GEMM_SG=0 or a file /tmp/f16_gemm_sg.off (A/B tests) goes back; F16_GEMM_SG_ROWS sets the row threshold.
 512 since 2026-12-31 (was 1024, which every picture under 1024x1024 split over four cards missed): 1014 rows 964 -> 788 ms
 a Qwen-Image step, 768 771 -> 628, 518 622 -> 485; at 384 the stock kernel is faster (408 against 427).
+Shorter x (text, 2027-01-01): also from 129 rows if N >= 2 K, and for 257 to 320 rows: up to 34 % less time a call, same bits.
 """
 ROOT = "/comfyui/custom_nodes/ComfyUI-GPU-Tuning/"
 
@@ -155,11 +156,11 @@ PY = [
     ('import ctypes\n',
      'import ctypes\nimport os\n'),
     ('MIN_ROWS = 128\n',
-     'MIN_ROWS = 128\n# From this many rows on, the kernel that reads x through SGPRs (same bits, mi50-engine patch 13). F16_GEMM_SG=0 or a\n# file /tmp/f16_gemm_sg.off (A/B tests) goes back to the LDS one.\nSG_ROWS = int(os.environ.get("F16_GEMM_SG_ROWS", "512")) if os.environ.get("F16_GEMM_SG", "1") == "1" else 1 << 30\n'),
+     'MIN_ROWS = 128\n# From this many rows on, the kernel that reads x through SGPRs (same bits, mi50-engine patch 13). F16_GEMM_SG=0 or a\n# file /tmp/f16_gemm_sg.off (A/B tests) goes back to the LDS one.\nSG_ROWS = int(os.environ.get("F16_GEMM_SG_ROWS", "512")) if os.environ.get("F16_GEMM_SG", "1") == "1" else 1 << 30\n\n\ndef _short(m, n, k):\n    """Fewer rows, where the SGPR kernel is faster too: it pads to 32 rows, the LDS one to 128 (measured 2027-01-01)."""\n    return SG_ROWS <= 512 and m > 128 and (n >= 2 * k or 256 < m <= 320)\n'),
     ('                                    + [ctypes.c_void_p])\n',
      '                                    + [ctypes.c_void_p])\n    for f in (lib.gfx906_f16_gemm_sg_x_bytes, lib.gfx906_f16_gemm_sg_w_bytes):\n        f.restype, f.argtypes = ctypes.c_int64, [ctypes.c_int] * 3\n    lib.gfx906_f16_gemm_sg.restype = ctypes.c_int\n    lib.gfx906_f16_gemm_sg.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 3 + [ctypes.c_void_p]\n'),
     ('    rc = _LIB.gfx906_f16_gemm(x2.data_ptr(), weight.data_ptr(),\n                              bias.data_ptr() if bias is not None else None,\n                              out.data_ptr(), m, n, k, ctypes.c_void_p(stream))\n',
-     '    bp = bias.data_ptr() if bias is not None else None\n    if m >= SG_ROWS and not os.path.exists("/tmp/f16_gemm_sg.off"):\n        # the caching allocator reuses these only for later work on this stream\n        px = torch.empty(_LIB.gfx906_f16_gemm_sg_x_bytes(m, n, k), device=x.device, dtype=torch.uint8)\n        pw = torch.empty(_LIB.gfx906_f16_gemm_sg_w_bytes(m, n, k), device=x.device, dtype=torch.uint8)\n        rc = _LIB.gfx906_f16_gemm_sg(x2.data_ptr(), weight.data_ptr(), bp, out.data_ptr(), px.data_ptr(), pw.data_ptr(),\n                                     m, n, k, ctypes.c_void_p(stream))\n    else:\n        rc = _LIB.gfx906_f16_gemm(x2.data_ptr(), weight.data_ptr(),\n                                  bias.data_ptr() if bias is not None else None,\n                                  out.data_ptr(), m, n, k, ctypes.c_void_p(stream))\n'),
+     '    bp = bias.data_ptr() if bias is not None else None\n    if (m >= SG_ROWS or _short(m, n, k)) and not os.path.exists("/tmp/f16_gemm_sg.off"):\n        # the caching allocator reuses these only for later work on this stream\n        px = torch.empty(_LIB.gfx906_f16_gemm_sg_x_bytes(m, n, k), device=x.device, dtype=torch.uint8)\n        pw = torch.empty(_LIB.gfx906_f16_gemm_sg_w_bytes(m, n, k), device=x.device, dtype=torch.uint8)\n        rc = _LIB.gfx906_f16_gemm_sg(x2.data_ptr(), weight.data_ptr(), bp, out.data_ptr(), px.data_ptr(), pw.data_ptr(),\n                                     m, n, k, ctypes.c_void_p(stream))\n    else:\n        rc = _LIB.gfx906_f16_gemm(x2.data_ptr(), weight.data_ptr(),\n                                  bias.data_ptr() if bias is not None else None,\n                                  out.data_ptr(), m, n, k, ctypes.c_void_p(stream))\n'),
 ]
 
 p = ROOT + "arch/gfx906/kernels/fp16_gemm.cu"

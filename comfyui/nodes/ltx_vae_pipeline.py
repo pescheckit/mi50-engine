@@ -54,6 +54,8 @@ _SHA = {   # dedented sources at ComfyUI v0.49.0
     "tiled_scale_multidim": "d2880876a6c72f9fc38de557e7b47242fb7d35062e2812d184d953d2a39e4dac",
     "decode_tiled_3d": "bc9a69e881bff3cc30e54968997694780c087340e6027cc6ec969df244812734",
 }
+# a decoder that returns its tile on the card (ltx_vae_fast): copy it to pinned memory without waiting
+_ASYNC_COPY = os.environ.get("LTX_VAE_ASYNC_COPY", "1") == "1"
 _AHEAD = 2   # tiles decoded ahead of the blending (CPU memory: ~200 MB a 512x512x65-frame tile)
 
 
@@ -250,7 +252,17 @@ def _decode_tiled_3d(self, samples, tile_t=999, tile_x=32, tile_y=32, overlap=(1
                             return
                     a = _cut(samples, grid[i])
                     try:
-                        out = lmodel.decode(a.to(self.vae_dtype).to(ldev)).to(dtype=self.vae_output_dtype()).to(storage)
+                        out = lmodel.decode(a.to(self.vae_dtype).to(ldev)).to(dtype=self.vae_output_dtype())
+                        ready = None
+                        if _ASYNC_COPY and out.is_cuda and torch.device(storage).type == "cpu":
+                            # the next tile starts while this one is copied; feed() waits for the event
+                            host = torch.empty(out.shape, dtype=out.dtype, pin_memory=True)
+                            host.copy_(out, non_blocking=True)
+                            ready = torch.cuda.Event()
+                            ready.record()
+                            out = host
+                        else:
+                            out = out.to(storage)
                     except torch.OutOfMemoryError:
                         if main:
                             raise
@@ -264,7 +276,7 @@ def _decode_tiled_3d(self, samples, tile_t=999, tile_x=32, tile_y=32, overlap=(1
                         torch.cuda.empty_cache()
                         return
                     with cond:
-                        done[i] = (out, None)
+                        done[i] = (out, ready)
                         cond.notify_all()
                     i = None
         except BaseException as e:
@@ -293,9 +305,11 @@ def _decode_tiled_3d(self, samples, tile_t=999, tile_x=32, tile_y=32, overlap=(1
                         cond.acquire()
             if -1 in done:
                 raise done[-1][1]
-            out, _ = done.pop(i)
+            out, ready = done.pop(i)
             calls[0] = i + 1   # the tile is taken: the workers may go one further
             cond.notify_all()
+        if ready is not None:
+            ready.synchronize()
         return out
 
     t0 = time.perf_counter()

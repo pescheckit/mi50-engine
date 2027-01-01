@@ -11,14 +11,22 @@ and V through SGPRs:
   adds to an inline 0, and P's second half is converted in place through SDWA: 17.65 -> 17.38 ms a call (4096 x 4143, 32
   heads, 190 W). Chains of 8 dot2 on the V side: 17.34. The scale has to be positive, as it always is here.
 - k, v and q are repacked first (0.3 ms of 18), so the loads are contiguous.
-- PREFETCH (2027-01-01): half the issue slots were empty, waiting for K and V from HBM. Halfway the V pass a wave now touches
+- PREFETCH (2027-01-01): half the issue slots were empty, waiting for K and V from HBM. Late in the V pass a wave now touches
   the next tile's K and V, one dword per 64 bytes, so they are in L2 when the tile starts: 16.72 -> 15.10 ms a call together
-  with the next point. Two tiles ahead gives less. Behind the last tile it reads the buffer that follows in tmp.
+  with the next point. At slot 24 of 32 since later that day: the same or up to 1 % less time than at 16. Two tiles ahead gives less. Behind the last tile it reads the buffer that follows in tmp.
 - the sums are only scaled by exp(old max - new max) when one of the 64 rows has a factor other than 1.
 - gfx906_attn_sg_packed: for nodes/fused_block.py, with q and k packed already and the output in patch 13's x layout.
 - ORD (2027-01-01): work groups start with all query tiles of one head, so they read the same keys at the same moment. With
   few keys they never drift apart and queue for the same lines: 12288 rows x 1024 keys (LTX-2.5's prompt) took 36.4 ms,
   2048 keys 33. Under 3072 keys four heads take turns: 12.0 and 23.7 ms. From 3072 on one head at a time is as fast or faster.
+- Q IN LDS (2027-01-01): at 12288 x 12288 dropping the Q loads gave 18 %, and counters showed why: every group reads its own
+  32 KB of Q again for each key tile, 120 groups are 3.8 MB, and with the key tiles they stream through the 4 MB L2 nearly
+  nothing was a hit (530-780 misses of 64 B a group and tile; 20 in the first rounds, while all groups are at the same tile). Now 6 of
+  the 16 chunks stay in the 12 KB of LDS that two groups a CU leave free: -2 to -4 %. 7 chunks: no better.
+- PRIORITY (2027-01-01): of the two groups on a CU the one that scores goes before the one that sums V, and in the same phase
+  the one that is behind goes first (s_setprio, bit 1 of the tiles left): with the LDS part -2.2 to -6.5 %, 12288 x 12288 132.7 -> 127.8 ms.
+  Slower, each because the waves then wait for each other or for the same lines: both groups as one with shared barriers, half a tile
+  apart or not; launches of a few rounds each; a counter that keeps all groups at the same key tile.
 - 125 VGPRs, two waves a SIMD. One tile is one asm block, printed by gen() below; left to the compiler, the softmax took
   148 VGPRs, one wave a SIMD and twice the time of the stock kernel.
 Bitwise equal: the same dot2 order, the same 64-key tiles, the same summation tree (pairs, 8 keys, then 16, 32, 64), and
@@ -31,25 +39,29 @@ ROOT = "/comfyui/custom_nodes/ComfyUI-GPU-Tuning/"
 R=range
 def sload(base,slot,off): return [f"s_load_dwordx16 s[{36+32*slot+16*q}:{36+32*slot+16*q+15}], s[{base}:{base+1}], {off+64*q}" for q in R(2)]
 def qload(buf,off): return [f"global_load_dwordx4 v[{96+8*buf+4*h}:{99+8*buf+4*h}], v112, s[22:23]"+(f" offset:{off+1024*h}" if off+h else "") for h in R(2)]
-def qpass(last,first=False):             # first: a score's first dot2 adds to 0 instead of a cleared register
-    o=[]
+LQ=(11,12,13,14,15,0)                     # Q IN LDS: these of the 16 chunks (8 dims x 128 rows, 2 KB) are read from LDS, see above
+def qlds(buf,c): return [f"ds_read_b128 v[{96+8*buf+4*h}:{99+8*buf+4*h}], v113 offset:{20480+2048*LQ.index(c)+1024*h}" for h in R(2)]
+def qpass(i,last=False,first=False):     # pass i scores chunks 2i and 2i+1 and fetches the two after that; i None: in the loop, all from L2
+    o=[]                                 # first: a score's first dot2 adds to 0 instead of a cleared register
     for b in R(4):                       # a slot: 4 dim pairs x 8 keys, so the 4 dot2 on one score run back to back
         slot=b&1; o.append("s_waitcnt lgkmcnt(0)")
         o+=sload(30,0,0) if last and b==3 else sload(20,slot^1,(b+1)*128)     # the last pass fetches V instead
         buf=b//2
         if b%2==0:
-            o.append("s_waitcnt vmcnt(0)")
-            if b==0: o+=qload(1,2048)
-            elif not last: o+=["s_add_u32 s22, s22, 4096","s_addc_u32 s23, s23, 0"]+qload(0,0)
+            o.append("s_waitcnt vmcnt(0)"); c=None if i is None else 2*i+1+buf
+            if b==0: o+=qlds(1,c) if c in LQ else qload(1,2048)
+            elif not last: o+=qlds(0,c) if c in LQ else ["s_add_u32 s22, s22, 4096","s_addc_u32 s23, s23, 0"]+qload(0,0)
         for k in R(8):
             for h in R(2):
                 for d in R(4): a=16*h+8*(b&1)+k; o.append(f"v_dot2_f32_f16 v{a}, s{36+32*slot+4*k+d}, v{96+8*buf+4*h+d}, "+("0" if first and b<2 and d==0 else f"v{a}"))
     return o
 def qk():                                # K slot 0 and Q chunk 0 are there already: gen() or the tile before fetched them
     adv=["s_add_u32 s20, s20, 512","s_addc_u32 s21, s21, 0"]
-    o=["s_mov_b32 s24, 6"]+qpass(False,True)+adv+["1:"]+qpass(False)+adv+["s_sub_u32 s24, s24, 1","s_cmp_lg_u32 s24, 0","s_cbranch_scc1 1b"]
-    return o+qpass(True)+["s_sub_u32 s22, s22, 28672","s_subb_u32 s23, s23, 0"]
-# LDS: P [8 groups of 4 pairs][128 rows][16 B] 16 KB; max [wave][128] at 16384; sums [wave][128] at 18432
+    o=["s_mov_b32 s24, 4"]+qpass(0,first=True)+adv+["1:"]+qpass(None)+adv+["s_sub_u32 s24, s24, 1","s_cmp_lg_u32 s24, 0","s_cbranch_scc1 1b"]
+    for i in (5,6): o+=qpass(i)+adv
+    return o+qpass(7,last=True)+["s_sub_u32 s22, s22, 20480","s_subb_u32 s23, s23, 0"]
+def prio(hi,lo): return ["s_bitcmp1_b32 s29, 1","s_cbranch_scc1 6f",f"s_setprio {lo}","s_branch 7f","6:",f"s_setprio {hi}","7:"]   # PRIORITY, see above
+# LDS: P [8 groups of 4 pairs][128 rows][16 B] 16 KB; max [wave][128] at 16384; sums [wave][128] at 18432; Q [6 chunks][128 rows][16 B] at 20480
 # v112 lane*16; v113 base+lane*16; v114 base+lane*4; v115 = v113+wave*4096; v116 = v114+wave*512; v117/118 m_run; v119/120 l_run
 def soft():
     o=[]; e=o.append
@@ -108,10 +120,10 @@ def pv():                                # the P buffers live where the scores w
     o=[]
     for p in R(32):                      # a slot: 8 key pairs x 4 dims, so the 8 dot2 on one sum run back to back
         slot=p&1; j=p//8; buf=j&1
-        if p==16: o+=["global_load_dword v122, v121, s[20:21] offset:-3584","global_load_dword v122, v121, s[30:31]"]   # PREFETCH, see above
+        if p==24: o+=["global_load_dword v122, v121, s[20:21] offset:-3584","global_load_dword v122, v121, s[30:31]"]   # PREFETCH, see above
         if p: o.append("s_waitcnt lgkmcnt(0)")
         if p%8==0 and j<3: o+=pload(buf^1,j+1)
-        if p==28: o+=qload(0,0)
+        if p==28: o+=qlds(0,0)
         o+=sload(30,slot^1,(p+1)*128) if p<31 else sload(20,0,16384-7*512)    # the next tile's first K
         for i in R(4):
             for h in R(2):
@@ -120,7 +132,7 @@ def pv():                                # the P buffers live where the scores w
 
 
 def tile():
-    o=["s_waitcnt vmcnt(0) lgkmcnt(0)"]+qload(0,0)+sload(20,0,0)+["3:"]+qk()+soft()+pv()
+    o=["s_waitcnt vmcnt(0) lgkmcnt(0)"]+qlds(0,0)+sload(20,0,0)+["3:"]+prio(3,2)+qk()+soft()+prio(1,0)+pv()
     return o+[f"s_add_u32 s20, s20, {16384-7*512}","s_addc_u32 s21, s21, 0","s_add_u32 s30, s30, 16384","s_addc_u32 s31, s31, 0",
               "s_sub_i32 s28, s28, 64","s_sub_u32 s29, s29, 1","s_cmp_lg_u32 s29, 0","s_cbranch_scc1 3b","s_waitcnt vmcnt(0) lgkmcnt(0)"]
 def gen():
@@ -159,7 +171,7 @@ __global__ void __launch_bounds__(256) sg_pack_q(const u4* __restrict__ q, u4* _
 }
 #define RFL(x) __builtin_amdgcn_readfirstlane((int)(x))
 __global__ void __launch_bounds__(256) sg_attn(const uint32_t* pq, const uint32_t* pk, const uint32_t* pv, __half* __restrict__ out, int SQ, int SK, int H, float sm_scale, int NT_, int G, int KSo, int ORD) {   // KSo: the output goes out as patch 13 packs x, K = H * 128
-    __shared__ __align__(16) char LX[20480];
+    __shared__ __align__(16) char LX[32768];
     const int w = RFL(threadIdx.x >> 6), lane = threadIdx.x & 63, bi = blockIdx.x, bh = bi / (ORD * G) * ORD + bi % ORD, g = bi / ORD % G, b = bh / H, h = bh - b * H;
     register float a0 asm("v32") = 0.f; register float a1 asm("v33") = 0.f; register float a2 asm("v34") = 0.f; register float a3 asm("v35") = 0.f; register float a4 asm("v36") = 0.f; register float a5 asm("v37") = 0.f; register float a6 asm("v38") = 0.f; register float a7 asm("v39") = 0.f; register float a8 asm("v40") = 0.f; register float a9 asm("v41") = 0.f; register float a10 asm("v42") = 0.f; register float a11 asm("v43") = 0.f; register float a12 asm("v44") = 0.f; register float a13 asm("v45") = 0.f; register float a14 asm("v46") = 0.f; register float a15 asm("v47") = 0.f; register float a16 asm("v48") = 0.f; register float a17 asm("v49") = 0.f; register float a18 asm("v50") = 0.f; register float a19 asm("v51") = 0.f; register float a20 asm("v52") = 0.f; register float a21 asm("v53") = 0.f; register float a22 asm("v54") = 0.f; register float a23 asm("v55") = 0.f; register float a24 asm("v56") = 0.f; register float a25 asm("v57") = 0.f; register float a26 asm("v58") = 0.f; register float a27 asm("v59") = 0.f; register float a28 asm("v60") = 0.f; register float a29 asm("v61") = 0.f; register float a30 asm("v62") = 0.f; register float a31 asm("v63") = 0.f; register float a32 asm("v64") = 0.f; register float a33 asm("v65") = 0.f; register float a34 asm("v66") = 0.f; register float a35 asm("v67") = 0.f; register float a36 asm("v68") = 0.f; register float a37 asm("v69") = 0.f; register float a38 asm("v70") = 0.f; register float a39 asm("v71") = 0.f; register float a40 asm("v72") = 0.f; register float a41 asm("v73") = 0.f; register float a42 asm("v74") = 0.f; register float a43 asm("v75") = 0.f; register float a44 asm("v76") = 0.f; register float a45 asm("v77") = 0.f; register float a46 asm("v78") = 0.f; register float a47 asm("v79") = 0.f; register float a48 asm("v80") = 0.f; register float a49 asm("v81") = 0.f; register float a50 asm("v82") = 0.f; register float a51 asm("v83") = 0.f; register float a52 asm("v84") = 0.f; register float a53 asm("v85") = 0.f; register float a54 asm("v86") = 0.f; register float a55 asm("v87") = 0.f; register float a56 asm("v88") = 0.f; register float a57 asm("v89") = 0.f; register float a58 asm("v90") = 0.f; register float a59 asm("v91") = 0.f; register float a60 asm("v92") = 0.f; register float a61 asm("v93") = 0.f; register float a62 asm("v94") = 0.f; register float a63 asm("v95") = 0.f;
     register float m0_ asm("v117") = NEG_BIG; register float m1_ asm("v118") = NEG_BIG; register float l0 asm("v119") = 0.f; register float l1 asm("v120") = 0.f;
@@ -168,6 +180,11 @@ __global__ void __launch_bounds__(256) sg_attn(const uint32_t* pq, const uint32_
     register int r121 asm("v121") = lane * 64 + 16384; register int r115 asm("v115") = lb + lane * 16 + w * 4096; register int r116 asm("v116") = lb + lane * 4 + w * 512;
     register float s25_ asm("s25") = sm_scale; register float s26_ asm("s26") = LOG2E; register float s27_ asm("s27") = NEG_BIG;
     const uint64_t qa = (uint64_t)(pq + ((int64_t)bh * G + g) * 8192);
+    {   // Q IN LDS: chunks 11 to 15 and 0, 3 KB a wave
+#pragma unroll
+        for (int i = 0; i < 3; ++i) { const int j = w * 3 + i, c = (j >> 1) < 5 ? 11 + (j >> 1) : 0, e = (j & 1) * 64 + lane; ((u4*)(LX + 20480))[(j >> 1) * 128 + e] = ((const u4*)qa)[c * 128 + e]; }
+    }
+    __syncthreads();
     uint64_t ka = (uint64_t)(pk + ((int64_t)bh * NT_) * 4096 + w * 1024), va = (uint64_t)(pv + ((int64_t)bh * NT_) * 4096 + w * 1024);
     {   // the loop over the key tiles is in the asm
         const int live = SK - w * 16;

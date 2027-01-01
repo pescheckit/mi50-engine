@@ -40,6 +40,8 @@ so a version bump fails the build instead of silently doing nothing:
 | `17` `partially_unload` does not pin weights that live in their file; loads read with 8 threads through 512 MB | Qwen-Image's text encoder and transformer swap places at every new prompt; pinning 13-17 GB on the way out cost 1.3-5 s, and the next load read the file again anyway. New prompt, 8 steps, four cards: 20.3 -> 16.0 s. `MI50_UNLOAD_PIN=1` pins as before |
 | `18` entries next to patch 13's GEMM for `nodes/packed_weights.py`: repack a weight once (bf16 converted on the way), and q, k and v in one dispatch | every call converted and repacked the same weights again: about 0.08 s of a 3.2 s Qwen-Image step. Same bits |
 | `19` PNGs are written with 8 threads (`lib/mi50_fast_png.py`), `FAST_PNG=0` turns it off | 0.14-0.28 -> 0.07-0.10 s a picture; same pixels and text chunks, files 1-5 % larger |
+| `20`, `22` the kernels of `ltx_fused_block.py` and `ltx_vae_fast.py` | see [Nodes](#nodes) |
+| `21` SaveVideo converts its frames on a thread of their own while x264 encodes the ones before them, `MI50_SAVE_THREAD=0` turns it off | 121 frames at 1024x768: 1.9 -> 1.5 s; the mp4 is byte for byte the same |
 
 ## Nodes
 
@@ -165,6 +167,22 @@ Our own custom nodes, one file each in [nodes/](../nodes/):
 - `lib/mi50_fast_load.py` with patches 14 and 15: 16-bit models go from their file to the card with 8 threads instead of
   through a one-thread copy in RAM. `MI50_FAST_LOAD_POOL_GB=54` reserves the pinned RAM at the start (default 0: when
   needed); `MI50_FAST_LOAD=0` turns it off.
+- `ltx_fused_block.py` with patch `20`: a whole LTX-2.5 video block without sound on patches 13 and 16's kernels, without most
+  of the small kernels in between. Same bits. On one MI50 at 190 W, a block with random weights: 431 -> 417 ms at 12288 tokens,
+  88.7 -> 84.2 at 3072; with weights streamed from RAM 432.5 -> 417.9 and 92.3 -> 84.8, as it copies them ahead through its own
+  buffers. It also leaves out the ada values of the audio-video attentions, which nothing reads without sound: 135 ms a large
+  step, 35 a small one. Sound, masks, LoRA and hooks take ComfyUI's code. `LTX_FUSED_BLOCK=0` disables.
+- `ltx_vae_fast.py` with patch `22`: LTX-2.5's video decoder in fp32 with everything between the convolutions merged into
+  three kernels (`ltx_vae.cu`): PixelNorm with SiLU, the sum of the three time taps with bias and residual, and the pixel
+  shuffle, each written straight into the next convolution's input. The convolutions stay MIOpen's. Same bits, in PyTorch's own
+  order of adding up, so check it again after a PyTorch upgrade. 121 frames at 1024x768, 18 tiles, one MI50 at 190 W:
+  23.0 -> 20.4 s, peak memory 9.3 -> 6.9 GB. `LTX_VAE_FAST=0` disables. `LTX_VAE_WINO=1` (off) takes another Winograd,
+  F(4x4,3x3): 13.3-13.9 s, but 0.002 % of the 8-bit values come out 1 higher or lower.
+- `ltx_vae_pipeline.py` copies a tile to pinned RAM while the next one decodes (`LTX_VAE_ASYNC_COPY=0` disables).
+- `ltx_te_real_rows.py`: LTX-2.5's text encoder (Gemma 4 12B) computes only the prompt's own tokens; it padded every prompt to
+  1024 and sent the padding through all layers. Same conditioning on 21 lengths from 3 to 1001 tokens, and the first prompt of
+  a process checks two layers against the padded ones: on any different bit it switches itself off. New prompt of 80 tokens
+  2.93 -> 1.01 s, 317 tokens 3.36 -> 1.81, 712 tokens 4.33 -> 3.83. `LTX_TE_REAL_ROWS=0` disables. In a whole clip every frame is the same.
 
 CI (`.github/workflows/build.yml`, job `comfyui`) builds the image on every change and every Monday, and starts
 ComfyUI once on the CPU (`--quick-test-for-ci`), checking that the GPU-Tuning node loads and its kernels exist.
