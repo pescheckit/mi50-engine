@@ -4,7 +4,7 @@ Mistral 5 Nano (NemoChonk Nano 95B-A7B, 4-bit experts, 8-bit rest) on two MI50 3
 as the model that plans and hands work to two Qwen4 on [Ruby](../ruby/).
 
 The engine is [mi50-lab/mistral-5-nano-mi50](https://github.com/mi50-lab/mistral-5-nano-mi50) at the commit in
-[sources.env](../sources.env), with our own changes in `patches/` (none so far).
+[sources.env](../sources.env), with our own change in `patches/`: the engine's RAM is pinned.
 
 | Two cards | Writing | Reading | Measured |
 |---|--:|--:|---|
@@ -16,7 +16,19 @@ The engine is [mi50-lab/mistral-5-nano-mi50](https://github.com/mi50-lab/mistral
 
 We got the same number of tokens as mi50-lab on the 30 questions (47,473). 190 W was not faster than their 150 W.
 
-**Tried and left off:** copying repeated text (`QZ_TP2_NACHSCHLAG=7`, in the source but not in the project's docs). Edits
+**Pinned RAM** (`patches/01-pinned-ram.patch`, `PINNED_RAM=0` turns it off). Without it Linux can move or swap the engine's RAM, and
+the driver stops the cards each time. Same cards, one run each, 2027-01-01, same words:
+
+| | before | pinned |
+|---|--:|--:|
+| A short question right after a text of 60,000 tokens | 1.31 and 1.03 s | 0.54 and 0.67 s |
+| Reading that text | 2,074 and 2,262 tok/s | 2,321 and 2,319 tok/s |
+
+Measured with the kernel arguments on the card as well, which made no difference (below).
+
+**Tried and left off:** kernel arguments in card memory (Ruby's `launch_vram.cpp` loaded in front of HIP), which gives Ruby 5-6 %:
+here 189-234 tok/s before, 191-229 with it, 189-232 with the kernels' code loaded ahead too. We did not count how many launches it
+caught. Also left off: copying repeated text (`QZ_TP2_NACHSCHLAG=7`, in the source but not in the project's docs). Edits
 235 -> 241 tok/s, questions 203 -> 204, but one of three greedy edits came out with a different text.
 
 ## Without refusals

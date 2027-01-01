@@ -1,0 +1,58 @@
+diff --git a/patches/pinned-word-table.patch b/patches/pinned-word-table.patch
+new file mode 100644
+index 0000000..bcabdc5
+--- /dev/null
++++ b/patches/pinned-word-table.patch
+@@ -0,0 +1,28 @@
++--- a/quartz/loader.cpp
+++++ b/quartz/loader.cpp
++@@ -202,16 +202,20 @@
++ };
++ 
++ bool pin_host_weight(qz_dev_tensor & t) {
+++    // QZ_PINNED=1: memory of the driver. Memory that is only registered can still be moved or swapped by Linux, and the driver
+++    // stops the cards each time.
+++    static const bool fixed = getenv("QZ_PINNED") && !strcmp(getenv("QZ_PINNED"), "1");
+++    auto pin = [](void ** p, size_t n, unsigned f) { return fixed ? hipHostMalloc(p, n, f) : qz_host_alloc(p, n, f); };
++     // Mapped and portable so every GPU can read the owner's copy.
++     const unsigned flags = hipHostMallocPortable | hipHostMallocMapped;
++     if (t.type == GGML_TYPE_Q8_0) {
++-        CHECK(qz_host_alloc(&t.vals, (size_t)(t.vstride * t.ne1), flags));
++-        CHECK(qz_host_alloc(&t.scal, (size_t)(t.ne0 * t.ne1 / 16), flags));
+++        CHECK(pin(&t.vals, (size_t)(t.vstride * t.ne1), flags));
+++        CHECK(pin(&t.scal, (size_t)(t.ne0 * t.ne1 / 16), flags));
++     } else if (t.type == GGML_TYPE_MXFP4) {
++-        CHECK(qz_host_alloc(&t.vals, (size_t)((t.ne0 / 2) * t.ne1), flags));
++-        CHECK(qz_host_alloc(&t.scal, (size_t)((t.ne0 / 32) * t.ne1), flags));
+++        CHECK(pin(&t.vals, (size_t)((t.ne0 / 2) * t.ne1), flags));
+++        CHECK(pin(&t.scal, (size_t)((t.ne0 / 32) * t.ne1), flags));
++     } else {
++-        CHECK(qz_host_alloc(&t.vals, (size_t) t.bytes() + t.host_tail, flags));
+++        CHECK(pin(&t.vals, (size_t) t.bytes() + t.host_tail, flags));
++         if (t.host_tail) memset((char *) t.vals + t.bytes(), 0, t.host_tail);
++     }
++     return true;
+diff --git a/scripts/build.sh b/scripts/build.sh
+index 2eddb6a..df8e9d0 100755
+--- a/scripts/build.sh
++++ b/scripts/build.sh
+@@ -57,6 +57,7 @@ git -C "$out/quartz-src" apply --whitespace=error "$here/patches/several-chats.p
+ git -C "$out/quartz-src" apply --whitespace=error "$here/patches/fast-index.patch"         # long texts: the index of the attention in three launches instead of seven
+ git -C "$out/quartz-src" apply --whitespace=error "$here/patches/keep-text.patch"          # a stopped request keeps what was read, and the way back stays short
+ git -C "$out/quartz-src" apply --whitespace=error "$here/patches/keep-text-safe.patch"     # the same, also when the memory of the computer runs out
++git -C "$out/quartz-src" apply --whitespace=error "$here/patches/pinned-word-table.patch"      # the word table in RAM that Linux cannot move
+ 
+ bin=$rocm/llvm/bin
+ cc=$bin/clang++
+diff --git a/scripts/cards.sh b/scripts/cards.sh
+index e0b7b13..6228068 100644
+--- a/scripts/cards.sh
++++ b/scripts/cards.sh
+@@ -105,5 +105,7 @@ engine_settings() {
+     export QZ_PAUSE=5
+     # Reading: 4,096 rows in two halves, one computes while the copy engine of the source card sends the other.
+     export QZ_TP2_HAELFTEN=1 QZ_TP2_STUECK=4096 QZ_TP2_SDMA=1 QZ_TP2_PAKET=16 ROC_P2P_SDMA_SIZE=0
++    # PINNED_RAM=0 switches this off. Without it Linux can move or swap the engine's RAM, and the driver stops the cards each time.
++    if [[ ${PINNED_RAM:-1} == 1 ]]; then export HSA_USERPTR_FOR_PAGED_MEM=0 HSA_SVM_FOR_PAGED_MEM=0 QZ_PINNED=1; fi
+     ulimit -l unlimited 2>/dev/null || echo "note: could not lift the limit for locked memory (ulimit -l)" >&2
+ }
