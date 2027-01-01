@@ -15,6 +15,7 @@ One chat on one MI50, Qwen4-35B-A3B:
 | File edit | 162 tok/s | **367 tok/s** | **2.3x as fast** |
 | Reading a long prompt (26K tokens) | 1192 tok/s | **2534 tok/s** | **2.1x as fast** |
 | New coding-agent chat (20K tokens), first word | 17.0 s | **8.1 s** | **2.1x as fast** |
+| Reading a new picture (1600x1200) | 27.8 s | **2.2 s** | **13x as fast** |
 
 "First run" is Ruby 2.1.2 as released, with a Q4_K_M model file at 150 W. "Now" is Ruby 2.2.4 with our patches and the
 UD-Q4_K_XL file at 190 W. The extra power itself gave 2-5 % on replies and 7 % on prompts.
@@ -85,8 +86,10 @@ Every improvement we kept, from the first run until now. "Replies" is writing, "
 | 27 Dec | Two expert steps in one (31) | prompts | | | +0.4-0.9 % |
 | 30 Dec | Ruby 2.2.4: most of our patches are now in Ruby itself | | | | see the versions above |
 | 31 Dec | Chats shared by all cards (40) | a 60K chat that moves to another card | 27.5 s | 0.25 s | **-99 %** |
+| 1 Jan | Pictures read on the card instead of the processor (41) | a new 1600x1200 picture | 27.8 s | 2.2 s | **-92 %** |
 
-From 18 December on, every change kept the replies the same, word for word.
+From 18 December on, every change kept the replies the same, word for word. The one exception is patch 41: replies about a
+picture can be worded differently, because the picture is now read more precisely (text chats are unchanged).
 
 ## More detail
 

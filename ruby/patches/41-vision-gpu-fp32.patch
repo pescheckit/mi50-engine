@@ -1,0 +1,500 @@
+diff --git a/docs/env.md b/docs/env.md
+index 7336ebe..ecf4213 100644
+--- a/docs/env.md
++++ b/docs/env.md
+@@ -302,6 +302,9 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. The o
+ | `G9_CHAT_TEMPLATE` | unset | Override the model's embedded Jinja chat template (same as `--chat-template` / Docker `CHAT_TEMPLATE`). Accepts a file path, inline Jinja, or a llama.cpp built-in template name. | Overriding the GGUF chat template without rewriting the model file. | opt-in |
+ | `G9_CHAT_TEMPLATE_FILE` | unset | Path to an external Jinja chat template file (same as `--chat-template-file` / Docker `CHAT_TEMPLATE_FILE`). Takes precedence over `G9_CHAT_TEMPLATE`; fails fast at startup if unreadable. | External `.jinja` templates such as Qwen4 Sharp. | opt-in |
+ | `G9_CHAT_TEMPLATE_KWARGS` | unset | Default JSON object merged into `chat_template_kwargs` on every request (same as `--chat-template-kwargs` / Docker `CHAT_TEMPLATE_KWARGS`), e.g. `{"terse":false}`. Per-request `chat_template_kwargs` override individual keys. | Configuring template switches like `terse`, `preserve_thinking`, or `escape_special_tokens`. | opt-in |
++| `G9_VISION_HOST` | automatic | With the encoder on the GPU (Qwen): `1` keeps its weights in pinned host memory and copies each to the card when it is used (~0.6 GB of VRAM instead of ~1.5 GB, ~60 ms more an image, same bits), `0` keeps them in VRAM. By itself: in VRAM when there is room for them. | Long contexts with images. | opt-in |
++| `G9_VISION_FP16` | unset | `1`: the image encoder rounds pixels, keys and values to FP16 as in 2.2.4. | A/B. | debug |
++| `G9_GGML_CONVERT_MB` | 512 (24 with `G9_VISION_HOST=1`) | The largest matrix ggml's HIP backend converts to FP32 in one piece. | Less VRAM for the encoder. | debug |
+ | `G9_VISION_FA72` | unset | With the encoder on the GPU: gfx906 Flash Attention kernel for the encoder's head size 72 on large images (4096+ patches). | A few % off image encoding. | opt-in |
+ | `G9_VISION_RESIDENT` | automatic | Muse Glimmer with the encoder on the GPU: `1` keeps the whole image encoder in VRAM, `0` copies it layer by layer for each image. By itself it stays in VRAM when there is room. | Little free VRAM. | opt-in |
+ | `G9_VISION_SPARE_MB` | 1024 | With it: VRAM, in MiB, that has to stay free for the encoder to stay loaded. | Tuning. | debug |
+diff --git a/src/text/vision.cpp b/src/text/vision.cpp
+index 760ef11..8582378 100644
+--- a/src/text/vision.cpp
++++ b/src/text/vision.cpp
+@@ -28,6 +28,30 @@ Vision::Vision(const std::string & mmproj, llama_model * model, int n_threads) {
+     if (!ctx_) throw std::runtime_error("Vision: could not load " + mmproj);
+     if (!mtmd_support_vision(ctx_)) throw std::runtime_error("Vision: " + mmproj + " has no vision encoder");
+     video_ = video_supported(ctx_);
++    if (mp.use_gpu) {   // the largest image once, so that the encoder's VRAM is taken now and no later image has to find it
++        const auto t0 = std::chrono::steady_clock::now();
++        const uint32_t side = 2048;
++        const std::vector<unsigned char> grey((size_t) side * side * 3, 128);
++        mtmd_bitmap * bm = mtmd_bitmap_init(side, side, grey.data());
++        mtmd_input_chunks * ch = mtmd_input_chunks_init();
++        const std::string mk = mtmd_get_marker(ctx_);
++        const mtmd_input_text it = {mk.c_str(), mk.size(), false, true};
++        const mtmd_bitmap * bms[1] = {bm};
++        bool ok = bm && mtmd_tokenize(ctx_, ch, &it, bms, 1) == 0;
++        for (size_t i = 0; ok && i < mtmd_input_chunks_size(ch); ++i) {
++            const mtmd_input_chunk * c = mtmd_input_chunks_get(ch, i);
++            if (mtmd_input_chunk_get_type(c) == MTMD_INPUT_CHUNK_TYPE_IMAGE) ok = mtmd_encode_chunk(ctx_, c) == 0;
++        }
++        mtmd_input_chunks_free(ch);
++        if (bm) mtmd_bitmap_free(bm);
++        if (!ok) throw std::runtime_error("Vision: the GPU encoder's warm-up image failed (too little VRAM? a smaller --ctx leaves room)");
++        size_t free = 0, total = 0;
++        hipMemGetInfo(&free, &total);
++        const char * host = std::getenv("G9_VISION_HOST");
++        fprintf(stderr, "Vision: image encoder on %s, weights %s, warm-up %.1f s, %.2f GB of VRAM left free\n", encoder_backend_,
++                host && !strcmp(host, "1") ? "in host memory" : "on the card",
++                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), free / 1e9);
++    }
+     // the projector's real output width, from its last projection tensor (what mtmd's encoder writes a row of:
+     // mtmd-model.cpp n_mmproj_embd, inkling2v: mm.2.weight ne[1]); the header's projection_dim must agree if present
+     gguf_init_params gp = {true, nullptr};
+diff --git a/src/text/vision_backend.inc b/src/text/vision_backend.inc
+index 424df62..6b10871 100644
+--- a/src/text/vision_backend.inc
++++ b/src/text/vision_backend.inc
+@@ -10,14 +10,15 @@
+ namespace g9 {
+ 
+ // VRAM the GPU encoder needs on top of the projector file: its compute buffer at the largest image (Qwen3-VL:
+-// 4,194,304 pixels; on gfx906 the card's use grew by 925 MiB over the loaded server), and room for the engine's own
+-// later allocations (fit counts them, but they are not all made at load)
++// 4,194,304 pixels), and room for the engine's own later allocations (fit counts them, but they are not all made at load).
++// Without room for the projector its weights stay in pinned host memory and are copied in as they are used
++// (G9_VISION_HOST=1 in mtmd.cpp; same bits, ~60 ms more an image): then WORK_HOST is all it takes.
+ static constexpr size_t VISION_GPU_WORK = (size_t) 1024 << 20;
++static constexpr size_t VISION_GPU_WORK_HOST = (size_t) 760 << 20;
+ static constexpr size_t VISION_GPU_KEEP = (size_t) 1024 << 20;
+ 
+-// The encoder's device. Unset or 0: the CPU (the default: its replies match the CPU-encoded ones of 1.1.x; the GPU
+-// encoder's differ in wording on the release gate's images, not yet checked numerically). 1: Ruby's HIP device.
+-// auto: the HIP device when the free VRAM (the model is loaded by now) holds the projector and its buffers, else the CPU.
++// The encoder's device. Unset or 0: the CPU. 1: Ruby's HIP device. auto: the HIP device when the free VRAM (the model is
++// loaded by now) has the room, else the CPU. G9_VISION_HOST=0/1 forces where the weights are; unset: on the card with room.
+ static const char * configure_vision_backend(mtmd_context_params & params, const std::string & mmproj) {
+     const char * flag = std::getenv("G9_VISION_GPU");
+     const bool autosel = flag && std::strcmp(flag, "auto") == 0, forced = flag && std::strcmp(flag, "1") == 0;
+@@ -36,16 +37,18 @@ static const char * configure_vision_backend(mtmd_context_params & params, const
+         if (autosel) return "CPU";   // a build without -DGGML_HIP=ON
+         throw std::runtime_error("Vision: " + name + " unavailable for G9_VISION_GPU=1; configure with -DGGML_HIP=ON");
+     }
+-    if (autosel) {
+-        size_t free = 0, total = 0;
+-        struct stat st {};
+-        const size_t file = stat(mmproj.c_str(), &st) == 0 ? (size_t) st.st_size : 0;
+-        const size_t need = file + VISION_GPU_WORK + VISION_GPU_KEEP;
+-        if (hipMemGetInfo(&free, &total) != hipSuccess || free < need) {
+-            fprintf(stderr, "Vision: image encoder on the CPU: %.1f GB of VRAM free, the GPU encoder needs %.1f GB "
+-                            "(a smaller --ctx leaves room; G9_VISION_GPU=0 picks the CPU without this note)\n", free / 1e9, need / 1e9);
+-            return "CPU";
+-        }
++    size_t free = 0, total = 0;
++    struct stat st {};
++    const size_t file = stat(mmproj.c_str(), &st) == 0 ? (size_t) st.st_size : 0;
++    const bool known = hipMemGetInfo(&free, &total) == hipSuccess;
++    if (!std::getenv("G9_VISION_HOST") && (!known || free < file + VISION_GPU_WORK + VISION_GPU_KEEP)) setenv("G9_VISION_HOST", "1", 1);
++    const char * host = std::getenv("G9_VISION_HOST");
++    if (host && std::strcmp(host, "1") == 0) setenv("G9_GGML_CONVERT_MB", "24", 0);   // the pool keeps its largest buffer
++    const size_t need = host && std::strcmp(host, "1") == 0 ? VISION_GPU_WORK_HOST : file + VISION_GPU_WORK;
++    if (known && free < need) {
++        fprintf(stderr, "Vision: %.2f GB of VRAM free, the GPU image encoder takes up to %.2f GB (a smaller --ctx leaves room)%s\n",
++                free / 1e9, need / 1e9, autosel ? ": image encoder on the CPU" : "");
++        if (autosel) return "CPU";
+     }
+     params.use_gpu = true;
+     params.device = dev;
+diff --git a/third_party/llama.cpp/ggml/src/ggml-cuda/fattn-vision72-gfx906.cu b/third_party/llama.cpp/ggml/src/ggml-cuda/fattn-vision72-gfx906.cu
+new file mode 100644
+index 0000000..9f8a3f7
+--- /dev/null
++++ b/third_party/llama.cpp/ggml/src/ggml-cuda/fattn-vision72-gfx906.cu
+@@ -0,0 +1,162 @@
++// Attention of the image encoder (Qwen-VL: head size 72, no mask, every patch sees every patch) on gfx906, in FP32 from
++// the keys and values to the sums. The tile kernel (fattn-tile.cuh) takes K and V as FP16 and, where FP16 is fast, also
++// keeps the softmax weights and the running sums in FP16: over the thousands of patches of a picture those sums lose what
++// later patches add.
++//
++// A workgroup is two waves for SETS*64 queries of one head, each lane SETS queries. Wave 0 keeps the queries in VGPRs and
++// computes scores, wave 1 keeps the running sums and adds the values; the scores of a block of KEYS keys go through LDS,
++// wave 1 one block behind. A block of keys (or values) is loaded spread over the 64 lanes of 5 registers and handed to all
++// lanes by v_readlane, one number for SETS v_fma_f32.
++#include "common.cuh"
++#include "fattn-vision72-gfx906.cuh"
++
++#define V72_D    72
++#define V72_SETS 3
++#define V72_KEYS 4
++#define V72_Q    (64 * V72_SETS)
++#define V72_REGS ((V72_KEYS * V72_D + 63) / 64)
++
++// exp(x): v_exp_f32 on the fraction, so large |x| do not lose bits in x*log2(e)
++static __device__ __forceinline__ float v72_exp(float x) {
++    x = __builtin_fmaxf(x, -200.0f);   // 0 from there on; the fraction of a huge x would be noise
++    const float t = x * 1.44269504f;
++    const float n = __builtin_rintf(t);
++    const float f = __builtin_fmaf(x, 1.44269504f, -n) + x * 1.92596299e-8f;
++    return __builtin_ldexpf(__builtin_amdgcn_exp2f(f), (int) n);
++}
++
++static __device__ __forceinline__ float v72_lane(float x, int lane) {
++    return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, x), lane));
++}
++
++// a block of rows (keys or values), value i of KEYS*72 in lane i%64 of r[i/64]; rows past the end read the last one
++struct v72_block {
++    float r[V72_REGS];
++    __device__ __forceinline__ void load(const char * p, const int64_t nb, int lane, int i, int n) {
++#pragma unroll
++        for (int j = 0; j < V72_REGS; ++j) {
++            const int x = lane + 64 * j, row = x / V72_D < V72_KEYS ? x / V72_D : V72_KEYS - 1, d = x % V72_D;
++            const int y = i + row < n ? i + row : n - 1;
++            r[j] = *(const float *) (p + y * nb + d * 4);
++        }
++    }
++    __device__ __forceinline__ float at(int key, int d) const { const int x = key * V72_D + d; return v72_lane(r[x / 64], x % 64); }
++};
++
++static __global__ __launch_bounds__(128) void k_vision72(const char * Q, const char * K, const char * V, float * dst,
++        const int64_t nbq1, const int64_t nbq2, const int64_t nbk1, const int64_t nbk2, const int64_t nbv1, const int64_t nbv2,
++        const int nq, const int nk, const int nh, const float scale) {
++    __shared__ float score[2][V72_KEYS][V72_SETS][64];
++    const int h = blockIdx.y, lane = threadIdx.x, row0 = blockIdx.x * V72_Q + lane, nb = (nk + V72_KEYS - 1) / V72_KEYS;
++    if (threadIdx.y == 0) {
++        float q[V72_SETS][V72_D];
++#pragma unroll
++        for (int j = 0; j < V72_SETS; ++j) {
++            const int row = row0 + 64 * j;
++            const float * qp = (const float *) (Q + h * nbq2 + (int64_t) (row < nq ? row : nq - 1) * nbq1);
++#pragma unroll
++            for (int d = 0; d < V72_D; ++d) q[j][d] = qp[d] * scale;
++        }
++        const char * k = K + h * nbk2;
++        v72_block kb;
++        kb.load(k, nbk1, lane, 0, nk);
++        for (int i = 0; i < nb; ++i) {
++#pragma unroll
++            for (int b = 0; b < V72_KEYS; ++b) {
++                float t[V72_SETS] = {};
++#pragma unroll
++                for (int d = 0; d < V72_D; ++d) {
++                    const float x = kb.at(b, d);
++#pragma unroll
++                    for (int j = 0; j < V72_SETS; ++j) t[j] = __builtin_fmaf(q[j][d], x, t[j]);
++                }
++#pragma unroll
++                for (int j = 0; j < V72_SETS; ++j) score[i & 1][b][j][lane] = t[j];
++            }
++            kb.load(k, nbk1, lane, (i + 1) * V72_KEYS, nk);
++            __syncthreads();
++        }
++        __syncthreads();
++        return;
++    }
++    float acc[V72_SETS][V72_D], M[V72_SETS], S[V72_SETS];
++#pragma unroll
++    for (int j = 0; j < V72_SETS; ++j) {
++        M[j] = -FLT_MAX / 4; S[j] = 0.0f;
++#pragma unroll
++        for (int d = 0; d < V72_D; ++d) acc[j][d] = 0.0f;
++    }
++    const char * v = V + h * nbv2;
++    v72_block vb;
++    vb.load(v, nbv1, lane, 0, nk);
++    __syncthreads();
++    for (int i = 0; i < nb; ++i) {
++        float w[V72_KEYS][V72_SETS];
++#pragma unroll
++        for (int j = 0; j < V72_SETS; ++j) {
++            float m = -FLT_MAX / 4;
++#pragma unroll
++            for (int b = 0; b < V72_KEYS; ++b) {
++                w[b][j] = i * V72_KEYS + b < nk ? score[i & 1][b][j][lane] : -FLT_MAX / 4;
++                m = __builtin_fmaxf(m, w[b][j]);
++            }
++            // weights are exp(score - M) for a fixed M, and the sums are rescaled only when a score is 40 above it: a weight
++            // may be as large as e^40, the sums stay far from FP32's limits
++            if (__builtin_amdgcn_ballot_w64(m > M[j] + 40.0f)) {
++                const float n = m > M[j] + 40.0f ? m : M[j], r = v72_exp(M[j] - n);
++                M[j] = n; S[j] *= r;
++#pragma unroll
++                for (int d = 0; d < V72_D; ++d) acc[j][d] *= r;
++            }
++#pragma unroll
++            for (int b = 0; b < V72_KEYS; ++b) { w[b][j] = v72_exp(w[b][j] - M[j]); S[j] += w[b][j]; }
++        }
++#pragma unroll
++        for (int b = 0; b < V72_KEYS; ++b) {
++#pragma unroll
++            for (int d = 0; d < V72_D; ++d) {
++                const float x = vb.at(b, d);
++#pragma unroll
++                for (int j = 0; j < V72_SETS; ++j) acc[j][d] = __builtin_fmaf(w[b][j], x, acc[j][d]);
++            }
++        }
++        vb.load(v, nbv1, lane, (i + 1) * V72_KEYS, nk);
++        __syncthreads();
++    }
++#pragma unroll
++    for (int j = 0; j < V72_SETS; ++j) {
++        const int row = row0 + 64 * j;
++        if (row >= nq) continue;
++        const float inv = 1.0f / S[j];
++        float * o = dst + ((int64_t) row * nh + h) * V72_D;
++#pragma unroll
++        for (int d = 0; d < V72_D; ++d) o[d] = acc[j][d] * inv;
++    }
++}
++#define V72_LAUNCH(s,q,k,v,d,a,b,c,e,f,g,nq,nk,nh,sc) k_vision72<<<dim3((nq + V72_Q - 1) / V72_Q, nh, 1), dim3(64, 2, 1), 0, s>>>(q,k,v,d,a,b,c,e,f,g,nq,nk,nh,sc)
++
++// K and V in FP32 on gfx906, one picture, nothing but plain attention
++bool ggml_cuda_fattn_vision72_supported(int cc, const ggml_tensor * dst) {
++#if defined(GGML_USE_HIP)
++    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2];
++    float max_bias, softcap;
++    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
++    return cc == GGML_CUDA_CC_VEGA20 && q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
++        q->ne[0] == V72_D && k->ne[0] == V72_D && v->ne[0] == V72_D && q->ne[1] > 32 && k->ne[1] == v->ne[1] &&
++        q->ne[2] == k->ne[2] && k->ne[2] == v->ne[2] && q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 &&
++        !dst->src[3] && !dst->src[4] && !dst->src[5] && max_bias == 0.0f && softcap == 0.0f;
++#else
++    GGML_UNUSED(cc); GGML_UNUSED(dst);
++    return false;
++#endif
++}
++
++void ggml_cuda_fattn_vision72(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2];
++    float scale;
++    memcpy(&scale, (const float *) dst->op_params, sizeof(float));
++    V72_LAUNCH(ctx.stream(), (const char *) q->data, (const char *) k->data, (const char *) v->data, (float *) dst->data,
++        q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], q->ne[1], k->ne[1], q->ne[2], scale);
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/third_party/llama.cpp/ggml/src/ggml-cuda/fattn-vision72-gfx906.cuh b/third_party/llama.cpp/ggml/src/ggml-cuda/fattn-vision72-gfx906.cuh
+new file mode 100644
+index 0000000..2e0e0ab
+--- /dev/null
++++ b/third_party/llama.cpp/ggml/src/ggml-cuda/fattn-vision72-gfx906.cuh
+@@ -0,0 +1,5 @@
++#pragma once
++#include "common.cuh"
++
++bool ggml_cuda_fattn_vision72_supported(int cc, const ggml_tensor * dst);
++void ggml_cuda_fattn_vision72(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/third_party/llama.cpp/ggml/src/ggml-cuda/fattn.cu b/third_party/llama.cpp/ggml/src/ggml-cuda/fattn.cu
+index fb542d4..3d55d75 100644
+--- a/third_party/llama.cpp/ggml/src/ggml-cuda/fattn.cu
++++ b/third_party/llama.cpp/ggml/src/ggml-cuda/fattn.cu
+@@ -3,6 +3,7 @@
+ #include "fattn-mma-f16.cuh"
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
++#include "fattn-vision72-gfx906.cuh"
+ #include "fattn.cuh"
+ 
+ #if !defined(GGML_USE_MUSA)
+@@ -801,6 +802,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+     GGML_ASSERT(K != nullptr);
+     GGML_ASSERT(V != nullptr);
+ 
++    if (ggml_cuda_fattn_vision72_supported(ggml_cuda_info().devices[device].cc, dst)) {
++        return ggml_nbytes(dst);   // reads FP32 K and V as they are: no room for FP16 copies
++    }
++
+     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+ 
+     bool need_f16_K = false;
+@@ -829,6 +834,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+ 
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
++    if (ggml_cuda_fattn_vision72_supported(ggml_cuda_info().devices[ctx.device].cc, dst)) {
++        ggml_cuda_fattn_vision72(ctx, dst);
++        return;
++    }
+     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+         case BEST_FATTN_KERNEL_NONE:
+             GGML_ABORT("fatal error");
+diff --git a/third_party/llama.cpp/ggml/src/ggml-cuda/ggml-cuda.cu b/third_party/llama.cpp/ggml/src/ggml-cuda/ggml-cuda.cu
+index 4950b9e..72a781d 100644
+--- a/third_party/llama.cpp/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/third_party/llama.cpp/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2081,7 +2081,11 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+         }
+     }
+ 
+-    constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
++    // G9_GGML_CONVERT_MB: a smaller limit leaves a smaller buffer behind in the pool (the image encoder's projector is 85 MB)
++    static const size_t max_src0_convert_size = [] {
++        const char * e = getenv("G9_GGML_CONVERT_MB");
++        return (size_t) std::max(1, e ? atoi(e) : 512) * 1024 * 1024;
++    }();
+     const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
+ 
+     if (compute_type == GGML_TYPE_F32 &&
+diff --git a/third_party/llama.cpp/tools/mtmd/models/qwen3vl.cpp b/third_party/llama.cpp/tools/mtmd/models/qwen3vl.cpp
+index ada7a12..cbafe91 100644
+--- a/third_party/llama.cpp/tools/mtmd/models/qwen3vl.cpp
++++ b/third_party/llama.cpp/tools/mtmd/models/qwen3vl.cpp
+@@ -1,5 +1,7 @@
+ #include "models.h"
+ 
++#include <algorithm>
++
+ ggml_cgraph * mtmd_graph_qwen3vl::build() {
+     GGML_ASSERT(model.patch_bias != nullptr);
+     GGML_ASSERT(model.position_embeddings != nullptr);
+@@ -78,23 +80,16 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
+ 
+         // self-attention
+         {
+-            cur = build_mm(layer.qkv_w, cur);
+-            cur = ggml_add(ctx0, cur, layer.qkv_b);
+-
+-            ggml_tensor * Qcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_pos,
+-                    /* nb1    */ ggml_row_size(cur->type, d_head),
+-                    /* nb2    */ cur->nb[1],
+-                    /* offset */ 0);
+-
+-            ggml_tensor * Kcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_pos,
+-                    /* nb1    */ ggml_row_size(cur->type, d_head),
+-                    /* nb2    */ cur->nb[1],
+-                    /* offset */ ggml_row_size(cur->type, n_embd));
+-
+-            ggml_tensor * Vcur = ggml_view_3d(ctx0, cur, d_head, n_head, n_pos,
+-                    /* nb1    */ ggml_row_size(cur->type, d_head),
+-                    /* nb2    */ cur->nb[1],
+-                    /* offset */ ggml_row_size(cur->type, 2 * n_embd));
++            // queries, keys and values as three products of a third of the matrix each: the rotary embedding then works in
++            // place and a large picture's buffer is a sixth smaller than with one product and copies of two thirds of it
++            auto part = [&](int i) {
++                ggml_tensor * w = ggml_view_2d(ctx0, layer.qkv_w, layer.qkv_w->ne[0], n_embd, layer.qkv_w->nb[1], i * n_embd * layer.qkv_w->nb[1]);
++                ggml_tensor * b = ggml_view_1d(ctx0, layer.qkv_b, n_embd, i * n_embd * layer.qkv_b->nb[0]);
++                return ggml_reshape_3d(ctx0, ggml_add(ctx0, ggml_mul_mat(ctx0, w, cur), b), d_head, n_head, n_pos);
++            };
++            ggml_tensor * Qcur = part(0);
++            ggml_tensor * Kcur = part(1);
++            ggml_tensor * Vcur = part(2);
+ 
+             cb(Qcur, "Qcur", il);
+             cb(Kcur, "Kcur", il);
+@@ -128,11 +123,23 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
+         cb(cur, "ffn_inp_normed", il);
+ 
+         // ffn
+-        cur = build_ffn(cur,
+-            layer.ff_up_w, layer.ff_up_b,
+-            layer.ff_gate_w, layer.ff_gate_b,
+-            layer.ff_down_w, layer.ff_down_b,
+-            hparams.ffn_op, il);
++        // (more than 8192 patches, above 1920x1088: in parts, or this would be the largest buffer of the graph)
++        {
++            const int64_t part = 8192;
++            ggml_tensor * out = nullptr;
++            for (int64_t i = 0; i < cur->ne[1]; i += part) {
++                ggml_tensor * x = cur->ne[1] <= part ? cur :
++                    ggml_view_2d(ctx0, cur, cur->ne[0], std::min(part, cur->ne[1] - i), cur->nb[1], i * cur->nb[1]);
++                x = build_ffn(x,
++                    layer.ff_up_w, layer.ff_up_b,
++                    layer.ff_gate_w, layer.ff_gate_b,
++                    layer.ff_down_w, layer.ff_down_b,
++                    hparams.ffn_op, il);
++                ggml_build_forward_expand(gf, x);
++                out = out ? ggml_concat(ctx0, out, x, 1) : x;
++            }
++            cur = out;
++        }
+ 
+         cb(cur, "ffn_out", il);
+ 
+diff --git a/third_party/llama.cpp/tools/mtmd/mtmd-graph.cpp b/third_party/llama.cpp/tools/mtmd/mtmd-graph.cpp
+index 01c4c0a..9f5034c 100644
+--- a/third_party/llama.cpp/tools/mtmd/mtmd-graph.cpp
++++ b/third_party/llama.cpp/tools/mtmd/mtmd-graph.cpp
+@@ -5,6 +5,8 @@
+ #include "ggml-cpp.h"
+ #include "ggml-backend.h"
+ 
++#include <cstdlib>
++#include <cstring>
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
+@@ -358,6 +360,26 @@ ggml_tensor * mtmd_graph::build_inp_raw(int channels) {
+     return inp_raw;
+ }
+ 
++// G9_VISION_FP16=1: pixels, keys and values rounded to FP16, as in 2.2.4 (A/B)
++static bool vision_fp16() {
++    static const bool on = [] { const char * e = std::getenv("G9_VISION_FP16"); return e && std::strcmp(e, "1") == 0; }();
++    return on;
++}
++
++// ggml_conv_2d for the patch embedding, in FP32. ggml_conv_2d rounds the pixels to FP16 for any kernel that is not BF16,
++// and the HIP backend then does the whole product in FP16 (relative error 3e-3 on the encoder's very first tensor, the
++// largest part of what it was off).
++static ggml_tensor * patch_conv_2d(ggml_context * ctx, ggml_tensor * w, ggml_tensor * x, int patch) {
++    if (vision_fp16() || w->type != GGML_TYPE_F32) {
++        return ggml_conv_2d(ctx, w, x, patch, patch, 0, 0, 1, 1);
++    }
++    ggml_tensor * cols = ggml_im2col(ctx, w, x, patch, patch, 0, 0, 1, 1, true, GGML_TYPE_F32);   // [3*patch*patch, nx, ny, batch]
++    ggml_tensor * out  = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, cols, cols->ne[0], cols->ne[1] * cols->ne[2] * cols->ne[3]),
++                                           ggml_reshape_2d(ctx, w, w->ne[0] * w->ne[1] * w->ne[2], w->ne[3]));
++    out = ggml_reshape_4d(ctx, out, cols->ne[1], cols->ne[2], cols->ne[3], w->ne[3]);
++    return ggml_cont(ctx, ggml_permute(ctx, out, 0, 1, 3, 2));   // [nx, ny, n_embd, batch], as ggml_conv_2d
++}
++
+ // qwen-vl style temporal merge: Conv3D(kt=2) split into 2 Conv2D
+ ggml_tensor * mtmd_graph::build_inp_temporal_merge() {
+     ggml_tensor * inp_raw = build_inp_raw();
+@@ -371,8 +393,8 @@ ggml_tensor * mtmd_graph::build_inp_temporal_merge() {
+     if (n_batch == 1) {
+         // still image input
+         return ggml_add(ctx0,
+-            ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1),
+-            ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw, patch_size, patch_size, 0, 0, 1, 1));
++            patch_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size),
++            patch_conv_2d(ctx0, model.patch_embeddings_1, inp_raw, patch_size));
+     } else if (n_batch == 2) {
+         // 2 frames input (video input)
+         ggml_tensor * inp_0 = ggml_view_3d(ctx0, inp_raw,
+@@ -381,8 +403,8 @@ ggml_tensor * mtmd_graph::build_inp_temporal_merge() {
+                                     img.nx(), img.ny(), 3, nb1, nb2,
+                                     nb2 * 3); // move to the second frame
+         return ggml_add(ctx0,
+-            ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_0, patch_size, patch_size, 0, 0, 1, 1),
+-            ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_1, patch_size, patch_size, 0, 0, 1, 1));
++            patch_conv_2d(ctx0, model.patch_embeddings_0, inp_0, patch_size),
++            patch_conv_2d(ctx0, model.patch_embeddings_1, inp_1, patch_size));
+     } else {
+         GGML_ASSERT(false && "n_batch > 2 is not supported");
+     }
+@@ -583,8 +605,10 @@ ggml_tensor * mtmd_graph::build_attn(
+     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
+         ggml_tensor * v = ggml_permute(ctx0, v_cur, 0, 2, 1, 3);
+ 
+-        k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+-        v = ggml_cast(ctx0, v, GGML_TYPE_F16);
++        if (vision_fp16()) {
++            k = ggml_cast(ctx0, k, GGML_TYPE_F16);
++            v = ggml_cast(ctx0, v, GGML_TYPE_F16);
++        } // else FP32 as they are: nothing rounded, no copies
+         // mask must be f16 here, use build_inp_attn_mask()
+         GGML_ASSERT(!kq_mask || kq_mask->type == GGML_TYPE_F16);
+ 
+diff --git a/third_party/llama.cpp/tools/mtmd/mtmd.cpp b/third_party/llama.cpp/tools/mtmd/mtmd.cpp
+index 63a8e39..48fd1b7 100644
+--- a/third_party/llama.cpp/tools/mtmd/mtmd.cpp
++++ b/third_party/llama.cpp/tools/mtmd/mtmd.cpp
+@@ -722,6 +722,12 @@ struct mtmd_context {
+         ggml_backend_buffer_type_t buft = device
+             ? ggml_backend_dev_buffer_type(device)
+             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
++        // G9_VISION_HOST=1: the weights stay in pinned host memory; the scheduler copies each to the card for the
++        // operation that uses it, into room the next one takes again
++        const char * host = std::getenv("G9_VISION_HOST");
++        if (device && host && std::strcmp(host, "1") == 0 && ggml_backend_dev_host_buffer_type(device)) {
++            buft = ggml_backend_dev_host_buffer_type(device);
++        }
+         models = mtmd_model_load(mmproj_fname, model_params, buft);
+ 
+         // soprano and pocket-tts without voice cloning have no encoder

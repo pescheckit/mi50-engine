@@ -185,3 +185,24 @@ edits. Ruby as released is already at its best for one chat on our card.
   and the text stays byte-identical, as the verify is unchanged. But each cycle costs more (19 -> 23 ms: a top-20
   on every draft, and the margin rule drafts deeper), which eats the gain, and with Ruby's own depth rule it is
   even. Dropped with 2.1.3 (it was off, `G9_DRAFT_SEED=0`); the patch is in this repo's history.
+
+## Pictures
+
+Patch 41, 2027-01-01, one MI50 at 190 W, Qwen4-35B-A3B with its BF16 image encoder at `CTX=196608`. Error: relative L2 distance
+of the encoder's output to the same encoder in FP32 on the CPU.
+
+| Picture | CPU (2.2.4) | On the card, 2.2.4 | On the card, patch 41 | Time, CPU | Time, patch 41 |
+|---|--:|--:|--:|--:|--:|
+| 512x512 | 7.8e-3 | 2.3e-2 | **5.8e-6** | 5.5 s | **0.21 s** |
+| 1024x1024 | 1.5e-2 | 5.0e-2 | **1.9e-5** | 26.1 s | **0.91 s** |
+| 1600x1200 | 1.2e-2 | 9.7e-2 | **2.7e-5** | 57.9 s | **2.17 s** |
+| 1920x1080 | 1.2e-2 | 9.5e-2 | **3.2e-5** | 59.8 s | **2.40 s** |
+| 2048x2048 | not measured | 2.6e-1 | **9.9e-5** | 163 s | **7.47 s** |
+
+- The CPU times are one run each on 12 cores of a busy machine; with all 24 cores free, 1600x1200 took 27.8 s.
+- What 2.2.4 loses on the card: pixels, keys and values are rounded to FP16, and the attention sums run in FP16 over
+  thousands of patches. Patch 41 keeps all of it in FP32, with its own attention kernel for the encoder's head size.
+- Twelve questions about pictures with known content (an invoice, a table, code, grids of codes, shapes): 536 of 542 points
+  with each of the three, so this test does not tell them apart; the error above does.
+- Memory: about 0.6 GB on the card, taken at start with one picture of the largest size (about 8 s more start-up time). If that
+  does not fit, `auto` leaves the encoder on the CPU and says so in the log.
