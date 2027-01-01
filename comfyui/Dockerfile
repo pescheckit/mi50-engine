@@ -53,6 +53,7 @@ RUN cd /tmp/patches \
     && python 23_ltx_wino32_kernels.py \
     && python 24_big_weights_through_ring.py \
     && python 25_ltx_text_projection_kernel.py \
+    && python 26_lora_keeps_file_link.py \
     && cd /comfyui/custom_nodes/ComfyUI-GPU-Tuning && python tools/build_hip_attn.py --force --arch gfx906 \
     && rm -rf /tmp/patches
 # Our custom nodes: SeedVR2 VAE and sampling over several cards, fused Z-Image kernels (COMFY_FUSED_LUMINA=1).

@@ -44,6 +44,7 @@ so a version bump fails the build instead of silently doing nothing:
 | `23` our own version of MIOpen's two fp32 Winograd convolutions for `ltx_vae_fast.py` | see [Nodes](#nodes) |
 | `24` weights larger than the 512 MB read ring of patch 14 go through it in pieces, `MI50_BIG_WEIGHTS=0` turns it off | they went to the card straight from the mmap at 1 GB/s: LTX-2.5's text encoder (24 GB) 4.8-5.7 -> 1.7-1.8 s |
 | `25` a kernel for `ltx_text_projection_gpu.py` from 48 tokens up, `LTX_TE_HIP=0` turns it off | same sums in the same order: a prompt of 713 tokens 3.6 -> 2.9 s |
+| `26` a weight that a LoRA changed gets its link to the model file back afterwards | before, 128 of Qwen-Image's 192 block weights stayed unpacked after one picture with a LoRA, until the model was loaded again, and the fused block stayed off. Same pixels (6 of 6) |
 | `21` SaveVideo converts its frames on a thread of their own while x264 encodes the ones before them, `MI50_SAVE_THREAD=0` turns it off | 121 frames at 1024x768: 1.9 -> 1.5 s; the mp4 is byte for byte the same |
 
 ## Nodes
@@ -53,7 +54,7 @@ Our own custom nodes, one file each in [nodes/](../nodes/):
 - `fused_block.py` (2027-01-01): a Qwen-Image 2.1 block without the 15 small kernels between the GEMMs and the attention
   (LayerNorm, QK norm and rope, gated residual, SiLU gate): each is part of its neighbour, which writes the layout the next one
   reads. Same arithmetic, same roundings, same pixels. Used when the block's six weights are packed and nothing hooks into it;
-  a picture after a LoRA, hook or merge takes ComfyUI's own code until the model is loaded again. Off when a picture is split
+  a picture with a LoRA, hook or merge takes ComfyUI's own code. Off when a picture is split
   over cards (`FUSED_BLOCK=0` turns it off). Compare pixels again after a compiler, triton or comfy-kitchen update.
 - `packed_weights.py`: Qwen-Image 2.1's weights stay on the card in the layout patch 13 reads, and q, k and v share one
   dispatch (`PACKED_WEIGHTS=0`, `FUSED_QKV=0`; both are off when a picture is split over cards). Any bf16 weight is converted

@@ -56,6 +56,21 @@ def home(p):
     return h if h is not None and h.dtype == p.dtype and h.shape == p.shape else None
 
 
+def backup(weight, device, copy):
+    """What ModelPatcher keeps of a weight before a LoRA changes it: its original when it still has one, else a copy (patch 26)."""
+    h = home(weight) if enabled() and not copy else None
+    return h if h is not None else weight.to(device=device, copy=copy)
+
+
+def set_home(model, name, weight):
+    """A backup was put back as a new parameter: that backup is its original from here on (patch 26)."""
+    if enabled() and type(weight) in (torch.Tensor, torch.nn.Parameter) and weight.device.type == "cpu":
+        import comfy.utils
+        p = comfy.utils.get_attr(model, name)
+        if type(p) is torch.nn.Parameter:
+            p._mi50_home = weight
+
+
 def key(p):
     """Changes when the parameter's values may have changed, not when it only moves between card and RAM."""
     h = home(p)
